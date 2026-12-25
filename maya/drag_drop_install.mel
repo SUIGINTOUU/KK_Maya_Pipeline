@@ -1,0 +1,41 @@
+// Drag & Drop this file directly into the Maya 2025 viewport!
+// It opens the KK -> Maya 2025 Importer & Controller UI and adds a "KK2Maya" button to your active Shelf.
+
+global proc kkMayaInstallLocator() {}
+
+global proc kkMayaDragDropInstall()
+{
+    string $whatIs = `whatIs kkMayaInstallLocator`;
+    string $melPath = `substring $whatIs 25 (size($whatIs))`;
+    string $dir = `dirname $melPath`;
+    string $pyCmd = "import importlib, sys; p=r'" + $dir + "'; sys.path.insert(0,p) if p not in sys.path else None; import kk_maya_pipeline, kk_maya_pipeline.kmesh_io, kk_maya_pipeline.materials, kk_maya_pipeline.rig_hik, kk_maya_pipeline.rig_adv, kk_maya_pipeline.rig_adv_style, kk_maya_pipeline.rig_prop, kk_maya_pipeline.live_bridge, kk_maya_pipeline.auto_skin, kk_maya_pipeline.physics, kk_maya_pipeline.controllers, kk_maya_pipeline.importer, kk_maya_pipeline.ui; [importlib.reload(m) for m in (kk_maya_pipeline.kmesh_io, kk_maya_pipeline.materials, kk_maya_pipeline.rig_hik, kk_maya_pipeline.rig_adv, kk_maya_pipeline.rig_adv_style, kk_maya_pipeline.rig_prop, kk_maya_pipeline.live_bridge, kk_maya_pipeline.auto_skin, kk_maya_pipeline.physics, kk_maya_pipeline.controllers, kk_maya_pipeline.importer, kk_maya_pipeline.ui, kk_maya_pipeline)]; kk_maya_pipeline.show_ui()";
+
+    // Launch immediately
+    python($pyCmd);
+
+    // Add button to active shelf if not already present
+    global string $gShelfTopLevel;
+    if (`tabLayout -exists $gShelfTopLevel`) {
+        string $curShelf = `tabLayout -q -selectTab $gShelfTopLevel`;
+        string $buttons[] = `shelfLayout -q -childArray $curShelf`;
+        int $exists = 0;
+        for ($b in $buttons) {
+            if (`shelfButton -exists $b` && `shelfButton -q -label $b` == "KK2Maya") {
+                $exists = 1;
+                break;
+            }
+        }
+        if (!$exists) {
+            shelfButton
+                -parent $curShelf
+                -label "KK2Maya"
+                -imageOverlayLabel "KK"
+                -annotation "KK -> Maya 2025 角色导入与绑定控制器"
+                -image1 "character.svg"
+                -sourceType "python"
+                -command $pyCmd;
+        }
+    }
+}
+
+kkMayaDragDropInstall();

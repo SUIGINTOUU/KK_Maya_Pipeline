@@ -1,0 +1,125 @@
+{
+  "version": "2.0",
+  "source_meshes": 250,
+  "calibration_meshes": 200,
+  "dataset_dir": "C:\\Users\\a1044\\.gemini\\antigravity\\scratch\\KK_SkinDataset",
+  "categories": {
+    "body": {
+      "meshes": 32,
+      "total_verts": 97658,
+      "mean_influences": 2.411,
+      "rigid_1bone_pct": 24.3,
+      "two_bone_pct": 34.0,
+      "multi_3plus_pct": 41.7,
+      "sigma_cm": 5.5,
+      "smooth_iters": 1
+    },
+    "clothes": {
+      "meshes": 112,
+      "total_verts": 223587,
+      "mean_influences": 3.38,
+      "rigid_1bone_pct": 4.0,
+      "two_bone_pct": 15.1,
+      "multi_3plus_pct": 80.8,
+      "sigma_cm": 5.5,
+      "smooth_iters": 1
+    },
+    "hair": {
+      "meshes": 8,
+      "total_verts": 24824,
+      "mean_influences": 2.798,
+      "rigid_1bone_pct": 28.0,
+      "two_bone_pct": 9.6,
+      "multi_3plus_pct": 62.4,
+      "sigma_cm": 4.0,
+      "smooth_iters": 1
+    },
+    "head": {
+      "meshes": 8,
+      "total_verts": 7280,
+      "mean_influences": 3.486,
+      "rigid_1bone_pct": 1.8,
+      "two_bone_pct": 15.8,
+      "multi_3plus_pct": 82.4,
+      "sigma_cm": 4.0,
+      "smooth_iters": 1
+    },
+    "heels": {
+      "meshes": 28,
+      "total_verts": 97045,
+      "mean_influences": 2.474,
+      "rigid_1bone_pct": 15.7,
+      "two_bone_pct": 40.2,
+      "multi_3plus_pct": 44.1,
+      "sigma_cm": 3.5,
+      "smooth_iters": 1
+    },
+    "shoes": {
+      "meshes": 12,
+      "total_verts": 22222,
+      "mean_influences": 2.353,
+      "rigid_1bone_pct": 9.0,
+      "two_bone_pct": 54.8,
+      "multi_3plus_pct": 36.2,
+      "sigma_cm": 3.5,
+      "smooth_iters": 1
+    }
+  },
+  "subcategories": {
+    "body_base": {
+      "meshes": 8,
+      "mean_influences": 2.436
+    },
+    "body_mod": {
+      "meshes": 7,
+      "mean_influences": 2.42
+    },
+    "body_uncensor": {
+      "meshes": 17,
+      "mean_influences": 2.395
+    },
+    "clothes_bot_skirt": {
+      "meshes": 33,
+      "mean_influences": 3.689
+    },
+    "clothes_mod": {
+      "meshes": 17,
+      "mean_influences": 3.291
+    },
+    "clothes_socks_gloves": {
+      "meshes": 32,
+      "mean_influences": 2.96
+    },
+    "clothes_top": {
+      "meshes": 7,
+      "mean_influences": 3.87
+    },
+    "clothes_underwear": {
+      "meshes": 23,
+      "mean_influences": 3.439
+    },
+    "hair": {
+      "meshes": 8,
+      "mean_influences": 2.798
+    },
+    "head": {
+      "meshes": 8,
+      "mean_influences": 3.486
+    },
+    "heels": {
+      "meshes": 28,
+      "mean_influences": 2.474
+    },
+    "shoes": {
+      "meshes": 12,
+      "mean_influences": 2.353
+    }
+  },
+  "heels_priors": {
+    "leg03_share": 0.0406,
+    "foot01_share": 0.55,
+    "foot02_share": 0.2,
+    "toes_share": 0.1289,
+    "mean_height_cm": 37.82
+  }
+}
