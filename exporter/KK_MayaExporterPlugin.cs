@@ -21,7 +21,7 @@ namespace KK_MayaExporter
     {
         public const string GUID = "com.local.kk.mayaexporter";
         public const string PluginName = "KK_MayaExporter";
-        public const string Version = "3.6.0";
+        public const string Version = "4.7.0";
 
         private ConfigEntry<int> _bridgePort;
         private TcpListener _bridgeListener;
@@ -29,8 +29,16 @@ namespace KK_MayaExporter
         private volatile bool _bridgeRunning;
         private readonly Queue<Action> _bridgeQueue = new Queue<Action>();
         private readonly object _bridgeLock = new object();
+        private readonly object _bridgeStateLock = new object();
         private string _lastBridgeExportDir = "";
         private string _lastBridgeExportError = "";
+        private string _lastBridgeExportFile = "";
+        private int _lastBridgeExportCount = 0;
+        private string _lastBridgeExportMetaJson = "";
+        private string _bridgeActiveTask = "";
+        private string _bridgePhase = "idle";
+        private string _bridgeActiveRequestId = "";
+        private int _bridgeRequestSeq = 0;
 
         // v3.6 In-game Intimate Debug Controller
         private bool _intimateDebugEnabled = false;
@@ -58,14 +66,14 @@ namespace KK_MayaExporter
         private ConfigEntry<bool> _exportHalfOff;
         private ConfigEntry<bool> _exportPhysics;
         private ConfigEntry<bool> _exportTextures;
+        private ConfigEntry<bool> _exportInactiveVariants;
         private ConfigEntry<bool> _showOnStart;
 
         private bool _uiVisible;
         private bool _isExporting;
-        private Rect _winRect = new Rect(40, 80, 480, 600);
-        private string _statusMsg = "就绪：Live Bridge 已启动 (F7 开关调试面板)。v3.6 支持游戏端隐私部位实时开合对比与一键穿脱。";
+        private Rect _winRect = new Rect(40, 80, 490, 715);
+        private string _statusMsg = "就绪：Live Bridge v3 已启动 (F7 开关调试面板)。v4.3 支持手势预设、Pose 采样、可选 PBR 参数与在线检视。";
         private string _lastExportDir = "";
-        private Vector2 _slotScrollPos;
         private Vector2 _logScrollPos;
 
         private List<ChaControl> _sceneCharas = new List<ChaControl>();
@@ -92,13 +100,19 @@ namespace KK_MayaExporter
 
         private static readonly string[] CommonTextureProps = new string[]
         {
-            "_MainTex", "_BaseMap", "_overtex1", "_overtex2", "_overtex3",
+            "_MainTex", "_MainTex2", "_MainTex3", "_BaseMap", "_overtex1", "_overtex2", "_overtex3",
             "_LineMask", "_NormalMap", "_NormalMapDetail", "_BumpMap", "_DetailNormalMap",
-            "_AlphaMask", "_ColorMask", "_DetailMainTex", "_DetailAlbedoMap", "_DetailMask", "_MaskTex",
-            "_HairGloss", "_expression",
-            "_Texture2", "_Texture3", "_Texture4", "_Texture5", "_Texture6", "_Texture7",
+            "_AlphaMask", "_AlphaTex", "_ColorMask", "_DetailMainTex", "_DetailAlbedoMap", "_DetailTex",
+            "_DetailMask", "_MaskTex", "_MaskMap", "_Mask", "_Mask1", "_Mask2",
+            "_HairGloss", "_GlossMap", "_expression", "_MatCap", "_MatCapMask", "_Ramp", "_ShadowMap",
+            "_PatternMask1", "_PatternMask2", "_PatternMask3", "_LiquidMask",
+            "_HeightMap", "_ParallaxMap", "_SubsurfaceMask", "_TranslucencyMap", "_ReflectTex",
+            "_Texture1", "_Texture2", "_Texture3", "_Texture4", "_Texture5", "_Texture6", "_Texture7",
             "_OverTex1", "_OverTex2", "_OverTex3",
-            "_EmissionMap", "_MetallicGlossMap", "_OcclusionMap"
+            "_EmissionMap", "_MetallicGlossMap", "_SpecGlossMap", "_OcclusionMap", "_NoiseTex", "_DissolveTex",
+            "_MatCap_Sampler", "_Set_MatcapMask", "_NormalMapForMatCap", "_Emissive_Tex",
+            "_HighColor_Tex", "_Set_HighColorMask", "_Set_RimLightMask",
+            "_1st_ShadeMap", "_2nd_ShadeMap", "_ShadingGradeMap", "_OutlineTex"
         };
 
         private void Awake()
@@ -112,6 +126,7 @@ namespace KK_MayaExporter
             _exportHalfOff = Config.Bind("Export", "ExportHalfOff", true, "导出服装半脱状态 (State=1)");
             _exportPhysics = Config.Bind("Export", "ExportPhysics", true, "导出 DynamicBone 飘带骨骼链与碰撞体");
             _exportTextures = Config.Bind("Export", "ExportTextures", true, "导出贴图 (PNG) 与材质参数");
+            _exportInactiveVariants = Config.Bind("Export", "ExportInactiveVariants", true, "导出道具隐藏变体/子件 (标记 active=false)");
             _showOnStart = Config.Bind("UI", "ShowOnStart", false, "启动时自动显示面板");
             _bridgePort = Config.Bind("LiveBridge", "Port", 17890, "Maya Live Bridge 本地监听端口");
             _uiVisible = _showOnStart.Value;
@@ -189,6 +204,23 @@ namespace KK_MayaExporter
             GUILayout.EndHorizontal();
 
             GUILayout.Space(6);
+            GUILayout.Label("手动导出 / 单独导出配置 (支持离线直接选文件):");
+            GUI.enabled = (!_isExporting && _cachedChara != null);
+            if (GUILayout.Button("手动导出当前角色 (完整角色包)", GUILayout.Height(26))) StartExport();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("导出渲染配置")) ManualExportRenderProfile();
+            if (GUILayout.Button("导出当前姿势")) ManualExportCurrentPose();
+            if (GUILayout.Button("导出全部手势")) ManualExportHandPresets();
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("导出动作片段")) ManualExportAnimeClip();
+            if (GUILayout.Button("导出当前机位")) ManualExportCamera();
+            if (GUILayout.Button("导出整场布局")) ManualExportLayout();
+            GUI.enabled = true;
+            if (GUILayout.Button("打开导出目录")) OpenExportFolder();
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6);
             bool newDbg = GUILayout.Toggle(_intimateDebugEnabled, " 启用游戏端隐私部位实时调试 (用于对比 Maya)");
             if (newDbg != _intimateDebugEnabled)
             {
@@ -206,7 +238,11 @@ namespace KK_MayaExporter
             if (GUILayout.Button("全部归零并恢复骨骼", GUILayout.Height(26))) ResetIntimateDebug(true);
             GUI.enabled = true;
 
-            GUILayout.Space(6);
+            if (_exportInactiveVariants != null)
+            {
+                _exportInactiveVariants.Value = GUILayout.Toggle(_exportInactiveVariants.Value, " 导出道具隐藏变体/子件 (active=false)");
+            }
+            GUILayout.Space(4);
             GUILayout.Label("Live Bridge / 调试日志:");
             _logScrollPos = GUILayout.BeginScrollView(_logScrollPos, GUILayout.Height(110));
             GUILayout.TextArea(_statusMsg, GUILayout.ExpandHeight(true));
@@ -321,6 +357,18 @@ namespace KK_MayaExporter
             _dbgVagL.Clear();
             _dbgVagR.Clear();
             _dbgVagF = _dbgVagB = _dbgVagRoot = _dbgKokan = _dbgAna = _dbgNipL = _dbgNipR = null;
+            for (int s = 0; s < _dbgBodySmrs.Count; s++)
+            {
+                SkinnedMeshRenderer smr = _dbgBodySmrs[s];
+                if (smr == null || smr.sharedMesh == null) continue;
+                int bcnt = smr.sharedMesh.blendShapeCount;
+                for (int b = 0; b < bcnt; b++)
+                {
+                    string bn = smr.sharedMesh.GetBlendShapeName(b).ToLowerInvariant();
+                    if (bn.Contains("vagina_open") || bn.Contains("vagina.open") || bn.Contains("kupa"))
+                        smr.SetBlendShapeWeight(b, 0f);
+                }
+            }
             _dbgBodySmrs.Clear();
             _dbgTargetChara = null;
             if (zeroSliders)
@@ -420,6 +468,217 @@ namespace KK_MayaExporter
             }
 
             StartCoroutine(ExportRoutine(_cachedChara, slotsToExport));
+        }
+
+        private void ManualExportRenderProfile()
+        {
+            try
+            {
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                string outDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_RenderPresets"), stamp + "_render_profile");
+                Directory.CreateDirectory(Path.Combine(outDir, "textures"));
+                MaterialRegistry tmpReg = new MaterialRegistry { OutDir = outDir, ExportTextures = true };
+                string rpJson = BuildRenderProfileJson(outDir, tmpReg);
+                string fp = Path.Combine(outDir, "render_profile.json");
+                File.WriteAllText(fp, rpJson, new UTF8Encoding(false));
+                _lastExportDir = outDir;
+                SetStatus("已单独导出渲染配置: " + fp);
+            }
+            catch (Exception ex) { SetStatus("导出渲染配置失败: " + ex.Message); }
+        }
+
+        private void ManualExportCurrentPose()
+        {
+            string err = StartBridgePoseExport(_selectedCharaIdx, "current", "", 0, 30, -1, -1, -1, 0f, null, "ui_pose");
+            SetStatus(string.IsNullOrEmpty(err) ? "已触发当前姿势导出 -> _PoseLibrary" : ("导出姿势失败: " + err));
+        }
+
+        private void ManualExportHandPresets()
+        {
+            string err = StartBridgeHandPresetsExport(_selectedCharaIdx, null, "ui_hands");
+            SetStatus(string.IsNullOrEmpty(err) ? "已触发全套手势预设导出 -> _PoseLibrary" : ("导出手势失败: " + err));
+        }
+
+        private void ManualExportAnimeClip()
+        {
+            string err = StartBridgeAnimeClipExport(_selectedCharaIdx, -1, -1, -1, 30, 120, 0f, 1f, 0f, -1, -999f, -999f, null, "ui_anim");
+            SetStatus(string.IsNullOrEmpty(err) ? "已触发当前动作片段导出 (30fps) -> _PoseLibrary" : ("导出动作失败: " + err));
+        }
+
+        private void ManualExportCamera()
+        {
+            try
+            {
+                string camDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "cameras");
+                Directory.CreateDirectory(camDir);
+                string fp = Path.Combine(camDir, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_camera.json");
+                File.WriteAllText(fp, BuildCameraJson(), new UTF8Encoding(false));
+                _lastExportDir = camDir;
+                SetStatus("已单独导出当前机位: " + fp);
+            }
+            catch (Exception ex) { SetStatus("导出机位失败: " + ex.Message); }
+        }
+
+        private void ManualExportLayout()
+        {
+            try
+            {
+                string layDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "layouts");
+                Directory.CreateDirectory(layDir);
+                string fp = Path.Combine(layDir, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_layout.json");
+                File.WriteAllText(fp, BuildLayoutJson(), new UTF8Encoding(false));
+                _lastExportDir = layDir;
+                SetStatus("已单独导出整场布局: " + fp);
+            }
+            catch (Exception ex) { SetStatus("导出布局失败: " + ex.Message); }
+        }
+
+        private void OpenExportFolder()
+        {
+            try
+            {
+                string target = (!string.IsNullOrEmpty(_lastExportDir) && Directory.Exists(_lastExportDir))
+                    ? _lastExportDir
+                    : _exportRootDir.Value;
+                if (!Directory.Exists(target)) Directory.CreateDirectory(target);
+                System.Diagnostics.Process.Start("explorer.exe", target);
+            }
+            catch (Exception ex) { SetStatus("打开目录失败: " + ex.Message); }
+        }
+
+        private static float NormalizeSignedAngleDeg(float deg)
+        {
+            float a = deg % 360f;
+            if (a > 180f) a -= 360f;
+            if (a < -180f) a += 360f;
+            return a;
+        }
+
+        private string BuildHeelMetaJson(ChaControl cha, int slot, Matrix4x4 worldToChar)
+        {
+            bool hasShoes = false;
+            string shoeName = "";
+            try
+            {
+                hasShoes = cha.IsClothes(7) || cha.IsClothes(8);
+                if (cha.fileStatus != null && cha.fileStatus.clothesState != null && cha.fileStatus.clothesState.Length > 8)
+                {
+                    if (cha.fileStatus.clothesState[7] >= 3 && cha.fileStatus.clothesState[8] >= 3)
+                        hasShoes = false;
+                }
+                if (hasShoes && cha.objClothes != null)
+                {
+                    GameObject sGo = (cha.objClothes.Length > 7 && cha.objClothes[7] != null) ? cha.objClothes[7]
+                                   : ((cha.objClothes.Length > 8 && cha.objClothes[8] != null) ? cha.objClothes[8] : null);
+                    if (sGo != null) shoeName = sGo.name;
+                }
+            }
+            catch { }
+
+            if (!hasShoes)
+            {
+                return "{\"hasShoes\":false,\"shoeName\":\"\",\"isHighHeel\":false,\"source\":\"none\",\"heelPitchDeg\":0,\"toeCounterDeg\":0,\"floorLiftCm\":0,\"soleSlopeDeg\":0,\"heelDropCm\":0,\"heelMinY\":0,\"toeMinY\":0}";
+            }
+
+            float minZ = float.MaxValue, maxZ = float.MinValue;
+            List<Vector3> leftPts = new List<Vector3>();
+            List<Vector3> allPts = new List<Vector3>();
+            try
+            {
+                int[] shoeKinds = new int[] { 7, 8 };
+                for (int ki = 0; ki < shoeKinds.Length; ki++)
+                {
+                    int k = shoeKinds[ki];
+                    if (cha.objClothes == null || k >= cha.objClothes.Length || cha.objClothes[k] == null) continue;
+                    Renderer[] rends = cha.objClothes[k].GetComponentsInChildren<Renderer>(true);
+                    for (int ri = 0; ri < rends.Length; ri++)
+                    {
+                        Renderer r = rends[ri];
+                        if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                        Mesh m = null;
+                        bool tempMesh = false;
+                        if (r is SkinnedMeshRenderer)
+                        {
+                            m = new Mesh();
+                            ((SkinnedMeshRenderer)r).BakeMesh(m);
+                            tempMesh = true;
+                        }
+                        else if (r.GetComponent<MeshFilter>() != null)
+                        {
+                            m = r.GetComponent<MeshFilter>().sharedMesh;
+                        }
+                        if (m != null && m.vertexCount > 0)
+                        {
+                            Vector3[] verts = m.vertices;
+                            Transform rt = r.transform;
+                            for (int vi = 0; vi < verts.Length; vi++)
+                            {
+                                Vector3 cp = worldToChar.MultiplyPoint3x4(rt.TransformPoint(verts[vi])) * 100f;
+                                allPts.Add(cp);
+                                if (cp.x < 0f)
+                                {
+                                    leftPts.Add(cp);
+                                    if (cp.z < minZ) minZ = cp.z;
+                                    if (cp.z > maxZ) maxZ = cp.z;
+                                }
+                            }
+                        }
+                        if (tempMesh && m != null) UnityEngine.Object.DestroyImmediate(m);
+                    }
+                }
+                if (leftPts.Count == 0 && allPts.Count > 0)
+                {
+                    leftPts = allPts;
+                    for (int i = 0; i < leftPts.Count; i++)
+                    {
+                        if (leftPts[i].z < minZ) minZ = leftPts[i].z;
+                        if (leftPts[i].z > maxZ) maxZ = leftPts[i].z;
+                    }
+                }
+            }
+            catch { }
+
+            float heelMinY = 0f, heelMinZ = 0f, toeMinY = 0f, toeMinZ = 0f, soleSlopeDeg = 0f, heelDropCm = 0f;
+            if (leftPts.Count > 0 && maxZ > minZ + 1f)
+            {
+                float zSpan = maxZ - minZ;
+                float heelCut = minZ + 0.35f * zSpan;
+                float toeCut = minZ + 0.65f * zSpan;
+                heelMinY = float.MaxValue;
+                toeMinY = float.MaxValue;
+                for (int i = 0; i < leftPts.Count; i++)
+                {
+                    Vector3 p = leftPts[i];
+                    if (p.z <= heelCut && p.y < heelMinY) { heelMinY = p.y; heelMinZ = p.z; }
+                    if (p.z >= toeCut && p.y < toeMinY) { toeMinY = p.y; toeMinZ = p.z; }
+                }
+                if (heelMinY < float.MaxValue * 0.5f && toeMinY < float.MaxValue * 0.5f)
+                {
+                    heelDropCm = toeMinY - heelMinY;
+                    soleSlopeDeg = Mathf.Atan2(heelDropCm, Mathf.Max(1f, toeMinZ - heelMinZ)) * Mathf.Rad2Deg;
+                }
+                else { heelMinY = 0f; toeMinY = 0f; }
+            }
+
+            bool isHighHeel = (soleSlopeDeg >= 8.0f && heelDropCm >= 1.5f);
+            float pitchDeg = isHighHeel ? Mathf.Clamp(soleSlopeDeg, 0f, 52f) : 0f;
+            float liftCm = (isHighHeel && heelMinY < 0f) ? -heelMinY * 0.7f : 0f;
+            string src = isHighHeel ? "geometry" : "none";
+
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"hasShoes\":true,\"shoeName\":\"{0}\",\"isHighHeel\":{1},\"source\":\"{2}\",\"heelPitchDeg\":{3:F2},\"toeCounterDeg\":{4:F2},\"floorLiftCm\":{5:F2},\"soleSlopeDeg\":{6:F2},\"heelDropCm\":{7:F2},\"heelMinY\":{8:F2},\"toeMinY\":{9:F2}}}",
+                EscapeJson(shoeName),
+                isHighHeel ? "true" : "false",
+                src,
+                pitchDeg,
+                -pitchDeg,
+                liftCm,
+                soleSlopeDeg,
+                heelDropCm,
+                heelMinY,
+                toeMinY
+            );
         }
 
         // =====================================================================
@@ -604,6 +863,10 @@ namespace KK_MayaExporter
                     t.localPosition = Vector3.zero;
                     t.localRotation = Quaternion.identity;
                 }
+                else if (n == "cf_J_eye_rs_L" || n == "cf_J_eye_rs_R" || n == "cm_J_eye_rs_L" || n == "cm_J_eye_rs_R")
+                {
+                    t.localRotation = Quaternion.identity;
+                }
                 else if (n == "cf_j_hips" || n == "cm_j_hips")
                 {
                     t.rotation = charRot;
@@ -785,8 +1048,10 @@ namespace KK_MayaExporter
             public int ParentId;
             public bool HasParent;
             public string Name;
+            public string Role = "";
             public Vector3 Pos;
             public Quaternion Rot;
+            public Vector3 LocalScale;
         }
 
         private class BoneCollector
@@ -812,7 +1077,8 @@ namespace KK_MayaExporter
                         HasParent = hasParent,
                         Name = t.name,
                         Pos = WorldToChar.MultiplyPoint3x4(t.position),
-                        Rot = InvCharRot * t.rotation
+                        Rot = InvCharRot * t.rotation,
+                        LocalScale = t.localScale
                     };
                     if (!hasParent) break;
                     t = t.parent;
@@ -852,6 +1118,8 @@ namespace KK_MayaExporter
             public bool Active;
             public int VertexCount;
             public int BlendShapeCount;
+            public string ShadowCasting = "On";
+            public bool ReceiveShadows = true;
             public List<string> BlendShapeNames = new List<string>();
             public GameObject SourceObject;
         }
@@ -867,6 +1135,11 @@ namespace KK_MayaExporter
             _lastBridgeExportError = "";
             ResetIntimateDebug(false);
             CharacterSnapshot snap = CaptureSnapshot(cha);
+            Dictionary<string, Quaternion> liveRots = CaptureJointLocalRotations(cha, false);
+            Vector3 liveHipsPos = CaptureHipsLocalPos(cha);
+            string liveExprJson = CaptureExpressionStateJson(cha);
+            Dictionary<string, Quaternion> restRots = null;
+            Vector3 restHipsPos = Vector3.zero;
             string outDir = "";
             Exception exportError = null;
 
@@ -883,12 +1156,19 @@ namespace KK_MayaExporter
 
                 SetStatus("1/6 准备角色姿态与表情...");
                 if (_resetExpression.Value) ApplyDefaultExpression(cha);
-                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
             }
             catch (Exception ex) { exportError = ex; }
 
             if (exportError == null)
             {
+                yield return null;
+                try
+                {
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    restRots = CaptureJointLocalRotations(cha, false);
+                    restHipsPos = CaptureHipsLocalPos(cha);
+                }
+                catch (Exception ex) { exportError = ex; }
                 yield return null;
                 yield return new WaitForEndOfFrame();
             }
@@ -925,12 +1205,17 @@ namespace KK_MayaExporter
                     SetStatus("2/6 脱衣准备完整裸体基础模型...");
                     cha.SetClothesStateAll(3);
                     if (_resetExpression.Value) ApplyDefaultExpression(cha);
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
                 }
                 catch (Exception ex) { exportError = ex; }
 
                 if (exportError == null)
                 {
+                    yield return null;
+                    try
+                    {
+                        if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    }
+                    catch (Exception ex) { exportError = ex; }
                     yield return null;
                     yield return new WaitForEndOfFrame();
                 }
@@ -995,7 +1280,9 @@ namespace KK_MayaExporter
                                 string rnLow = rend.gameObject.name.ToLowerInvariant();
                                 bool isIntimateInner = rnLow.Contains("vagina") || rnLow.Contains("canal") || rnLow.Contains("kokan")
                                     || rnLow.Contains("inner") || rnLow.Contains("pussy") || rnLow.Contains("labia")
-                                    || rnLow.Contains("clit") || rnLow.Contains("womb") || rnLow.Contains("anus");
+                                    || rnLow.Contains("clit") || rnLow.Contains("womb") || rnLow.Contains("anus")
+                                    || rnLow.Contains("dan") || rnLow.Contains("penis") || rnLow.Contains("tama")
+                                    || rnLow.Contains("dick") || rnLow.Contains("balls") || rnLow.Contains("clitoris");
                                 if (!isIntimateInner) continue;
                             }
                             visitedBaseRenderers.Add(rend);
@@ -1082,10 +1369,18 @@ namespace KK_MayaExporter
                 {
                     cha.SetClothesStateAll(0);
                     if (_resetExpression.Value) ApplyDefaultExpression(cha);
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
                 }
                 catch (Exception ex) { exportError = ex; }
 
+                if (exportError != null) break;
+                yield return null;
+                try
+                {
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    restRots = CaptureJointLocalRotations(cha, false);
+                    restHipsPos = CaptureHipsLocalPos(cha);
+                }
+                catch (Exception ex) { exportError = ex; }
                 if (exportError != null) break;
                 yield return null;
                 yield return new WaitForEndOfFrame();
@@ -1200,30 +1495,65 @@ namespace KK_MayaExporter
                         if (accParts.Count > 0)
                         {
                             string accDisplayName = !string.IsNullOrEmpty(accEntry.DisplayName) ? accEntry.DisplayName : accGo.name;
+                            Transform accTr = accGo.transform;
+                            Transform accPar = accTr != null ? accTr.parent : null;
+                            string accParentBone = accPar != null ? accPar.name : "";
+                            string attachSlotName = FindNearestAttachSlotName(accTr);
+                            AccessorySemanticInfo sem = ClassifyAccessorySemantics(accGo, a, accDisplayName, attachSlotName);
+                            bool accIsRigid = true;
+                            for (int pi = 0; pi < accParts.Count; pi++)
+                            {
+                                if (accParts[pi].IsSkinned) accIsRigid = false;
+                            }
+                            Vector3 alp = accTr != null ? accTr.localPosition : Vector3.zero;
+                            Quaternion alr = accTr != null ? accTr.localRotation : Quaternion.identity;
+                            Vector3 als = accTr != null ? accTr.localScale : Vector3.one;
                             accJsonList.Add(string.Format(
                                 CultureInfo.InvariantCulture,
-                                "        {{\n          \"accIndex\": {0},\n          \"name\": \"{1}\",\n          \"defaultVisible\": {2},\n          \"parts\": [\n{3}\n          ]\n        }}",
+                                "        {{\n          \"accIndex\": {0},\n          \"name\": \"{1}\",\n          \"defaultVisible\": {2},\n          \"parentBoneName\": \"{4}\",\n          \"attachSlotName\": \"{5}\",\n          \"slotTag\": \"{18}\",\n          \"semanticType\": \"{19}\",\n          \"isHairLike\": {20},\n          \"confidence\": {21:F2},\n          \"reasons\": [{22}],\n          \"hasHairShader\": {23},\n          \"hasOverlayPair\": {24},\n          \"isRigid\": {6},\n          \"hasDynamicBone\": {7},\n          \"localPos\": [{8:R},{9:R},{10:R}],\n          \"localRot\": [{11:R},{12:R},{13:R},{14:R}],\n          \"localScale\": [{15:R},{16:R},{17:R}],\n          \"parts\": [\n{3}\n          ]\n        }}",
                                 a,
                                 EscapeJson(accDisplayName),
                                 accShown ? "true" : "false",
-                                string.Join(",\n", accParts.Select(p => PartInfoToJson(p, "            ")).ToArray())
+                                string.Join(",\n", accParts.Select(p => PartInfoToJson(p, "            ")).ToArray()),
+                                EscapeJson(accParentBone),
+                                EscapeJson(attachSlotName),
+                                accIsRigid ? "true" : "false",
+                                sem.HasDynamicBone ? "true" : "false",
+                                alp.x, alp.y, alp.z,
+                                alr.x, alr.y, alr.z, alr.w,
+                                als.x, als.y, als.z,
+                                EscapeJson(accGo.name),
+                                EscapeJson(sem.SemanticType),
+                                sem.IsHairLike ? "true" : "false",
+                                sem.Confidence,
+                                JoinQuotedStrings(sem.Reasons),
+                                sem.HasHairShader ? "true" : "false",
+                                sem.HasOverlayPair ? "true" : "false"
                             ));
                         }
                     }
 
                     if (_exportPhysics.Value)
                     {
-                        CollectDynamicBones(charRootTr, boneCol, exportedPhysicsRoots, physicsJsonEntries, slot);
+                        Dictionary<GameObject, string> accNameByGo = new Dictionary<GameObject, string>();
+                        for (int ai = 0; ai < allAccs.Count; ai++)
+                        {
+                            if (allAccs[ai].RootGo != null && !string.IsNullOrEmpty(allAccs[ai].DisplayName))
+                                accNameByGo[allAccs[ai].RootGo] = allAccs[ai].DisplayName;
+                        }
+                        CollectDynamicBones(charRootTr, boneCol, new HashSet<int>(), physicsJsonEntries, slot, accNameByGo);
                     }
 
+            string heelMetaJson = BuildHeelMetaJson(cha, slot, worldToChar);
                     outfitSlotJsonEntries.Add(string.Format(
                         CultureInfo.InvariantCulture,
-                        "    {{\n      \"slotIndex\": {0},\n      \"name\": \"{1}\",\n      \"bodyAlphaMask\": \"{2}\",\n      \"clothes\": {{\n{3}\n      }},\n      \"accessories\": [\n{4}\n      ]\n    }}",
+                        "    {{\n      \"slotIndex\": {0},\n      \"name\": \"{1}\",\n      \"bodyAlphaMask\": \"{2}\",\n      \"heelMeta\": {5},\n      \"clothes\": {{\n{3}\n      }},\n      \"accessories\": [\n{4}\n      ]\n    }}",
                         slot,
                         EscapeJson(slotName),
                         EscapeJson(bodyMaskRel),
                         string.Join(",\n", clothesKindsJson.ToArray()),
-                        string.Join(",\n", accJsonList.ToArray())
+                        string.Join(",\n", accJsonList.ToArray()),
+                        heelMetaJson
                     ));
                 }
                 catch (Exception ex) { exportError = ex; }
@@ -1241,12 +1571,43 @@ namespace KK_MayaExporter
                     string materialsJson = "{\n  \"materials\": [\n" + string.Join(",\n", matReg.MaterialJsonList.ToArray()) + "\n  ]\n}\n";
                     File.WriteAllText(Path.Combine(outDir, "materials.json"), materialsJson, new UTF8Encoding(false));
 
-                    string physicsJson = "{\n  \"chains\": [\n" + string.Join(",\n", physicsJsonEntries.ToArray()) + "\n  ]\n}\n";
+                    float bustSoft = 0.5f;
+                    float bustWeight = 0.5f;
+                    try
+                    {
+                        if (cha.fileBody != null)
+                        {
+                            bustSoft = cha.fileBody.bustSoftness;
+                            bustWeight = cha.fileBody.bustWeight;
+                        }
+                    }
+                    catch { }
+                    string physicsJson = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\n  \"bustSoftness\": {0:F4},\n  \"bustWeight\": {1:F4},\n  \"chains\": [\n{2}\n  ]\n}}\n",
+                        bustSoft, bustWeight, string.Join(",\n", physicsJsonEntries.ToArray())
+                    );
                     File.WriteAllText(Path.Combine(outDir, "physics.json"), physicsJson, new UTF8Encoding(false));
 
+                    float hohoRate = 0f;
+                    try { if (cha.fileStatus != null) hohoRate = cha.fileStatus.hohoAkaRate; } catch { }
+                    if (restRots != null && liveRots != null)
+                    {
+                        string curPoseJson = BuildSinglePoseJson(
+                            charName + "_Current", "Current", cha.sex,
+                            restRots, liveRots, restHipsPos, liveHipsPos, liveExprJson, new int[] { -1, -1 }
+                        );
+                        File.WriteAllText(Path.Combine(outDir, "current_pose.json"), curPoseJson, new UTF8Encoding(false));
+                    }
+                    try
+                    {
+                        string rpJson = BuildRenderProfileJson(outDir, matReg);
+                        File.WriteAllText(Path.Combine(outDir, "render_profile.json"), rpJson, new UTF8Encoding(false));
+                    }
+                    catch { }
                     string manifestJson = string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{\n  \"format\": \"kk_maya_v2\",\n  \"exporter\": \"{0} v{1}\",\n  \"characterName\": \"{2}\",\n  \"sex\": \"{7}\",\n  \"exportedAt\": \"{3}\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"studioWorldTransform\": {{\"pos\":[{8},{9},{10}],\"rot\":[{11},{12},{13},{14}]}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"expressions\": \"expressions.json\",\n  \"physics\": \"physics.json\",\n  \"defaultSlotIndex\": {4},\n  \"baseParts\": [\n{5}\n  ],\n  \"outfits\": [\n{6}\n  ]\n}}\n",
+                        "{{\n  \"format\": \"kk_maya_v2\",\n  \"exporter\": \"{0} v{1}\",\n  \"characterName\": \"{2}\",\n  \"sex\": \"{7}\",\n  \"hohoAkaRate\": {15:F4},\n  \"exportedAt\": \"{3}\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"studioWorldTransform\": {{\"pos\":[{8},{9},{10}],\"rot\":[{11},{12},{13},{14}]}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"expressions\": \"expressions.json\",\n  \"physics\": \"physics.json\",\n  \"currentPose\": \"current_pose.json\",\n  \"renderProfile\": \"render_profile.json\",\n  \"defaultSlotIndex\": {4},\n  \"baseParts\": [\n{5}\n  ],\n  \"outfits\": [\n{6}\n  ]\n}}\n",
                         EscapeJson(PluginName),
                         EscapeJson(Version),
                         EscapeJson(charName),
@@ -1261,7 +1622,8 @@ namespace KK_MayaExporter
                         charRootTr.rotation.x.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.rotation.y.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.rotation.z.ToString("R", CultureInfo.InvariantCulture),
-                        charRootTr.rotation.w.ToString("R", CultureInfo.InvariantCulture)
+                        charRootTr.rotation.w.ToString("R", CultureInfo.InvariantCulture),
+                        hohoRate
                     );
                     File.WriteAllText(Path.Combine(outDir, "kk_maya_manifest.json"), manifestJson, new UTF8Encoding(false));
 
@@ -1389,17 +1751,33 @@ namespace KK_MayaExporter
                 return true;
 
             Material[] mats = rend.sharedMaterials;
-            if (mats != null && mats.Length > 0 && mats[0] != null && mats[0].shader != null)
+            bool isMnpb = (n == "o_mnpb");
+            if (mats != null && mats.Length > 0)
             {
-                string sn = mats[0].shader.name.ToLowerInvariant();
-                if (sn.Contains("bonelyfans") || sn.Contains("shadowcast") || sn.Contains("alphamaskmultiply")
-                    || sn.EndsWith("/mnpb") || sn.Contains("mosaic") || sn.Contains("censor"))
+                int nonNullMats = 0;
+                int skipMatCount = 0;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    Material m = mats[i];
+                    if (m == null || m.shader == null) continue;
+                    nonNullMats++;
+                    string sn = m.shader.name.ToLowerInvariant();
+                    if (sn.Contains("bonelyfans") || sn.Contains("shadowcast") || sn.Contains("alphamaskmultiply")
+                        || sn.EndsWith("/mnpb") || sn.Contains("mosaic") || sn.Contains("censor"))
+                    {
+                        skipMatCount++;
+                    }
+                    else if (isMnpb && (sn.Contains("mnpb") || sn.Contains("moz") || sn.Contains("unlit")))
+                    {
+                        return true;
+                    }
+                }
+                if (nonNullMats > 0 && skipMatCount == nonNullMats)
                     return true;
-                // Only skip o_mnpb if it actually uses a mosaic/mnpb/hidden shader (preserve uncensor inner meshes!)
-                if (n == "o_mnpb" && (sn.Contains("mnpb") || sn.Contains("moz") || sn.Contains("unlit")))
+                if (isMnpb && nonNullMats == 0)
                     return true;
             }
-            else if (n == "o_mnpb")
+            else if (isMnpb)
             {
                 return true;
             }
@@ -1461,10 +1839,21 @@ namespace KK_MayaExporter
                 bool origRendEnabled = smr.enabled;
                 bool wasActiveInHierarchy = origRendEnabled && smr.gameObject.activeInHierarchy;
 
-                // Unity 5.6 BakeMesh skips BlendShapes on inactive SMRs (e.g. o_tang, cf_O_namida_*),
-                // so activate temporarily during base + BlendShape baking and restore immediately after.
-                if (exportBlendShapes && srcMesh.blendShapeCount > 0 && !origGoActive)
-                    smr.gameObject.SetActive(true);
+                // Unity 5.6 BakeMesh skips BlendShapes on inactive SMRs or inactive ancestors,
+                // so recursively activate inactive ancestors top-down and restore in reverse order.
+                List<GameObject> activatedAncestors = new List<GameObject>();
+                if (exportBlendShapes && srcMesh.blendShapeCount > 0)
+                {
+                    Transform curAnc = smr.transform;
+                    while (curAnc != null)
+                    {
+                        if (!curAnc.gameObject.activeSelf)
+                            activatedAncestors.Add(curAnc.gameObject);
+                        curAnc = curAnc.parent;
+                    }
+                    for (int ai = activatedAncestors.Count - 1; ai >= 0; ai--)
+                        activatedAncestors[ai].SetActive(true);
+                }
                 if (exportBlendShapes && srcMesh.blendShapeCount > 0 && !origRendEnabled)
                     smr.enabled = true;
 
@@ -1565,7 +1954,8 @@ namespace KK_MayaExporter
                     if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, prevWeights[b]);
                 }
                 if (smr.enabled != origRendEnabled) smr.enabled = origRendEnabled;
-                if (smr.gameObject.activeSelf != origGoActive) smr.gameObject.SetActive(origGoActive);
+                for (int ai = 0; ai < activatedAncestors.Count; ai++)
+                    activatedAncestors[ai].SetActive(false);
 
                 // Extract secondary UV channels (uv2=nipples, uv3=underhair/pubic, uv4=extra) directly from srcMesh
                 List<KeyValuePair<int, Vector2[]>> extraUvs = CollectExtraUVs(srcMesh, verts.Length);
@@ -1589,6 +1979,8 @@ namespace KK_MayaExporter
                     Active = wasActiveInHierarchy,
                     VertexCount = verts.Length,
                     BlendShapeCount = bsNames.Count,
+                    ShadowCasting = rend.shadowCastingMode.ToString(),
+                    ReceiveShadows = rend.receiveShadows,
                     BlendShapeNames = bsNames,
                     SourceObject = rend.gameObject
                 };
@@ -1597,6 +1989,8 @@ namespace KK_MayaExporter
             {
                 // Rigid MeshRenderer (accessories / hair ornaments)
                 Matrix4x4 objToChar = worldToChar * rend.transform.localToWorldMatrix;
+                Matrix4x4 normalMat = objToChar.inverse.transpose;
+                bool flipWinding = objToChar.determinant < 0f;
                 Vector3[] rawVerts = srcMesh.vertices;
                 Vector3[] rawNorms = srcMesh.normals;
                 uvs = srcMesh.uv;
@@ -1609,7 +2003,7 @@ namespace KK_MayaExporter
                 {
                     norms = new Vector3[rawNorms.Length];
                     for (int i = 0; i < rawNorms.Length; i++)
-                        norms[i] = objToChar.MultiplyVector(rawNorms[i]).normalized;
+                        norms[i] = normalMat.MultiplyVector(rawNorms[i]).normalized;
                 }
                 else
                 {
@@ -1617,7 +2011,19 @@ namespace KK_MayaExporter
                 }
 
                 for (int s = 0; s < subCount; s++)
-                    subIndices[s] = srcMesh.GetTriangles(s);
+                {
+                    int[] tris = srcMesh.GetTriangles(s);
+                    if (flipWinding && tris != null)
+                    {
+                        for (int ti = 0; ti + 2 < tris.Length; ti += 3)
+                        {
+                            int tmp = tris[ti + 1];
+                            tris[ti + 1] = tris[ti + 2];
+                            tris[ti + 2] = tmp;
+                        }
+                    }
+                    subIndices[s] = tris;
+                }
 
                 Transform anc = FindAttachBone(rend.transform, boneCol);
                 if (anc != null)
@@ -1647,6 +2053,8 @@ namespace KK_MayaExporter
                 Active = rend.enabled && rend.gameObject.activeInHierarchy,
                 VertexCount = verts.Length,
                 BlendShapeCount = bsNames.Count,
+                ShadowCasting = rend.shadowCastingMode.ToString(),
+                ReceiveShadows = rend.receiveShadows,
                 BlendShapeNames = bsNames,
                 SourceObject = rend.gameObject
             };
@@ -1848,14 +2256,19 @@ namespace KK_MayaExporter
             visited.Add(rec.Id);
 
             bool hasParent = rec.HasParent && col.Records.ContainsKey(rec.ParentId);
+            string rolePart = string.IsNullOrEmpty(rec.Role)
+                ? ""
+                : string.Format(CultureInfo.InvariantCulture, ",\n      \"role\": \"{0}\"", EscapeJson(rec.Role));
             outList.Add(string.Format(
                 CultureInfo.InvariantCulture,
-                "    {{\n      \"id\": {0},\n      \"parentId\": {1},\n      \"name\": \"{2}\",\n      \"wpos\": [{3:F6}, {4:F6}, {5:F6}],\n      \"wrot\": [{6:F6}, {7:F6}, {8:F6}, {9:F6}]\n    }}",
+                "    {{\n      \"id\": {0},\n      \"parentId\": {1},\n      \"name\": \"{2}\",\n      \"wpos\": [{3:F6}, {4:F6}, {5:F6}],\n      \"wrot\": [{6:F6}, {7:F6}, {8:F6}, {9:F6}],\n      \"lscale\": [{10:F6}, {11:F6}, {12:F6}]{13}\n    }}",
                 rec.Id,
                 hasParent ? rec.ParentId.ToString(CultureInfo.InvariantCulture) : "null",
                 EscapeJson(rec.Name),
                 rec.Pos.x, rec.Pos.y, rec.Pos.z,
-                rec.Rot.x, rec.Rot.y, rec.Rot.z, rec.Rot.w
+                rec.Rot.x, rec.Rot.y, rec.Rot.z, rec.Rot.w,
+                rec.LocalScale.x, rec.LocalScale.y, rec.LocalScale.z,
+                rolePart
             ));
 
             List<BoneRecord> kids;
@@ -1947,8 +2360,23 @@ namespace KK_MayaExporter
             );
         }
 
+        private static bool IsSlotOutfitTransform(Transform t, Transform charRoot)
+        {
+            Transform cur = t;
+            while (cur != null && cur != charRoot)
+            {
+                string n = cur.name;
+                if (n.StartsWith("ct_", StringComparison.OrdinalIgnoreCase) ||
+                    n.StartsWith("ca_slot", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                cur = cur.parent;
+            }
+            return false;
+        }
+
         private void CollectDynamicBones(
-            Transform charRoot, BoneCollector boneCol, HashSet<int> exportedRoots, List<string> outEntries, int slotIndex)
+            Transform charRoot, BoneCollector boneCol, HashSet<int> exportedRoots, List<string> outEntries, int slotIndex,
+            Dictionary<GameObject, string> accNameByGo = null)
         {
             MonoBehaviour[] mbs = charRoot.GetComponentsInChildren<MonoBehaviour>(true);
             for (int i = 0; i < mbs.Length; i++)
@@ -1960,15 +2388,20 @@ namespace KK_MayaExporter
                 {
                     DynamicBone db = (DynamicBone)mb;
                     if (db.m_Root == null) continue;
+                    if (slotIndex < 0 && IsSlotOutfitTransform(db.m_Root, charRoot)) continue;
                     int key = db.m_Root.GetInstanceID();
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
 
-                    List<List<int>> chains = ExtractBoneChains(db.m_Root, db.m_Exclusions, boneCol);
+                    int prunedTips = 0;
+                    List<List<int>> chains = ExtractBoneChains(db.m_Root, db.m_Exclusions, boneCol, out prunedTips);
                     if (chains.Count == 0) continue;
+                    PhysicsMeta pm = ClassifyPhysicsMeta(db.m_Root, accNameByGo);
+                    string pName = string.IsNullOrEmpty(pm.SlotTag)
+                        ? (db.gameObject.name + "_" + db.m_Root.name)
+                        : (pm.SlotTag + "_" + db.m_Root.name);
                     outEntries.Add(FormatPhysicsJson(
-                        db.gameObject.name + "_" + db.m_Root.name, "DynamicBone",
-                        ClassifyPhysicsCategory(db.m_Root), slotIndex,
+                        pName, "DynamicBone", pm, slotIndex, prunedTips,
                         db.m_Root.GetInstanceID(), db.m_Root.name,
                         db.m_Damping, db.m_Elasticity, db.m_Stiffness, db.m_Inert, db.m_Radius,
                         db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol
@@ -1982,11 +2415,13 @@ namespace KK_MayaExporter
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
 
-                    List<List<int>> chains = ExtractBoneChains(db.m_Root, null, boneCol);
+                    int prunedTips = 0;
+                    List<List<int>> chains = ExtractBoneChains(db.m_Root, null, boneCol, out prunedTips);
                     if (chains.Count == 0) continue;
+                    PhysicsMeta pm = ClassifyPhysicsMeta(db.m_Root, accNameByGo);
                     outEntries.Add(FormatPhysicsJson(
                         string.IsNullOrEmpty(db.comment) ? db.m_Root.name : db.comment, "DynamicBone_Ver01",
-                        ClassifyPhysicsCategory(db.m_Root), slotIndex,
+                        pm, slotIndex, prunedTips,
                         db.m_Root.GetInstanceID(), db.m_Root.name,
                         db.m_Damping, db.m_Elasticity, db.m_Stiffness, db.m_Inert, db.m_Radius,
                         db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol
@@ -2002,6 +2437,7 @@ namespace KK_MayaExporter
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
 
+                    int prunedTips = 0;
                     List<List<int>> chains = new List<List<int>>();
                     if (db.Bones != null && db.Bones.Count > 1)
                     {
@@ -2018,32 +2454,260 @@ namespace KK_MayaExporter
                     }
                     else
                     {
-                        chains = ExtractBoneChains(root, null, boneCol);
+                        chains = ExtractBoneChains(root, null, boneCol, out prunedTips);
                     }
                     if (chains.Count == 0) continue;
 
+                    float dmp, ela, stf, inr, rad;
+                    ReadDbVer02Params(db, out dmp, out ela, out stf, out inr, out rad);
+                    PhysicsMeta pm = ClassifyPhysicsMeta(root, accNameByGo);
                     outEntries.Add(FormatPhysicsJson(
                         string.IsNullOrEmpty(db.Comment) ? root.name : db.Comment, "DynamicBone_Ver02",
-                        ClassifyPhysicsCategory(root), slotIndex,
+                        pm, slotIndex, prunedTips,
                         root.GetInstanceID(), root.name,
-                        0.15f, 0.25f, 0.1f, 0.1f, 0.05f,
+                        dmp, ela, stf, inr, rad,
                         db.Gravity, db.Force, chains, db.Colliders, boneCol
                     ));
                 }
             }
         }
 
-        private static List<List<int>> ExtractBoneChains(Transform root, List<Transform> exclusions, BoneCollector boneCol)
+        private static void ReadDbVer02Params(
+            DynamicBone_Ver02 db, out float damping, out float elasticity, out float stiffness, out float inert, out float radius)
+        {
+            damping = 0.15f; elasticity = 0.25f; stiffness = 0.1f; inert = 0.1f; radius = 0.05f;
+            if (db == null) return;
+            try
+            {
+                Type t = db.GetType();
+                object target = db;
+                FieldInfo pField = t.GetField("PatternsParams", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (pField != null)
+                {
+                    IList list = pField.GetValue(db) as IList;
+                    if (list != null && list.Count > 0 && list[0] != null) target = list[0];
+                }
+                damping = ReadFloatMember(target, t, damping, "Damping", "m_Damping");
+                elasticity = ReadFloatMember(target, t, elasticity, "Elasticity", "m_Elasticity");
+                stiffness = ReadFloatMember(target, t, stiffness, "Stiffness", "m_Stiffness");
+                inert = ReadFloatMember(target, t, inert, "Inert", "m_Inert");
+                radius = ReadFloatMember(target, t, radius, "Radius", "m_Radius", "NextBoneLength");
+            }
+            catch { }
+        }
+
+        private static float ReadFloatMember(object obj, Type fallbackType, float defVal, params string[] names)
+        {
+            Type ot = obj != null ? obj.GetType() : fallbackType;
+            for (int i = 0; i < names.Length; i++)
+            {
+                FieldInfo fi = ot.GetField(names[i], BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (fi != null && fi.FieldType == typeof(float)) return (float)fi.GetValue(obj);
+                PropertyInfo pi = ot.GetProperty(names[i], BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (pi != null && pi.PropertyType == typeof(float)) return (float)pi.GetValue(obj, null);
+            }
+            return defVal;
+        }
+
+        private class AccessorySemanticInfo
+        {
+            public string SemanticType = "accessory"; // base_hair, hair_in_acc, hair_ornament, glasses_face, ear_horn_head, hand_prop, tail_wing_back, accessory
+            public bool IsHairLike = false;
+            public float Confidence = 0.5f;
+            public List<string> Reasons = new List<string>();
+            public bool HasHairShader = false;
+            public bool HasOverlayPair = false;
+            public bool HasDynamicBone = false;
+        }
+
+        private class PhysicsMeta
+        {
+            public string Category = "clothes";      // hair, accessory, clothes, bust, butt
+            public string OwnerScope = "clothes";    // base_hair, acc_hair, accessory, clothes, bust, butt
+            public string SemanticType = "";
+            public string SlotTag = "";
+            public bool FromAccessorySlot = false;
+            public string FullPath = "";
+        }
+
+        private static string JoinQuotedStrings(List<string> items)
+        {
+            if (items == null || items.Count == 0) return "";
+            List<string> q = new List<string>(items.Count);
+            for (int i = 0; i < items.Count; i++) q.Add("\"" + EscapeJson(items[i]) + "\"");
+            return string.Join(",", q.ToArray());
+        }
+
+        private static bool ContainsAny(string text, params string[] keys)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (text.Contains(keys[i])) return true;
+            }
+            return false;
+        }
+
+        private static AccessorySemanticInfo ClassifyAccessorySemantics(GameObject accGo, int accIndex, string displayName, string attachSlotName)
+        {
+            AccessorySemanticInfo info = new AccessorySemanticInfo();
+            if (accGo == null) return info;
+
+            string slotLow = (attachSlotName ?? "").ToLowerInvariant();
+            string nameLow = ((displayName ?? "") + " " + accGo.name).ToLowerInvariant();
+            bool isHeadSlot = slotLow.StartsWith("a_n_head") || slotLow.StartsWith("a_n_hair") || slotLow == "cf_j_head" || slotLow == "cm_j_head";
+            bool isFaceSlot = slotLow.Contains("megane") || slotLow.Contains("nose") || slotLow.Contains("mouth");
+            bool isEarSlot = slotLow.Contains("ear");
+            bool isHandSlot = slotLow.Contains("hand") || slotLow.Contains("wrist");
+            bool isBackWaistSlot = slotLow.Contains("back") || slotLow.Contains("waist_b");
+
+            info.HasDynamicBone = (accGo.GetComponentsInChildren<DynamicBone>(true).Length > 0
+                || accGo.GetComponentsInChildren<DynamicBone_Ver01>(true).Length > 0
+                || accGo.GetComponentsInChildren<DynamicBone_Ver02>(true).Length > 0);
+
+            Renderer[] rends = accGo.GetComponentsInChildren<Renderer>(true);
+            int totalVerts = 0;
+            int maxBones = 0;
+            Dictionary<string, int> vertBonePairs = new Dictionary<string, int>();
+            for (int i = 0; i < rends.Length; i++)
+            {
+                Renderer r = rends[i];
+                if (r == null) continue;
+                SkinnedMeshRenderer smr = r as SkinnedMeshRenderer;
+                MeshFilter mf = r.GetComponent<MeshFilter>();
+                Mesh m = smr != null ? smr.sharedMesh : (mf != null ? mf.sharedMesh : null);
+                int vc = m != null ? m.vertexCount : 0;
+                int bc = (smr != null && smr.bones != null) ? smr.bones.Length : 0;
+                totalVerts += vc;
+                if (bc > maxBones) maxBones = bc;
+                if (vc >= 200)
+                {
+                    string pairKey = vc.ToString(CultureInfo.InvariantCulture) + "_" + bc.ToString(CultureInfo.InvariantCulture);
+                    if (vertBonePairs.ContainsKey(pairKey)) info.HasOverlayPair = true;
+                    else vertBonePairs[pairKey] = 1;
+                }
+                Material[] mats = r.sharedMaterials;
+                if (mats != null)
+                {
+                    for (int mi = 0; mi < mats.Length; mi++)
+                    {
+                        Material mat = mats[mi];
+                        if (mat == null || mat.shader == null) continue;
+                        string sn = mat.shader.name.ToLowerInvariant();
+                        if (sn.Contains("main_hair") || sn.Contains("toon_hair") || sn.Contains("hair_front") || sn.Contains("hair_back"))
+                            info.HasHairShader = true;
+                    }
+                }
+            }
+
+            bool hasHeadOnlyOrnamentName = ContainsAny(nameLow,
+                "fashi", "toushi", "kanzashi", "hairpin", "hairclip", "hairband", "headband",
+                "crown", "tiara", "hat", "cap", "beret", "veil", "comb", "barrette", "scrunchie",
+                "hairacc", "hair_acc", "发饰", "头饰", "发卡", "发夹", "发箍", "髪飾", "王冠", "冠", "帽", "簪");
+            bool hasGenericOrnamentName = ContainsAny(nameLow, "ribbon", "bow", "flower", "pin", "clip", "ornament", "蝴蝶结", "花");
+            bool isOrnamentMatch = hasHeadOnlyOrnamentName || (isHeadSlot && hasGenericOrnamentName);
+            bool hasHairName = ContainsAny(nameLow,
+                "hair", "toufa", "kami", "bang", "ahoge", "twin", "pony", "braid", "side",
+                "头发", "发型", "刘海", "前髪", "後髪", "横髪");
+            bool hasGlassesName = ContainsAny(nameLow, "glasses", "megane", "goggle", "mask", "eyepatch", "眼镜", "护目镜", "面具", "眼罩");
+            bool hasEarHornName = ContainsAny(nameLow, "horn", "antler", "ear", "halo", "neko", "fox", "bunny", "角", "耳", "光环", "头环");
+            bool hasHandPropName = ContainsAny(nameLow, "weapon", "sword", "blade", "staff", "wand", "gun", "knife", "cup", "mug", "book", "fan", "bag", "umbrella", "prop", "item", "剑", "刀", "法杖", "枪", "杯", "书", "扇", "伞", "包");
+            bool hasTailWingName = ContainsAny(nameLow, "tail", "wing", "cape", "cloak", "scarf", "尾", "翼", "翅膀", "披风", "斗篷", "围巾");
+
+            if (isHandSlot || hasHandPropName)
+            {
+                info.SemanticType = "hand_prop";
+                info.Confidence = isHandSlot ? 0.92f : 0.80f;
+                if (isHandSlot) info.Reasons.Add("hand_slot");
+                if (hasHandPropName) info.Reasons.Add("prop_name");
+                return info;
+            }
+            if (isFaceSlot || hasGlassesName)
+            {
+                info.SemanticType = "glasses_face";
+                info.Confidence = isFaceSlot ? 0.92f : 0.82f;
+                if (isFaceSlot) info.Reasons.Add("face_slot");
+                if (hasGlassesName) info.Reasons.Add("face_acc_name");
+                return info;
+            }
+            if (isBackWaistSlot || hasTailWingName)
+            {
+                info.SemanticType = "tail_wing_back";
+                info.Confidence = isBackWaistSlot ? 0.85f : 0.78f;
+                if (isBackWaistSlot) info.Reasons.Add("back_waist_slot");
+                if (hasTailWingName) info.Reasons.Add("tail_wing_name");
+                return info;
+            }
+            if (isOrnamentMatch && !info.HasHairShader)
+            {
+                info.SemanticType = "hair_ornament";
+                info.Confidence = isHeadSlot ? 0.92f : 0.82f;
+                info.Reasons.Add("ornament_name");
+                if (isHeadSlot) info.Reasons.Add("head_slot");
+                info.Reasons.Add("non_hair_shader");
+                return info;
+            }
+            if (info.HasHairShader)
+            {
+                info.SemanticType = "hair_in_acc";
+                info.IsHairLike = true;
+                info.Confidence = 0.95f;
+                info.Reasons.Add("hair_shader");
+                if (hasHairName) info.Reasons.Add("hair_name");
+                if (isHeadSlot) info.Reasons.Add("head_slot");
+                if (info.HasOverlayPair) info.Reasons.Add("overlay_pair");
+                return info;
+            }
+            if (isHeadSlot && hasHairName && !isOrnamentMatch && (maxBones >= 10 || totalVerts >= 2000))
+            {
+                info.SemanticType = "hair_in_acc";
+                info.IsHairLike = true;
+                info.Confidence = 0.78f;
+                info.Reasons.Add("head_slot");
+                info.Reasons.Add("hair_name");
+                info.Reasons.Add("dense_hair_mesh");
+                return info;
+            }
+            if (isEarSlot || hasEarHornName)
+            {
+                info.SemanticType = "ear_horn_head";
+                info.Confidence = isEarSlot ? 0.88f : 0.78f;
+                if (isEarSlot) info.Reasons.Add("ear_slot");
+                if (hasEarHornName) info.Reasons.Add("ear_horn_name");
+                return info;
+            }
+            if (isHeadSlot)
+            {
+                info.SemanticType = "hair_ornament";
+                info.Confidence = 0.65f;
+                info.Reasons.Add("head_slot_fallback");
+                return info;
+            }
+            info.Reasons.Add("default_accessory");
+            return info;
+        }
+
+        private static bool IsMmdDummyTipBone(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.Contains("錘") || name.EndsWith("_end", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("_tip", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("_nub", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("先端", StringComparison.Ordinal);
+        }
+
+        private static List<List<int>> ExtractBoneChains(Transform root, List<Transform> exclusions, BoneCollector boneCol, out int prunedTips)
         {
             List<List<int>> result = new List<List<int>>();
             List<int> current = new List<int>();
-            WalkChain(root, exclusions, boneCol, current, result);
+            prunedTips = 0;
+            WalkChain(root, exclusions, boneCol, current, result, ref prunedTips);
             return result;
         }
 
         private static void WalkChain(
             Transform node, List<Transform> exclusions, BoneCollector boneCol,
-            List<int> current, List<List<int>> result)
+            List<int> current, List<List<int>> result, ref int prunedTips)
         {
             if (node == null) return;
             if (exclusions != null && exclusions.Contains(node)) return;
@@ -2052,15 +2716,32 @@ namespace KK_MayaExporter
             List<int> nextPath = new List<int>(current);
             nextPath.Add(node.GetInstanceID());
 
-            int validChildren = 0;
+            // Collect non-excluded children first so we can safely prune MMD counterweight stub branches
+            // ONLY when the parent also has at least 1 real (non-dummy) continuing child.
+            List<Transform> rawKids = new List<Transform>();
+            int realKidCount = 0;
             for (int i = 0; i < node.childCount; i++)
             {
                 Transform c = node.GetChild(i);
-                if (c != null && (exclusions == null || !exclusions.Contains(c)))
+                if (c == null || (exclusions != null && exclusions.Contains(c))) continue;
+                rawKids.Add(c);
+                bool isDummyLeaf = (c.childCount == 0 && IsMmdDummyTipBone(c.name));
+                if (!isDummyLeaf) realKidCount++;
+            }
+
+            int validChildren = 0;
+            for (int i = 0; i < rawKids.Count; i++)
+            {
+                Transform c = rawKids[i];
+                bool isDummyLeaf = (c.childCount == 0 && IsMmdDummyTipBone(c.name));
+                if (isDummyLeaf && realKidCount > 0)
                 {
-                    validChildren++;
-                    WalkChain(c, exclusions, boneCol, nextPath, result);
+                    boneCol.AddBoneWithAncestors(c);
+                    prunedTips++;
+                    continue;
                 }
+                validChildren++;
+                WalkChain(c, exclusions, boneCol, nextPath, result, ref prunedTips);
             }
             if (validChildren == 0 && nextPath.Count >= 2)
             {
@@ -2068,39 +2749,105 @@ namespace KK_MayaExporter
             }
         }
 
-        private static string ClassifyPhysicsCategory(Transform root)
+        private static PhysicsMeta ClassifyPhysicsMeta(Transform root, Dictionary<GameObject, string> accNameByGo = null)
         {
+            PhysicsMeta meta = new PhysicsMeta();
             StringBuilder sb = new StringBuilder();
+            List<string> pathSegs = new List<string>();
             Transform cur = root;
+            Transform accRootTr = null;
             int depth = 0;
             bool inHairRoot = false;
             bool inAccRoot = false;
             bool inClothesRoot = false;
-            while (cur != null && depth < 12)
+            // Scan up to 40 levels so deeply nested MMD accessory rigs (e.g. 15 levels under ca_slot01) are NEVER truncated!
+            while (cur != null && depth < 40)
             {
-                string low = cur.name.ToLowerInvariant();
-                if (low.StartsWith("ct_hair") || low.Contains("p_cf_hair") || low.Contains("p_cm_hair")) inHairRoot = true;
-                if (low.StartsWith("ca_slot") || low.StartsWith("p_acs_") || low.Contains("_acs_")) inAccRoot = true;
-                if (low.StartsWith("ct_clothes") || low.StartsWith("ct_top") || low.StartsWith("ct_bot") || low.StartsWith("ct_bra") || low.StartsWith("ct_shorts")) inClothesRoot = true;
+                string nm = cur.name;
+                string low = nm.ToLowerInvariant();
+                if (pathSegs.Count < 20) pathSegs.Add(nm);
+                if (low.StartsWith("ct_hair") || low.Contains("p_cf_hair") || low.Contains("p_cm_hair"))
+                {
+                    inHairRoot = true;
+                    if (string.IsNullOrEmpty(meta.SlotTag)) meta.SlotTag = nm;
+                }
+                if (low.StartsWith("ca_slot") || low.StartsWith("p_acs_") || low.Contains("_acs_"))
+                {
+                    inAccRoot = true;
+                    if (accRootTr == null) accRootTr = cur;
+                    if (string.IsNullOrEmpty(meta.SlotTag)) meta.SlotTag = nm;
+                }
+                if (low.StartsWith("ct_clothes") || low.StartsWith("ct_top") || low.StartsWith("ct_bot") || low.StartsWith("ct_bra") || low.StartsWith("ct_shorts"))
+                {
+                    inClothesRoot = true;
+                    if (string.IsNullOrEmpty(meta.SlotTag)) meta.SlotTag = nm;
+                }
                 if (depth < 5) sb.Append(' ').Append(low);
                 if (low == "p_cf_body_00" || low == "p_cm_body_00" || low.StartsWith("chatop")) break;
                 cur = cur.parent;
                 depth++;
             }
+            pathSegs.Reverse();
+            meta.FullPath = string.Join("/", pathSegs.ToArray());
+
+            if (inAccRoot && accRootTr != null)
+            {
+                meta.FromAccessorySlot = true;
+                string attachSlot = FindNearestAttachSlotName(accRootTr);
+                string realName = accRootTr.name;
+                if (accNameByGo != null && accNameByGo.ContainsKey(accRootTr.gameObject))
+                    realName = accNameByGo[accRootTr.gameObject];
+                AccessorySemanticInfo sem = ClassifyAccessorySemantics(accRootTr.gameObject, -1, realName, attachSlot);
+                meta.SemanticType = sem.SemanticType;
+                if (sem.IsHairLike)
+                {
+                    meta.Category = "hair";
+                    meta.OwnerScope = "acc_hair";
+                }
+                else
+                {
+                    meta.Category = "accessory";
+                    meta.OwnerScope = "accessory";
+                }
+                return meta;
+            }
             string s = sb.ToString();
-            if (s.Contains("bust") || s.Contains("mune") || s.Contains("胸")) return "bust";
-            if (s.Contains("siri") || s.Contains("尻") || s.Contains("butt")) return "butt";
-            if (inAccRoot) return "accessory";
-            if (inHairRoot) return "hair";
-            if (inClothesRoot) return "clothes";
-            if (s.Contains("hair") || s.Contains("toufa") || s.Contains("kami") || s.Contains("ahoge") || s.Contains("twin") || s.Contains("pony")) return "hair";
-            if (s.Contains("ca_slot") || s.Contains("acs") || s.Contains("acc") || s.Contains("tail") || s.Contains("wing") || s.Contains("ear")) return "accessory";
-            if (s.Contains("skirt") || s.Contains("sk_") || s.Contains("ribbon") || s.Contains("cape") || s.Contains("tie") || s.Contains("cloth") || s.Contains("yifu") || s.Contains("sleeve") || s.Contains("sode")) return "clothes";
-            return "clothes";
+            if (s.Contains("bust") || s.Contains("mune") || s.Contains("胸"))
+            {
+                meta.Category = "bust"; meta.OwnerScope = "bust"; meta.SemanticType = "bust";
+                return meta;
+            }
+            if (s.Contains("siri") || s.Contains("尻") || s.Contains("butt"))
+            {
+                meta.Category = "butt"; meta.OwnerScope = "butt"; meta.SemanticType = "butt";
+                return meta;
+            }
+            if (inHairRoot)
+            {
+                meta.Category = "hair"; meta.OwnerScope = "base_hair"; meta.SemanticType = "base_hair";
+                return meta;
+            }
+            if (inClothesRoot)
+            {
+                meta.Category = "clothes"; meta.OwnerScope = "clothes"; meta.SemanticType = "clothes";
+                return meta;
+            }
+            if (s.Contains("hair") || s.Contains("toufa") || s.Contains("kami") || s.Contains("ahoge") || s.Contains("twin") || s.Contains("pony"))
+            {
+                meta.Category = "hair"; meta.OwnerScope = "base_hair"; meta.SemanticType = "hair_heuristic";
+                return meta;
+            }
+            if (s.Contains("ca_slot") || s.Contains("acs") || s.Contains("acc") || s.Contains("tail") || s.Contains("wing") || s.Contains("ear"))
+            {
+                meta.Category = "accessory"; meta.OwnerScope = "accessory"; meta.SemanticType = "accessory";
+                return meta;
+            }
+            meta.Category = "clothes"; meta.OwnerScope = "clothes"; meta.SemanticType = "clothes";
+            return meta;
         }
 
         private static string FormatPhysicsJson(
-            string name, string type, string category, int slotIndex, int rootId, string rootName,
+            string name, string type, PhysicsMeta meta, int slotIndex, int prunedDummyTips, int rootId, string rootName,
             float damping, float elasticity, float stiffness, float inert, float radius,
             Vector3 gravity, Vector3 force, List<List<int>> chains,
             List<DynamicBoneCollider> colliders, BoneCollector boneCol)
@@ -2131,14 +2878,20 @@ namespace KK_MayaExporter
 
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "    {{\n      \"name\": \"{0}\",\n      \"type\": \"{1}\",\n      \"category\": \"{2}\",\n      \"slotIndex\": {3},\n      \"rootBoneId\": {4},\n      \"rootBoneName\": \"{5}\",\n      \"damping\": {6:F4},\n      \"elasticity\": {7:F4},\n      \"stiffness\": {8:F4},\n      \"inert\": {9:F4},\n      \"radius\": {10:F4},\n      \"gravity\": [{11:F4},{12:F4},{13:F4}],\n      \"force\": [{14:F4},{15:F4},{16:F4}],\n      \"chains\": [{17}],\n      \"colliders\": [{18}]\n    }}",
-                EscapeJson(name), EscapeJson(type), EscapeJson(category), slotIndex,
+                "    {{\n      \"name\": \"{0}\",\n      \"type\": \"{1}\",\n      \"category\": \"{2}\",\n      \"ownerScope\": \"{19}\",\n      \"semanticType\": \"{20}\",\n      \"slotTag\": \"{21}\",\n      \"fromAccessorySlot\": {22},\n      \"fullPath\": \"{23}\",\n      \"prunedDummyTips\": {24},\n      \"slotIndex\": {3},\n      \"rootBoneId\": {4},\n      \"rootBoneName\": \"{5}\",\n      \"damping\": {6:F4},\n      \"elasticity\": {7:F4},\n      \"stiffness\": {8:F4},\n      \"inert\": {9:F4},\n      \"radius\": {10:F4},\n      \"gravity\": [{11:F4},{12:F4},{13:F4}],\n      \"force\": [{14:F4},{15:F4},{16:F4}],\n      \"chains\": [{17}],\n      \"colliders\": [{18}]\n    }}",
+                EscapeJson(name), EscapeJson(type), EscapeJson(meta.Category), slotIndex,
                 rootId, EscapeJson(rootName),
                 damping, elasticity, stiffness, inert, radius,
                 gravity.x, gravity.y, gravity.z,
                 force.x, force.y, force.z,
                 string.Join(", ", chainStrs.ToArray()),
-                string.Join(", ", colStrs.ToArray())
+                string.Join(", ", colStrs.ToArray()),
+                EscapeJson(meta.OwnerScope),
+                EscapeJson(meta.SemanticType),
+                EscapeJson(meta.SlotTag),
+                meta.FromAccessorySlot ? "true" : "false",
+                EscapeJson(meta.FullPath),
+                prunedDummyTips
             );
         }
 
@@ -2156,7 +2909,8 @@ namespace KK_MayaExporter
             string snLow = shaderName.ToLowerInvariant();
             string mnLow = (mat.name ?? "").ToLowerInvariant();
 
-            Color col1 = mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white;
+            Color col1 = mat.HasProperty("_Color") ? mat.GetColor("_Color")
+                       : (mat.HasProperty("_BaseColor") ? mat.GetColor("_BaseColor") : Color.white);
             Color col2 = mat.HasProperty("_Color2") ? mat.GetColor("_Color2") : Color.white;
             Color col3 = mat.HasProperty("_Color3") ? mat.GetColor("_Color3") : Color.white;
             Color col4 = mat.HasProperty("_Color4") ? mat.GetColor("_Color4") : Color.white;
@@ -2171,6 +2925,41 @@ namespace KK_MayaExporter
             float nipSpec = mat.HasProperty("_nip_specular") ? mat.GetFloat("_nip_specular") : 0.5f;
             float specPower = mat.HasProperty("_SpecularPower") ? mat.GetFloat("_SpecularPower") : 0.25f;
             float detailNormScale = mat.HasProperty("_DetailNormalMapScale") ? mat.GetFloat("_DetailNormalMapScale") : 0.3f;
+            Color specCol = mat.HasProperty("_SpecColor") ? mat.GetColor("_SpecColor") : Color.white;
+            float rimPower = mat.HasProperty("_RimPower") ? mat.GetFloat("_RimPower") : 0f;
+            float gloss = mat.HasProperty("_Gloss") ? mat.GetFloat("_Gloss") : 0.5f;
+            bool hasMetallic = mat.HasProperty("_Metallic");
+            string metallicJson = hasMetallic
+                ? Mathf.Clamp01(mat.GetFloat("_Metallic")).ToString("F4", CultureInfo.InvariantCulture)
+                : "null";
+            bool hasSmoothness = mat.HasProperty("_Glossiness") || mat.HasProperty("_Smoothness");
+            float rawSmooth = mat.HasProperty("_Glossiness")
+                ? mat.GetFloat("_Glossiness")
+                : (mat.HasProperty("_Smoothness") ? mat.GetFloat("_Smoothness") : 0f);
+            string smoothnessJson = hasSmoothness
+                ? Mathf.Clamp01(rawSmooth).ToString("F4", CultureInfo.InvariantCulture)
+                : "null";
+            float bumpScale = mat.HasProperty("_BumpScale") ? mat.GetFloat("_BumpScale") : 1.0f;
+            float occlusionStrength = mat.HasProperty("_OcclusionStrength") ? mat.GetFloat("_OcclusionStrength") : 1.0f;
+            Color emissionCol = mat.HasProperty("_EmissionColor") ? mat.GetColor("_EmissionColor")
+                              : (mat.HasProperty("_Emissive_Color") ? mat.GetColor("_Emissive_Color") : Color.black);
+            float emissionPower = mat.HasProperty("_EmissionPower") ? mat.GetFloat("_EmissionPower") : 0f;
+            int blendMode = mat.HasProperty("_Mode") ? (int)Mathf.Round(mat.GetFloat("_Mode")) : -1;
+            int srcBlend = mat.HasProperty("_SrcBlend") ? (int)Mathf.Round(mat.GetFloat("_SrcBlend")) : -1;
+            int dstBlend = mat.HasProperty("_DstBlend") ? (int)Mathf.Round(mat.GetFloat("_DstBlend")) : -1;
+            int zWrite = mat.HasProperty("_ZWrite") ? (int)Mathf.Round(mat.GetFloat("_ZWrite")) : -1;
+            int cullMode = mat.HasProperty("_Cull") ? (int)Mathf.Round(mat.GetFloat("_Cull")) : -1;
+            bool doubleSided = (cullMode == 0);
+            float shadowExtend = mat.HasProperty("_ShadowExtend") ? mat.GetFloat("_ShadowExtend") : -1f;
+            float lineWidth = mat.HasProperty("_LineWidth") ? mat.GetFloat("_LineWidth") : -1f;
+            float alphaTestRef = mat.HasProperty("_AlphaTestRef") ? mat.GetFloat("_AlphaTestRef") : -1f;
+            string[] kwArr = mat.shaderKeywords != null ? mat.shaderKeywords : new string[0];
+            List<string> kwJson = new List<string>();
+            for (int ki = 0; ki < kwArr.Length; ki++)
+            {
+                if (!string.IsNullOrEmpty(kwArr[ki]))
+                    kwJson.Add("\"" + EscapeJson(kwArr[ki]) + "\"");
+            }
 
             // Only mark genuinely transparent shaders (never main_opaque / main_skin / main_hair / toon_eyew)
             bool isOpaqueShader = snLow.Contains("opaque") || snLow.Contains("main_skin") || snLow.Contains("main_hair") || snLow.Contains("toon_eyew");
@@ -2178,13 +2967,14 @@ namespace KK_MayaExporter
                 snLow.Contains("alpha") || snLow.Contains("glasses") || snLow.Contains("eyeline") ||
                 snLow.Contains("eyelash") || snLow.Contains("toon_eye_") || snLow.EndsWith("toon_eye") || snLow.Contains("toon_nose") ||
                 snLow.Contains("namida") || snLow.Contains("gageye") || snLow.Contains("transparent") ||
-                snLow.Contains("cutout") || snLow.Contains("fade") || mat.renderQueue >= 3000
+                snLow.Contains("cutout") || snLow.Contains("fade") || blendMode >= 2 || mat.renderQueue >= 3000
             );
 
             bool isBodySkinMat = (snLow.Contains("main_skin") || snLow.Contains("skin") || mnLow.Contains("cf_m_body") || mnLow.Contains("cm_m_body")) && mnLow.Contains("body");
 
             List<string> texPairs = new List<string>();
             List<string> stPairs = new List<string>();
+            List<string> texMetaPairs = new List<string>();
             if (reg.ExportTextures)
             {
                 for (int i = 0; i < CommonTextureProps.Length; i++)
@@ -2192,8 +2982,11 @@ namespace KK_MayaExporter
                     string prop = CommonTextureProps[i];
                     // Body _AlphaMask is exported per-outfit in outfits[].bodyAlphaMask (not baked onto bare body)
                     if (isBodySkinMat && prop == "_AlphaMask") continue;
+                    // In KKUTS/UTS2 shaders _MatCap is a float toggle (0/1), not a Texture2D (_MatCap_Sampler is the texture)
+                    if (prop == "_MatCap" && (snLow.Contains("kkuts") || snLow.Contains("uts"))) continue;
                     if (!mat.HasProperty(prop)) continue;
-                    Texture tex = mat.GetTexture(prop);
+                    Texture tex = null;
+                    try { tex = mat.GetTexture(prop); } catch { tex = null; }
                     if (tex == null) continue;
                     string baseName = SanitizeFileName(string.IsNullOrEmpty(tex.name) ? (mat.name + "_" + idx + "_" + prop) : (tex.name + "_" + prop));
                     string rel = ExportTextureGeneric(tex, prop, baseName, reg.OutDir, reg, false);
@@ -2211,13 +3004,25 @@ namespace KK_MayaExporter
                             ));
                         }
                         catch { }
+                        texMetaPairs.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "\"{0}\": {{ \"linear\": {1}, \"wrap\": \"{2}\", \"filter\": \"{3}\", \"uvHint\": \"{4}\", \"width\": {5}, \"height\": {6}, \"channelPacking\": \"{7}\" }}",
+                            EscapeJson(prop),
+                            IsLinearDataTextureProp(prop) ? "true" : "false",
+                            EscapeJson(tex.wrapMode.ToString()),
+                            EscapeJson(tex.filterMode.ToString()),
+                            EscapeJson(GetUvHintForTextureProp(prop)),
+                            tex.width,
+                            tex.height,
+                            EscapeJson(GetChannelPackingHint(prop))
+                        ));
                     }
                 }
             }
 
             string json = string.Format(
                 CultureInfo.InvariantCulture,
-                "    {{\n      \"index\": {0},\n      \"name\": \"{1}\",\n      \"shader\": \"{2}\",\n      \"transparent\": {3},\n      \"cutoff\": {4:F3},\n      \"color\": [{5:F4},{6:F4},{7:F4},{8:F4}],\n      \"color2\": [{9:F4},{10:F4},{11:F4},{12:F4}],\n      \"color3\": [{13:F4},{14:F4},{15:F4},{16:F4}],\n      \"color4\": [{17:F4},{18:F4},{19:F4},{20:F4}],\n      \"overcolor1\": [{21:F4},{22:F4},{23:F4},{24:F4}],\n      \"overcolor2\": [{25:F4},{26:F4},{27:F4},{28:F4}],\n      \"overcolor3\": [{29:F4},{30:F4},{31:F4},{32:F4}],\n      \"lineColor\": [{33:F4},{34:F4},{35:F4},{36:F4}],\n      \"shadowColor\": [{37:F4},{38:F4},{39:F4},{40:F4}],\n      \"nipsize\": {41:F4},\n      \"nipSpecular\": {42:F4},\n      \"specularPower\": {43:F4},\n      \"detailNormalScale\": {44:F4},\n      \"textures\": {{ {45} }},\n      \"texScaleOffset\": {{ {46} }}\n    }}",
+                "    {{\n      \"index\": {0},\n      \"name\": \"{1}\",\n      \"shader\": \"{2}\",\n      \"transparent\": {3},\n      \"doubleSided\": {53},\n      \"renderQueue\": {54},\n      \"blendMode\": {55},\n      \"srcBlend\": {56},\n      \"dstBlend\": {57},\n      \"zWrite\": {58},\n      \"cull\": {59},\n      \"cutoff\": {4:F3},\n      \"alphaTestRef\": {60:F4},\n      \"color\": [{5:F4},{6:F4},{7:F4},{8:F4}],\n      \"color2\": [{9:F4},{10:F4},{11:F4},{12:F4}],\n      \"color3\": [{13:F4},{14:F4},{15:F4},{16:F4}],\n      \"color4\": [{17:F4},{18:F4},{19:F4},{20:F4}],\n      \"overcolor1\": [{21:F4},{22:F4},{23:F4},{24:F4}],\n      \"overcolor2\": [{25:F4},{26:F4},{27:F4},{28:F4}],\n      \"overcolor3\": [{29:F4},{30:F4},{31:F4},{32:F4}],\n      \"lineColor\": [{33:F4},{34:F4},{35:F4},{36:F4}],\n      \"shadowColor\": [{37:F4},{38:F4},{39:F4},{40:F4}],\n      \"specColor\": [{47:F4},{48:F4},{49:F4},{50:F4}],\n      \"emissionColor\": [{61:F4},{62:F4},{63:F4},{64:F4}],\n      \"emissionPower\": {65:F4},\n      \"metallic\": {66},\n      \"smoothness\": {67},\n      \"bumpScale\": {68:F4},\n      \"occlusionStrength\": {69:F4},\n      \"shadowExtend\": {70:F4},\n      \"lineWidth\": {71:F4},\n      \"nipsize\": {41:F4},\n      \"nipSpecular\": {42:F4},\n      \"specularPower\": {43:F4},\n      \"detailNormalScale\": {44:F4},\n      \"rimPower\": {51:F4},\n      \"gloss\": {52:F4},\n      \"shaderKeywords\": [{72}],\n      \"textures\": {{ {45} }},\n      \"texScaleOffset\": {{ {46} }},\n      \"texMeta\": {{ {73} }},\n      \"kkShaderProps\": {74}\n    }}",
                 idx,
                 EscapeJson(mat.name),
                 EscapeJson(shaderName),
@@ -2234,34 +3039,125 @@ namespace KK_MayaExporter
                 shadowCol.r, shadowCol.g, shadowCol.b, shadowCol.a,
                 nipSize, nipSpec, specPower, detailNormScale,
                 string.Join(", ", texPairs.ToArray()),
-                string.Join(", ", stPairs.ToArray())
+                string.Join(", ", stPairs.ToArray()),
+                specCol.r, specCol.g, specCol.b, specCol.a,
+                rimPower, gloss,
+                doubleSided ? "true" : "false",
+                mat.renderQueue,
+                blendMode, srcBlend, dstBlend, zWrite, cullMode, alphaTestRef,
+                emissionCol.r, emissionCol.g, emissionCol.b, emissionCol.a,
+                emissionPower, metallicJson, smoothnessJson, bumpScale, occlusionStrength, shadowExtend, lineWidth,
+                string.Join(", ", kwJson.ToArray()),
+                string.Join(", ", texMetaPairs.ToArray()),
+                BuildKkShaderPropsJson(mat)
             );
             reg.MaterialJsonList.Add(json);
             return idx;
         }
 
+        private static readonly string[] KkFloatProps = new string[]
+        {
+            "_alpha_a", "_alpha_b", "_Alpha", "_alpha", "_RimPower", "_RimWidth", "_rimV", "_rimpower",
+            "_SpecularPower", "_SpecularHeight", "_Shininess", "_Gloss", "_DetailBLineG",
+            "_NotLine", "_DrawSimple", "_DoubleSide", "_DoubleSided", "_CullMode", "_EmissiveIntensity",
+            "_OutlineWidth", "_ShadowExtend", "_LineWidth", "_Cutoff", "_DetailNormalMapScale",
+            "_MatCap", "_Is_BlendAddToMatCap", "_Is_LightColor_MatCap", "_Is_NormalMapForMatCap",
+            "_Tweak_MatcapMaskLevel", "_Inverse_MatcapMask", "_HighColor_Power", "_Is_SpecularToHighColor",
+            "_Is_BlendAddToHiColor", "_RimLight", "_RimLight_Power", "_RimLight_InsideMask",
+            "_Add_Antipodean_RimLight", "_Ap_RimLight_Power", "_EMISSIVE",
+            "_1st_ShadeColor_Step", "_2nd_ShadeColor_Step", "_Use_BaseAs1st", "_Use_1stAs2nd",
+            "_Unlit_Intensity", "_GI_Intensity"
+        };
+
+        private static readonly string[] KkColorProps = new string[]
+        {
+            "_Color", "_Color2", "_Color3", "_Color4", "_ShadowColor", "_LineColor", "_LineColorG",
+            "_RimColor", "_OutlineColor", "_EmissiveColor", "_SpecColor",
+            "_BaseColor", "_1st_ShadeColor", "_2nd_ShadeColor", "_Addcolor",
+            "_MatCapColor", "_HighColor", "_RimLightColor", "_Ap_RimLightColor",
+            "_Emissive_Color", "_SpecularColor"
+        };
+
+        private static string BuildKkShaderPropsJson(Material mat)
+        {
+            if (mat == null) return "{}";
+            List<string> pairs = new List<string>();
+            for (int i = 0; i < KkFloatProps.Length; i++)
+            {
+                string prop = KkFloatProps[i];
+                if (!mat.HasProperty(prop)) continue;
+                try
+                {
+                    float fv = mat.GetFloat(prop);
+                    if (!float.IsNaN(fv) && !float.IsInfinity(fv))
+                        pairs.Add(string.Format(CultureInfo.InvariantCulture, "\"{0}\": {1:F4}", EscapeJson(prop), fv));
+                }
+                catch { }
+            }
+            for (int i = 0; i < KkColorProps.Length; i++)
+            {
+                string prop = KkColorProps[i];
+                if (!mat.HasProperty(prop)) continue;
+                try
+                {
+                    Color cv = mat.GetColor(prop);
+                    pairs.Add(string.Format(CultureInfo.InvariantCulture, "\"{0}\": {1}", EscapeJson(prop), FormatColorArrayJson(cv)));
+                }
+                catch { }
+            }
+            return "{ " + string.Join(", ", pairs.ToArray()) + " }";
+        }
+
+        private static string GetChannelPackingHint(string propName)
+        {
+            if (propName == "_MetallicGlossMap") return "R=metallic,A=smoothness";
+            if (propName == "_SpecGlossMap") return "RGB=specular,A=smoothness";
+            return "";
+        }
+
+        private static string GetUvHintForTextureProp(string propName)
+        {
+            if (propName == "_overtex1" || propName == "_OverTex1") return "uv2";
+            if (propName == "_overtex2" || propName == "_OverTex2") return "uv3";
+            if (propName == "_overtex3" || propName == "_OverTex3") return "uv1";
+            return "uv1";
+        }
+
         private static bool IsLinearDataTextureProp(string propName)
         {
             if (string.IsNullOrEmpty(propName)) return false;
-            return propName == "_NormalMap" || propName == "_NormalMapDetail" || propName == "_BumpMap"
-                || propName == "_AlphaMask" || propName == "_ColorMask"
-                || propName == "_DetailMask" || propName == "_LineMask"
-                || propName == "_HairGloss" || propName == "_MetallicGlossMap";
+            return propName == "_NormalMap" || propName == "_NormalMapDetail" || propName == "_DetailNormalMap"
+                || propName == "_BumpMap" || propName == "_AlphaMask" || propName == "_ColorMask"
+                || propName == "_DetailMask" || propName == "_LineMask" || propName == "_OcclusionMap"
+                || propName == "_HairGloss" || propName == "_MetallicGlossMap" || propName == "_SpecGlossMap"
+                || propName == "_MaskMap" || propName == "_MaskTex" || propName == "_Mask"
+                || propName == "_Mask1" || propName == "_Mask2" || propName == "_PatternMask1"
+                || propName == "_PatternMask2" || propName == "_PatternMask3" || propName == "_LiquidMask"
+                || propName == "_HeightMap" || propName == "_ParallaxMap" || propName == "_SubsurfaceMask"
+                || propName == "_GlossMap" || propName == "_NoiseTex" || propName == "_DissolveTex";
         }
 
         private static string ExportTextureGeneric(Texture tex, string propName, string safeBaseName, string outDir, MaterialRegistry reg, bool forceUniqueName)
         {
             if (tex == null || tex.width <= 0 || tex.height <= 0) return "";
             int texId = tex.GetInstanceID();
+            bool isRt = (tex is RenderTexture);
             string cachedRel;
-            if (!forceUniqueName && reg.ExportedTexById.TryGetValue(texId, out cachedRel))
+            if (!forceUniqueName && !isRt && reg.ExportedTexById.TryGetValue(texId, out cachedRel))
                 return cachedRel;
 
             string cleanBase = SanitizeFileName(safeBaseName);
             string rel = "textures/" + cleanBase + ".png";
-            if (!forceUniqueName && reg.ExportedTexPaths.Contains(rel))
+            if ((forceUniqueName || isRt || reg.ExportedTexPaths.Contains(rel)) && reg.ExportedTexPaths.Contains(rel))
             {
-                rel = "textures/" + cleanBase + "_" + Math.Abs(texId).ToString(CultureInfo.InvariantCulture) + ".png";
+                int seq = 1;
+                string cand = "textures/" + cleanBase + "_" + Math.Abs(texId).ToString(CultureInfo.InvariantCulture) + ".png";
+                while (reg.ExportedTexPaths.Contains(cand))
+                {
+                    seq++;
+                    cand = "textures/" + cleanBase + "_" + Math.Abs(texId).ToString(CultureInfo.InvariantCulture) + "_" + seq + ".png";
+                }
+                rel = cand;
             }
             string full = Path.Combine(outDir, rel.Replace('/', Path.DirectorySeparatorChar));
 
@@ -2326,7 +3222,7 @@ namespace KK_MayaExporter
         {
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "{0}{{\n{0}  \"id\": \"{1}\",\n{0}  \"name\": \"{2}\",\n{0}  \"category\": \"{3}\",\n{0}  \"subCategory\": \"{4}\",\n{0}  \"meshFile\": \"{5}\",\n{0}  \"isSkinned\": {6},\n{0}  \"attachBoneId\": {7},\n{0}  \"active\": {8},\n{0}  \"vertexCount\": {9},\n{0}  \"blendShapeCount\": {10}\n{0}}}",
+                "{0}{{\n{0}  \"id\": \"{1}\",\n{0}  \"name\": \"{2}\",\n{0}  \"category\": \"{3}\",\n{0}  \"subCategory\": \"{4}\",\n{0}  \"meshFile\": \"{5}\",\n{0}  \"isSkinned\": {6},\n{0}  \"attachBoneId\": {7},\n{0}  \"active\": {8},\n{0}  \"vertexCount\": {9},\n{0}  \"blendShapeCount\": {10},\n{0}  \"shadowCasting\": \"{11}\",\n{0}  \"receiveShadows\": {12}\n{0}}}",
                 indent,
                 EscapeJson(p.Id),
                 EscapeJson(p.Name),
@@ -2337,7 +3233,9 @@ namespace KK_MayaExporter
                 p.AttachBoneId,
                 p.Active ? "true" : "false",
                 p.VertexCount,
-                p.BlendShapeCount
+                p.BlendShapeCount,
+                EscapeJson(string.IsNullOrEmpty(p.ShadowCasting) ? "On" : p.ShadowCasting),
+                p.ReceiveShadows ? "true" : "false"
             );
         }
 
@@ -2507,10 +3405,13 @@ namespace KK_MayaExporter
             try
             {
                 if (cha != null && cha.fileParam != null && !string.IsNullOrEmpty(cha.fileParam.fullname))
-                    return cha.fileParam.fullname;
+                {
+                    string trimmed = cha.fileParam.fullname.Trim();
+                    if (trimmed.Length > 0) return trimmed;
+                }
             }
             catch { }
-            return cha != null ? cha.gameObject.name : "Character";
+            return cha != null ? cha.gameObject.name.Trim() : "Character";
         }
 
         private static string ResolveSlotName(ChaControl cha, int index)
@@ -2554,11 +3455,1368 @@ namespace KK_MayaExporter
             return sb.ToString().Trim('_');
         }
 
+        private static string FindNearestAttachSlotName(Transform tr)
+        {
+            Transform cur = tr != null ? tr.parent : null;
+            int guard = 0;
+            while (cur != null && guard < 20)
+            {
+                string n = cur.name;
+                if (n.StartsWith("a_n_") || n.StartsWith("k_f_") || n.StartsWith("cf_j_") || n.StartsWith("cm_j_"))
+                    return n;
+                cur = cur.parent;
+                guard++;
+            }
+            return "";
+        }
+
         private static string EscapeJson(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+            StringBuilder sb = new StringBuilder(s.Length + 8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '\"') sb.Append("\\\"");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c == '\b') sb.Append("\\b");
+                else if (c == '\f') sb.Append("\\f");
+                else if (c < 0x20) sb.AppendFormat(CultureInfo.InvariantCulture, "\\u{0:x4}", (int)c);
+                else sb.Append(c);
+            }
+            return sb.ToString();
         }
+
+        #region Hand Presets & Pose Sampling (v4.3.0)
+
+        private static bool IsFingerJointName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (!(name.StartsWith("cf_j_") || name.StartsWith("cm_j_"))) return false;
+            string s = name.Substring(5);
+            return s.StartsWith("thumb0") || s.StartsWith("index0") || s.StartsWith("middle0")
+                || s.StartsWith("ring0") || s.StartsWith("little0");
+        }
+
+        private static string FingerSide(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            if (name.EndsWith("_L")) return "L";
+            if (name.EndsWith("_R")) return "R";
+            return "";
+        }
+
+        private static Dictionary<string, Quaternion> CaptureJointLocalRotations(ChaControl cha, bool fingersOnly)
+        {
+            Dictionary<string, Quaternion> map = new Dictionary<string, Quaternion>(StringComparer.Ordinal);
+            if (cha == null || cha.objBodyBone == null) return map;
+            Transform[] trs = cha.objBodyBone.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < trs.Length; i++)
+            {
+                Transform t = trs[i];
+                if (t == null) continue;
+                string n = t.name;
+                if (fingersOnly)
+                {
+                    if (!IsFingerJointName(n)) continue;
+                }
+                else
+                {
+                    if (!IsAnimationJointName(n)) continue;
+                }
+                if (!map.ContainsKey(n)) map[n] = t.localRotation;
+            }
+            return map;
+        }
+
+        private static Vector3 CaptureHipsLocalPos(ChaControl cha)
+        {
+            if (cha == null || cha.objBodyBone == null) return Vector3.zero;
+            Transform refTr = cha.objTop != null ? cha.objTop.transform : cha.transform;
+            Transform[] trs = cha.objBodyBone.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < trs.Length; i++)
+            {
+                Transform t = trs[i];
+                if (t != null && (t.name == "cf_j_hips" || t.name == "cm_j_hips"))
+                    return refTr != null ? refTr.InverseTransformPoint(t.position) : t.localPosition;
+            }
+            return Vector3.zero;
+        }
+
+        private static string CaptureExpressionStateJson(ChaControl cha)
+        {
+            if (cha == null || cha.fileStatus == null) return "{}";
+            ChaFileStatus st = cha.fileStatus;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"eyebrowPtn\":{0},\"eyebrowOpenMax\":{1:F4},\"eyesPtn\":{2},\"eyesOpenMax\":{3:F4},\"mouthPtn\":{4},\"mouthOpenMax\":{5:F4},\"hohoAkaRate\":{6:F4},\"tearsLv\":{7}}}",
+                st.eyebrowPtn, st.eyebrowOpenMax, st.eyesPtn, st.eyesOpenMax,
+                st.mouthPtn, st.mouthOpenMax, st.hohoAkaRate, (int)st.tearsLv
+            );
+        }
+
+        private static string BuildDeltaRotationsJson(
+            Dictionary<string, Quaternion> restMap, Dictionary<string, Quaternion> posedMap,
+            bool filterSide, string side)
+        {
+            List<string> keys = new List<string>(posedMap.Keys);
+            keys.Sort(StringComparer.Ordinal);
+            List<string> entries = new List<string>();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string k = keys[i];
+                if (filterSide && FingerSide(k) != side) continue;
+                Quaternion restQ;
+                if (!restMap.TryGetValue(k, out restQ)) continue;
+                Quaternion posedQ = posedMap[k];
+                Quaternion delta = Quaternion.Inverse(restQ) * posedQ;
+                float mag = Mathf.Sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z + delta.w * delta.w);
+                if (mag > 1e-6f)
+                {
+                    float inv = 1.0f / mag;
+                    delta = new Quaternion(delta.x * inv, delta.y * inv, delta.z * inv, delta.w * inv);
+                }
+                else
+                {
+                    delta = Quaternion.identity;
+                }
+                if (delta.w < 0f)
+                    delta = new Quaternion(-delta.x, -delta.y, -delta.z, -delta.w);
+                if (Quaternion.Angle(Quaternion.identity, delta) < 0.05f) continue;
+                entries.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "\"{0}\":[{1:F6},{2:F6},{3:F6},{4:F6}]",
+                    EscapeJson(k), delta.x, delta.y, delta.z, delta.w
+                ));
+            }
+            return "{" + string.Join(",", entries.ToArray()) + "}";
+        }
+
+        private static string BuildSinglePoseJson(
+            string name, string category, int sex,
+            Dictionary<string, Quaternion> restRots, Dictionary<string, Quaternion> posedRots,
+            Vector3 restHipsPos, Vector3 posedHipsPos, string exprJson, int[] handPtn)
+        {
+            float restY = Mathf.Abs(restHipsPos.y) > 0.05f ? restHipsPos.y : 0.72f;
+            Vector3 hd = (posedHipsPos - restHipsPos) / restY;
+            string dJson = BuildDeltaRotationsJson(restRots, posedRots, false, "");
+            int hpL = (handPtn != null && handPtn.Length > 0) ? handPtn[0] : -1;
+            int hpR = (handPtn != null && handPtn.Length > 1) ? handPtn[1] : -1;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\n  \"format\": \"kk_maya_pose_v1\",\n  \"kind\": \"pose\",\n  \"name\": \"{0}\",\n  \"category\": \"{1}\",\n  \"sex\": \"{2}\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"restHipsY\": {3:F6},\n  \"hipsDeltaNorm\": [{4:F6},{5:F6},{6:F6}],\n  \"handPtn\": [{7},{8}],\n  \"expression\": {9},\n  \"deltaRot\": {10}\n}}\n",
+                EscapeJson(name),
+                EscapeJson(category),
+                sex == 0 ? "male" : "female",
+                restY,
+                hd.x, hd.y, hd.z,
+                hpL, hpR,
+                string.IsNullOrEmpty(exprJson) ? "{}" : exprJson,
+                dJson
+            );
+        }
+
+        private static object FindStudioOciChar(ChaControl cha)
+        {
+            if (cha == null) return null;
+            IDictionary dic = GetStudioDicObjectCtrl();
+            if (dic == null) return null;
+            foreach (object oci in dic.Values)
+            {
+                if (oci == null) continue;
+                if (!oci.GetType().Name.Contains("OCIChar")) continue;
+                ChaControl ci = GetMemberValue(oci.GetType(), oci, "charInfo") as ChaControl;
+                if (ci == cha) return oci;
+            }
+            return null;
+        }
+
+        private static string GetStudioPoseRootDir()
+        {
+            string gameRoot = Paths.GameRootPath;
+            return Path.Combine(Path.Combine(Path.Combine(gameRoot, "UserData"), "Studio"), "pose");
+        }
+
+        private static string SanitizeRelativeSubfolder(string folder)
+        {
+            if (string.IsNullOrEmpty(folder)) return "";
+            string clean = folder.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+            string[] parts = clean.Split(new char[] { Path.DirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> safe = new List<string>();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim();
+                if (string.IsNullOrEmpty(p) || p == "." || p == "..") continue;
+                safe.Add(p);
+            }
+            return string.Join(Path.DirectorySeparatorChar.ToString(), safe.ToArray());
+        }
+
+        private string BuildPosesListJson(string folder, int limit)
+        {
+            string poseRoot = GetStudioPoseRootDir();
+            List<string> folderJson = new List<string>();
+            List<string> filesJson = new List<string>();
+            int lim = limit > 0 ? limit : 200;
+
+            if (Directory.Exists(poseRoot))
+            {
+                string[] dirs = Directory.GetDirectories(poseRoot);
+                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string fn = Path.GetFileName(dirs[i]);
+                    int cnt = 0;
+                    try { cnt = Directory.GetFiles(dirs[i], "*.dat", SearchOption.AllDirectories).Length; } catch { }
+                    folderJson.Add(string.Format(CultureInfo.InvariantCulture, "{{\"name\":\"{0}\",\"count\":{1}}}", EscapeJson(fn), cnt));
+                }
+
+                string sub = SanitizeRelativeSubfolder(folder);
+                string targetDir = string.IsNullOrEmpty(sub) ? poseRoot : Path.Combine(poseRoot, sub);
+                if (Directory.Exists(targetDir))
+                {
+                    string[] dats = Directory.GetFiles(targetDir, "*.dat", SearchOption.TopDirectoryOnly);
+                    Array.Sort(dats, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < dats.Length && i < lim; i++)
+                        filesJson.Add("\"" + EscapeJson(Path.GetFileName(dats[i])) + "\"");
+                }
+            }
+
+            int studioHandCount = 0;
+            bool inStudio = GetStudioDicObjectCtrl() != null;
+            if (inStudio)
+            {
+                try
+                {
+                    Type siType = Type.GetType("Studio.Info, Assembly-CSharp");
+                    if (siType != null)
+                    {
+                        PropertyInfo ip = siType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                        object siInst = ip != null ? ip.GetValue(null, null) : null;
+                        if (siInst != null)
+                        {
+                            Array arr = GetMemberValue(siType, siInst, "dicHandAnime") as Array;
+                            if (arr != null && arr.Length > 1)
+                            {
+                                IDictionary d = arr.GetValue(1) as IDictionary;
+                                if (d != null) studioHandCount = d.Count;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"isStudio\":{0},\"poseRoot\":\"{1}\",\"studioHandCount\":{2},\"folders\":[{3}],\"files\":[{4}]}}",
+                inStudio ? "true" : "false",
+                EscapeJson(poseRoot),
+                studioHandCount,
+                string.Join(",", folderJson.ToArray()),
+                string.Join(",", filesJson.ToArray())
+            );
+        }
+
+        private string StartBridgeHandPresetsExport(int index, BridgeWaitHandle doneSignal, string reqId)
+        {
+            if (_isExporting) return "exporter busy";
+            RefreshActiveCharacter();
+            if (_sceneCharas.Count == 0) return "no character in scene";
+            if (index < 0 || index >= _sceneCharas.Count) index = 0;
+            _selectedCharaIdx = index;
+            _cachedChara = _sceneCharas[index];
+            string libDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "hand_presets");
+            Directory.CreateDirectory(libDir);
+            string sexTag = _cachedChara.sex == 0 ? "male" : "female";
+            string outFile = Path.Combine(libDir, "kk_hand_presets_" + sexTag + ".json");
+            SetBridgeState(false, "", "starting", "hand_presets:" + sexTag, "", reqId);
+            StartCoroutine(ExportHandPresetsRoutine(_cachedChara, outFile, doneSignal, reqId));
+            return "";
+        }
+
+        private IEnumerator ExportHandPresetsRoutine(ChaControl cha, string outFile, BridgeWaitHandle doneSignal, string reqId)
+        {
+            _isExporting = true;
+            Exception err = null;
+            CharacterSnapshot snap = null;
+            object ociChar = null;
+            int origHandL = 0, origHandR = 0;
+            bool hadStudioHand = false;
+            Dictionary<string, Quaternion> restRots = null;
+            List<string> presetEntries = new List<string>();
+            string sourceMode = "maker";
+
+            try
+            {
+                snap = CaptureSnapshot(cha);
+                ociChar = FindStudioOciChar(cha);
+                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+            }
+            catch (Exception ex) { err = ex; }
+
+            if (err == null)
+            {
+                yield return null;
+                yield return new WaitForEndOfFrame();
+                try { restRots = CaptureJointLocalRotations(cha, true); }
+                catch (Exception ex) { err = ex; }
+            }
+
+            if (err == null && ociChar != null)
+            {
+                sourceMode = "studio";
+                List<KeyValuePair<int, string>> handList = new List<KeyValuePair<int, string>>();
+                try
+                {
+                    Type ocType = ociChar.GetType();
+                    object oiInfo = GetMemberValue(ocType, ociChar, "oiCharInfo");
+                    if (oiInfo != null)
+                    {
+                        int[] hp = GetMemberValue(oiInfo.GetType(), oiInfo, "handPtn") as int[];
+                        if (hp != null && hp.Length >= 2) { origHandL = hp[0]; origHandR = hp[1]; hadStudioHand = true; }
+                    }
+                    // Disable Hand FK temporarily if active so ChangeHandAnime drives finger bones cleanly
+                    Type bgType = Type.GetType("Studio.OIBoneInfo+BoneGroup, Assembly-CSharp");
+                    MethodInfo actFk = ocType.GetMethod("ActiveFK", BindingFlags.Public | BindingFlags.Instance);
+                    if (bgType != null && actFk != null)
+                    {
+                        actFk.Invoke(ociChar, new object[] { Enum.Parse(bgType, "LeftHand"), false, false });
+                        actFk.Invoke(ociChar, new object[] { Enum.Parse(bgType, "RightHand"), false, false });
+                    }
+                    Type siType = Type.GetType("Studio.Info, Assembly-CSharp");
+                    if (siType != null)
+                    {
+                        PropertyInfo ip = siType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                        object siInst = ip != null ? ip.GetValue(null, null) : null;
+                        if (siInst != null)
+                        {
+                            Array arr = GetMemberValue(siType, siInst, "dicHandAnime") as Array;
+                            if (arr != null && cha.sex >= 0 && cha.sex < arr.Length)
+                            {
+                                IDictionary d = arr.GetValue(cha.sex) as IDictionary;
+                                if (d != null)
+                                {
+                                    foreach (DictionaryEntry de in d)
+                                    {
+                                        if (!(de.Key is int) || de.Value == null) continue;
+                                        string hname = GetMemberValue(de.Value.GetType(), de.Value, "name") as string;
+                                        handList.Add(new KeyValuePair<int, string>((int)de.Key, string.IsNullOrEmpty(hname) ? ("Hand_" + de.Key) : hname));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (handList.Count == 0)
+                    {
+                        Array hac = GetMemberValue(ocType, ociChar, "handAnimeCtrl") as Array;
+                        int maxP = 30;
+                        if (hac != null && hac.Length > 0 && hac.GetValue(0) != null)
+                            maxP = GetIntMember(hac.GetValue(0).GetType(), hac.GetValue(0), "max", 30);
+                        for (int k = 0; k < maxP; k++) handList.Add(new KeyValuePair<int, string>(k, "Hand_" + k.ToString("D2", CultureInfo.InvariantCulture)));
+                    }
+                    handList.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b) { return a.Key.CompareTo(b.Key); });
+                }
+                catch (Exception ex) { err = ex; }
+
+                MethodInfo chHand = ociChar.GetType().GetMethod("ChangeHandAnime", BindingFlags.Public | BindingFlags.Instance);
+                for (int hi = 0; err == null && hi < handList.Count; hi++)
+                {
+                    int ptnId = handList[hi].Key;
+                    string ptnName = handList[hi].Value;
+                    try
+                    {
+                        if (chHand != null)
+                        {
+                            chHand.Invoke(ociChar, new object[] { 0, ptnId });
+                            chHand.Invoke(ociChar, new object[] { 1, ptnId });
+                        }
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                    yield return null;
+                    yield return new WaitForEndOfFrame();
+                    try
+                    {
+                        Dictionary<string, Quaternion> curRots = CaptureJointLocalRotations(cha, true);
+                        string lj = BuildDeltaRotationsJson(restRots, curRots, true, "L");
+                        string rj = BuildDeltaRotationsJson(restRots, curRots, true, "R");
+                        presetEntries.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "    {{\"id\":{0},\"name\":\"{1}\",\"left\":{2},\"right\":{3}}}",
+                            ptnId, EscapeJson(ptnName), lj, rj
+                        ));
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                }
+            }
+            else if (err == null)
+            {
+                sourceMode = "maker";
+                int keyCount = 31;
+                try
+                {
+                    if (cha.sibHand != null) keyCount = cha.sibHand.GetKeyCount();
+                    if (keyCount <= 0) keyCount = 31;
+                    cha.SetEnableShapeHand(0, true);
+                    cha.SetEnableShapeHand(1, true);
+                }
+                catch (Exception ex) { err = ex; }
+
+                for (int k = 0; err == null && k < keyCount; k++)
+                {
+                    try
+                    {
+                        cha.SetShapeHandValue(0, k, k, 0f);
+                        cha.SetShapeHandValue(1, k, k, 0f);
+                        cha.UpdateAlwaysShapeHand();
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                    yield return null;
+                    yield return new WaitForEndOfFrame();
+                    try
+                    {
+                        Dictionary<string, Quaternion> curRots = CaptureJointLocalRotations(cha, true);
+                        string lj = BuildDeltaRotationsJson(restRots, curRots, true, "L");
+                        string rj = BuildDeltaRotationsJson(restRots, curRots, true, "R");
+                        presetEntries.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "    {{\"id\":{0},\"name\":\"MakerHand_{1}\",\"left\":{2},\"right\":{3}}}",
+                            k, k.ToString("D2", CultureInfo.InvariantCulture), lj, rj
+                        ));
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                }
+            }
+
+            if (err == null)
+            {
+                try
+                {
+                    string json = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\n  \"format\": \"kk_maya_hand_presets_v1\",\n  \"sourceMode\": \"{0}\",\n  \"sex\": \"{1}\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"count\": {2},\n  \"presets\": [\n{3}\n  ]\n}}\n",
+                        EscapeJson(sourceMode),
+                        cha.sex == 0 ? "male" : "female",
+                        presetEntries.Count,
+                        string.Join(",\n", presetEntries.ToArray())
+                    );
+                    File.WriteAllText(outFile, json, new UTF8Encoding(false));
+                    string meta = "{\"sourceMode\":\"" + EscapeJson(sourceMode) + "\"}";
+                    SetBridgeExtendedResult(Path.GetDirectoryName(outFile), outFile, presetEntries.Count, meta, "", reqId);
+                }
+                catch (Exception ex) { err = ex; }
+            }
+
+            if (ociChar != null && hadStudioHand)
+            {
+                try
+                {
+                    MethodInfo chHand = ociChar.GetType().GetMethod("ChangeHandAnime", BindingFlags.Public | BindingFlags.Instance);
+                    if (chHand != null)
+                    {
+                        chHand.Invoke(ociChar, new object[] { 0, origHandL });
+                        chHand.Invoke(ociChar, new object[] { 1, origHandR });
+                    }
+                }
+                catch { }
+            }
+            if (snap != null) yield return StartCoroutine(RestoreSnapshot(cha, snap));
+            if (err != null) SetBridgeExtendedResult("", "", 0, "", err.Message, reqId);
+            _isExporting = false;
+            if (doneSignal != null) doneSignal.Signal();
+        }
+
+        private string StartBridgePoseExport(
+            int index, string mode, string folder, int offset, int limit,
+            int group, int category, int no, float normTime, BridgeWaitHandle doneSignal, string reqId)
+        {
+            if (_isExporting) return "exporter busy";
+            RefreshActiveCharacter();
+            if (_sceneCharas.Count == 0) return "no character in scene";
+            if (index < 0 || index >= _sceneCharas.Count) index = 0;
+            _selectedCharaIdx = index;
+            _cachedChara = _sceneCharas[index];
+            string m = (mode ?? "current").Trim().ToLowerInvariant();
+            if (m != "current" && m != "dat" && m != "anime") m = "current";
+            if ((m == "dat" || m == "anime") && FindStudioOciChar(_cachedChara) == null)
+                return "mode '" + m + "' requires Studio mode";
+            SetBridgeState(false, "", "starting", "pose:" + m, "", reqId);
+            StartCoroutine(ExportPoseRoutine(_cachedChara, m, folder, offset, limit, group, category, no, normTime, doneSignal, reqId));
+            return "";
+        }
+
+        private IEnumerator ExportPoseRoutine(
+            ChaControl cha, string mode, string folder, int offset, int limit,
+            int group, int category, int no, float normTime, BridgeWaitHandle doneSignal, string reqId)
+        {
+            _isExporting = true;
+            Exception err = null;
+            CharacterSnapshot snap = null;
+            object ociChar = FindStudioOciChar(cha);
+            Dictionary<string, Quaternion> liveRots = null;
+            Vector3 liveHipsPos = Vector3.zero;
+            string liveExpr = "{}";
+            Dictionary<string, Quaternion> restRots = null;
+            Vector3 restHipsPos = Vector3.zero;
+            List<string> savedFiles = new List<string>();
+            string basePoseDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "poses");
+            string targetOutDir = basePoseDir;
+
+            try
+            {
+                snap = CaptureSnapshot(cha);
+                if (mode == "current")
+                {
+                    liveRots = CaptureJointLocalRotations(cha, false);
+                    liveHipsPos = CaptureHipsLocalPos(cha);
+                    liveExpr = CaptureExpressionStateJson(cha);
+                }
+                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+            }
+            catch (Exception ex) { err = ex; }
+
+            if (err == null)
+            {
+                yield return null;
+                yield return new WaitForEndOfFrame();
+                try
+                {
+                    restRots = CaptureJointLocalRotations(cha, false);
+                    restHipsPos = CaptureHipsLocalPos(cha);
+                }
+                catch (Exception ex) { err = ex; }
+            }
+
+            if (err == null && mode == "current")
+            {
+                try
+                {
+                    targetOutDir = Path.Combine(basePoseDir, "Current");
+                    Directory.CreateDirectory(targetOutDir);
+                    string cname = GetCharacterName(cha);
+                    string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                    string fp = Path.Combine(targetOutDir, stamp + "_" + SanitizeFileName(cname) + ".json");
+                    string pj = BuildSinglePoseJson(cname + "_Pose", "Current", cha.sex, restRots, liveRots, restHipsPos, liveHipsPos, liveExpr, new int[] { -1, -1 });
+                    File.WriteAllText(fp, pj, new UTF8Encoding(false));
+                    savedFiles.Add(fp);
+                }
+                catch (Exception ex) { err = ex; }
+            }
+            else if (err == null && mode == "dat" && ociChar != null)
+            {
+                List<string> datFiles = new List<string>();
+                MethodInfo loadMi = null;
+                MethodInfo loadNameMi = null;
+                try
+                {
+                    string sub = SanitizeRelativeSubfolder(folder);
+                    string srcDir = string.IsNullOrEmpty(sub) ? GetStudioPoseRootDir() : Path.Combine(GetStudioPoseRootDir(), sub);
+                    targetOutDir = string.IsNullOrEmpty(sub) ? Path.Combine(basePoseDir, "StudioDat") : Path.Combine(basePoseDir, sub);
+                    Directory.CreateDirectory(targetOutDir);
+                    Type pcType = Type.GetType("Studio.PauseCtrl, Assembly-CSharp");
+                    if (pcType != null)
+                    {
+                        loadMi = pcType.GetMethod("Load", BindingFlags.Public | BindingFlags.Static);
+                        loadNameMi = pcType.GetMethod("LoadName", BindingFlags.Public | BindingFlags.Static);
+                        MethodInfo chkMi = pcType.GetMethod("CheckIdentifyingCode", BindingFlags.Public | BindingFlags.Static);
+                        if (Directory.Exists(srcDir))
+                        {
+                            string[] allDats = Directory.GetFiles(srcDir, "*.dat", SearchOption.TopDirectoryOnly);
+                            Array.Sort(allDats, StringComparer.OrdinalIgnoreCase);
+                            int off = offset > 0 ? offset : 0;
+                            int lim = (limit > 0 && limit <= 100) ? limit : 30;
+                            int matched = 0;
+                            for (int i = 0; i < allDats.Length; i++)
+                            {
+                                if (chkMi != null)
+                                {
+                                    object ok = chkMi.Invoke(null, new object[] { allDats[i], cha.sex });
+                                    if (ok is bool && !((bool)ok)) continue;
+                                }
+                                if (matched >= off && datFiles.Count < lim) datFiles.Add(allDats[i]);
+                                matched++;
+                                if (datFiles.Count >= lim) break;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { err = ex; }
+
+                for (int i = 0; err == null && i < datFiles.Count; i++)
+                {
+                    string datPath = datFiles[i];
+                    try
+                    {
+                        if (loadMi != null) loadMi.Invoke(null, new object[] { ociChar, datPath });
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                    yield return null;
+                    yield return new WaitForEndOfFrame();
+                    try
+                    {
+                        string disp = Path.GetFileNameWithoutExtension(datPath);
+                        if (loadNameMi != null)
+                        {
+                            string ln = loadNameMi.Invoke(null, new object[] { datPath }) as string;
+                            if (!string.IsNullOrEmpty(ln)) disp = ln.Trim();
+                        }
+                        Dictionary<string, Quaternion> curRots = CaptureJointLocalRotations(cha, false);
+                        Vector3 curHips = CaptureHipsLocalPos(cha);
+                        string curExpr = CaptureExpressionStateJson(cha);
+                        string catName = string.IsNullOrEmpty(folder) ? "StudioDat" : folder;
+                        string outP = Path.Combine(targetOutDir, SanitizeFileName(disp) + ".json");
+                        string pj = BuildSinglePoseJson(disp, catName, cha.sex, restRots, curRots, restHipsPos, curHips, curExpr, new int[] { -1, -1 });
+                        File.WriteAllText(outP, pj, new UTF8Encoding(false));
+                        savedFiles.Add(outP);
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                }
+            }
+            else if (err == null && mode == "anime" && ociChar != null && group >= 0 && category >= 0 && no >= 0)
+            {
+                try
+                {
+                    targetOutDir = Path.Combine(basePoseDir, "StudioAnime");
+                    Directory.CreateDirectory(targetOutDir);
+                    MethodInfo la = ociChar.GetType().GetMethod("LoadAnime", BindingFlags.Public | BindingFlags.Instance);
+                    if (la != null) la.Invoke(ociChar, new object[] { group, category, no, normTime });
+                }
+                catch (Exception ex) { err = ex; }
+                if (err == null)
+                {
+                    yield return null;
+                    yield return new WaitForEndOfFrame();
+                    try
+                    {
+                        Dictionary<string, Quaternion> curRots = CaptureJointLocalRotations(cha, false);
+                        Vector3 curHips = CaptureHipsLocalPos(cha);
+                        string curExpr = CaptureExpressionStateJson(cha);
+                        string pname = string.Format(CultureInfo.InvariantCulture, "Anime_{0}_{1}_{2}", group, category, no);
+                        string outP = Path.Combine(targetOutDir, pname + ".json");
+                        string pj = BuildSinglePoseJson(pname, "StudioAnime", cha.sex, restRots, curRots, restHipsPos, curHips, curExpr, new int[] { -1, -1 });
+                        File.WriteAllText(outP, pj, new UTF8Encoding(false));
+                        savedFiles.Add(outP);
+                    }
+                    catch (Exception ex) { err = ex; }
+                }
+            }
+
+            if (err == null)
+            {
+                List<string> qFiles = new List<string>(savedFiles.Count);
+                for (int i = 0; i < savedFiles.Count; i++) qFiles.Add("\"" + EscapeJson(savedFiles[i]) + "\"");
+                SetBridgeExtendedResult(targetOutDir, savedFiles.Count > 0 ? savedFiles[0] : "", savedFiles.Count, "[" + string.Join(",", qFiles.ToArray()) + "]", "", reqId);
+            }
+
+            if (snap != null) yield return StartCoroutine(RestoreSnapshot(cha, snap));
+            if (err != null) SetBridgeExtendedResult("", "", 0, "[]", err.Message, reqId);
+            _isExporting = false;
+            if (doneSignal != null) doneSignal.Signal();
+        }
+
+        #endregion
+
+        #region Render Profile Export (v4.4.0)
+
+        private static string SampleRampCurveJson(Texture rampTex)
+        {
+            if (rampTex == null || rampTex.width <= 0 || rampTex.height <= 0) return "[]";
+            RenderTexture prev = RenderTexture.active;
+            RenderTexture rt = null;
+            Texture2D copy = null;
+            try
+            {
+                RenderTextureReadWrite rw = (QualitySettings.activeColorSpace == ColorSpace.Linear)
+                    ? RenderTextureReadWrite.sRGB
+                    : RenderTextureReadWrite.Default;
+                rt = RenderTexture.GetTemporary(rampTex.width, rampTex.height, 0, RenderTextureFormat.ARGB32, rw);
+                Graphics.Blit(rampTex, rt);
+                RenderTexture.active = rt;
+                copy = new Texture2D(rampTex.width, rampTex.height, TextureFormat.ARGB32, false, false);
+                copy.ReadPixels(new Rect(0, 0, rampTex.width, rampTex.height), 0, 0);
+                copy.Apply();
+                int y = Math.Max(0, Math.Min(copy.height - 1, copy.height / 2));
+                int n = 16;
+                List<string> stops = new List<string>(n);
+                for (int i = 0; i < n; i++)
+                {
+                    float u = (float)i / (float)(n - 1);
+                    int x = Math.Max(0, Math.Min(copy.width - 1, Mathf.RoundToInt(u * (copy.width - 1))));
+                    Color c = copy.GetPixel(x, y);
+                    stops.Add(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "[{0:F4},{1:F4},{2:F4},{3:F4}]",
+                        u, c.r, c.g, c.b
+                    ));
+                }
+                return "[" + string.Join(",", stops.ToArray()) + "]";
+            }
+            catch
+            {
+                return "[]";
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                if (rt != null) RenderTexture.ReleaseTemporary(rt);
+                if (copy != null) UnityEngine.Object.Destroy(copy);
+            }
+        }
+
+        private static string AppendLightJson(Light l, string role)
+        {
+            Vector3 wp = l.transform.position;
+            Quaternion wr = l.transform.rotation;
+            Vector3 wd = l.transform.forward;
+            Color c = l.color;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"name\":\"{0}\",\"role\":\"{1}\",\"type\":\"{2}\",\"color\":[{3:F4},{4:F4},{5:F4}],\"intensity\":{6:F4},\"wpos\":[{7:F4},{8:F4},{9:F4}],\"wrot\":[{10:F4},{11:F4},{12:F4},{13:F4}],\"wdir\":[{14:F4},{15:F4},{16:F4}],\"shadows\":{17},\"shadowStrength\":{18:F4},\"range\":{19:F4},\"spotAngle\":{20:F2}}}",
+                EscapeJson(l.name),
+                EscapeJson(role),
+                EscapeJson(l.type.ToString()),
+                c.r, c.g, c.b,
+                l.intensity,
+                wp.x, wp.y, wp.z,
+                wr.x, wr.y, wr.z, wr.w,
+                wd.x, wd.y, wd.z,
+                (l.shadows != LightShadows.None) ? "true" : "false",
+                l.shadowStrength,
+                l.range,
+                l.spotAngle
+            );
+        }
+
+        private string BuildRenderProfileJson(string outDir, MaterialRegistry reg)
+        {
+            bool inStudio = GetStudioDicObjectCtrl() != null;
+            int rampId = 0;
+            float ambientShadowG = 0.35f;
+            float shadowDepth = 0.35f;
+            float lineColorG = 0.55f;
+            float lineWidthG = 0.25f;
+            bool enableShadow = true;
+            bool faceNormal = true;
+            bool faceShadow = false;
+            Color ambientShadow = new Color(0.76f, 0.72f, 0.80f, 1f);
+            Color lineColor = new Color(0.22f, 0.16f, 0.20f, 1f);
+
+            bool enableBloom = false;
+            float bloomIntensity = 0f;
+            float bloomThreshold = 0.85f;
+            float bloomBlur = 0.4f;
+            int aceNo = 0;
+            float aceBlend = 0f;
+            bool enableAOE = false;
+            bool enableVignette = false;
+            bool enableFog = RenderSettings.fog;
+
+            try
+            {
+                Color gc = Shader.GetGlobalColor("_ambientshadowG");
+                if (gc.r + gc.g + gc.b > 0.01f) ambientShadow = gc;
+                Color lc = Shader.GetGlobalColor("_LineColorG");
+                if (lc.r + lc.g + lc.b > 0.01f) lineColor = lc;
+                float lw = Shader.GetGlobalFloat("_linewidthG");
+                if (lw > 0f) lineWidthG = lw;
+            }
+            catch { }
+
+            object studioInst = null;
+            object sceneInfo = null;
+            try
+            {
+                Type stType = Type.GetType("Studio.Studio, Assembly-CSharp");
+                if (stType != null)
+                {
+                    PropertyInfo ip = stType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                    studioInst = ip != null ? ip.GetValue(null, null) : null;
+                    if (studioInst != null)
+                        sceneInfo = GetMemberValue(stType, studioInst, "sceneInfo");
+                }
+            }
+            catch { }
+
+            if (sceneInfo != null)
+            {
+                Type siType = sceneInfo.GetType();
+                rampId = GetIntMember(siType, sceneInfo, "rampG", rampId);
+                ambientShadowG = GetFloatMember(siType, sceneInfo, "ambientShadowG", ambientShadowG);
+                lineColorG = GetFloatMember(siType, sceneInfo, "lineColorG", lineColorG);
+                lineWidthG = GetFloatMember(siType, sceneInfo, "lineWidthG", lineWidthG);
+                enableShadow = GetBoolMember(siType, sceneInfo, "enableShadow", enableShadow);
+                faceNormal = GetBoolMember(siType, sceneInfo, "faceNormal", faceNormal);
+                faceShadow = GetBoolMember(siType, sceneInfo, "faceShadow", faceShadow);
+                object ambObj = GetMemberValue(siType, sceneInfo, "ambientShadow");
+                if (ambObj is Color) ambientShadow = (Color)ambObj;
+                enableBloom = GetBoolMember(siType, sceneInfo, "enableBloom", enableBloom);
+                bloomIntensity = GetFloatMember(siType, sceneInfo, "bloomIntensity", bloomIntensity);
+                bloomThreshold = GetFloatMember(siType, sceneInfo, "bloomThreshold", bloomThreshold);
+                bloomBlur = GetFloatMember(siType, sceneInfo, "bloomBlur", bloomBlur);
+                aceNo = GetIntMember(siType, sceneInfo, "aceNo", aceNo);
+                aceBlend = GetFloatMember(siType, sceneInfo, "aceBlend", aceBlend);
+                enableAOE = GetBoolMember(siType, sceneInfo, "enableAOE", enableAOE);
+                enableVignette = GetBoolMember(siType, sceneInfo, "enableVignette", enableVignette);
+                enableFog = GetBoolMember(siType, sceneInfo, "enableFog", enableFog);
+            }
+            else
+            {
+                try
+                {
+                    Type cfgType = Type.GetType("Manager.Config, Assembly-CSharp");
+                    if (cfgType != null)
+                    {
+                        PropertyInfo ep = cfgType.GetProperty("EtcData", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                        object etc = ep != null ? ep.GetValue(null, null) : null;
+                        if (etc != null)
+                        {
+                            Type et = etc.GetType();
+                            rampId = GetIntMember(et, etc, "rampId", rampId);
+                            shadowDepth = GetFloatMember(et, etc, "shadowDepth", shadowDepth);
+                            lineColorG = GetFloatMember(et, etc, "lineDepth", lineColorG);
+                            lineWidthG = GetFloatMember(et, etc, "lineWidth", lineWidthG);
+                            enableShadow = GetBoolMember(et, etc, "SelfShadow", enableShadow);
+                            enableBloom = GetBoolMember(et, etc, "Bloom", enableBloom);
+                            enableFog = GetBoolMember(et, etc, "Fog", enableFog);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            Texture rampTex = null;
+            try { rampTex = Shader.GetGlobalTexture("_RampG"); } catch { }
+            string rampRel = "";
+            if (!string.IsNullOrEmpty(outDir) && reg != null && rampTex != null)
+            {
+                rampRel = ExportTextureGeneric(rampTex, "_RampG", "kk_ramp_G", outDir, reg, false);
+            }
+            string rampSamples = SampleRampCurveJson(rampTex);
+
+            List<string> lightsJson = new List<string>();
+            HashSet<int> seenLightIds = new HashSet<int>();
+
+            if (studioInst != null)
+            {
+                try
+                {
+                    object clc = GetMemberValue(studioInst.GetType(), studioInst, "cameraLightCtrl");
+                    if (clc != null)
+                    {
+                        object lcalc = GetMemberValue(clc.GetType(), clc, "lightChara");
+                        Light cl = lcalc != null ? GetMemberValue(lcalc.GetType(), lcalc, "light") as Light : null;
+                        if (cl != null && seenLightIds.Add(cl.GetInstanceID()))
+                            lightsJson.Add(AppendLightJson(cl, "chara_key"));
+                    }
+                }
+                catch { }
+
+                IDictionary dic = GetStudioDicObjectCtrl();
+                if (dic != null)
+                {
+                    foreach (object oci in dic.Values)
+                    {
+                        if (oci == null || !oci.GetType().Name.Contains("OCILight")) continue;
+                        Light sl = (GetMemberValue(oci.GetType(), oci, "light") ?? GetMemberValue(oci.GetType(), oci, "m_Light")) as Light;
+                        if (sl != null && sl.enabled && sl.gameObject.activeInHierarchy && seenLightIds.Add(sl.GetInstanceID()))
+                            lightsJson.Add(AppendLightJson(sl, "studio_light"));
+                    }
+                }
+            }
+
+            try
+            {
+                Light[] allLights = UnityEngine.Object.FindObjectsOfType(typeof(Light)) as Light[];
+                if (allLights != null)
+                {
+                    for (int i = 0; i < allLights.Length; i++)
+                    {
+                        Light l = allLights[i];
+                        if (l == null || !l.enabled || !l.gameObject.activeInHierarchy || l.intensity <= 0.001f) continue;
+                        if (!seenLightIds.Add(l.GetInstanceID())) continue;
+                        lightsJson.Add(AppendLightJson(l, "scene_light"));
+                    }
+                }
+            }
+            catch { }
+
+            Color sky = RenderSettings.ambientSkyColor;
+            Color amb = RenderSettings.ambientLight;
+            Color fogC = RenderSettings.fogColor;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\n  \"ok\": true,\n  \"format\": \"kk_maya_render_profile_v1\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"isStudio\": {0},\n  \"toon\": {{\n    \"rampId\": {1},\n    \"rampTexture\": \"{2}\",\n    \"rampSamples\": {3},\n    \"ambientShadow\": [{4:F4},{5:F4},{6:F4},{7:F4}],\n    \"ambientShadowG\": {8:F4},\n    \"shadowDepth\": {9:F4},\n    \"lineColor\": [{10:F4},{11:F4},{12:F4},{13:F4}],\n    \"lineColorG\": {14:F4},\n    \"lineWidthG\": {15:F4},\n    \"enableShadow\": {16},\n    \"faceNormal\": {17},\n    \"faceShadow\": {18}\n  }},\n  \"ambient\": {{\n    \"skyColor\": [{19:F4},{20:F4},{21:F4}],\n    \"lightColor\": [{22:F4},{23:F4},{24:F4}],\n    \"intensity\": {25:F4}\n  }},\n  \"lights\": [{26}],\n  \"post\": {{\n    \"enableBloom\": {27},\n    \"bloomIntensity\": {28:F4},\n    \"bloomThreshold\": {29:F4},\n    \"bloomBlur\": {30:F4},\n    \"aceNo\": {31},\n    \"aceBlend\": {32:F4},\n    \"enableAOE\": {33},\n    \"enableVignette\": {34},\n    \"enableFog\": {35},\n    \"fogColor\": [{36:F4},{37:F4},{38:F4}]\n  }}\n}}\n",
+                inStudio ? "true" : "false",
+                rampId,
+                EscapeJson(rampRel),
+                rampSamples,
+                ambientShadow.r, ambientShadow.g, ambientShadow.b, ambientShadow.a,
+                ambientShadowG,
+                shadowDepth,
+                lineColor.r, lineColor.g, lineColor.b, lineColor.a,
+                lineColorG,
+                lineWidthG,
+                enableShadow ? "true" : "false",
+                faceNormal ? "true" : "false",
+                faceShadow ? "true" : "false",
+                sky.r, sky.g, sky.b,
+                amb.r, amb.g, amb.b,
+                RenderSettings.ambientIntensity,
+                string.Join(",", lightsJson.ToArray()),
+                enableBloom ? "true" : "false",
+                bloomIntensity,
+                bloomThreshold,
+                bloomBlur,
+                aceNo,
+                aceBlend,
+                enableAOE ? "true" : "false",
+                enableVignette ? "true" : "false",
+                enableFog ? "true" : "false",
+                fogC.r, fogC.g, fogC.b
+            );
+        }
+
+        #endregion
+
+        #region Studio Camera, Layout & Animation Clip Export (v4.5.0)
+
+        private string BuildCameraJson()
+        {
+            Camera cam = Camera.main;
+            Vector3 wp = cam != null ? cam.transform.position : new Vector3(0f, 1.4f, 2.0f);
+            Quaternion wr = cam != null ? cam.transform.rotation : Quaternion.Euler(0f, 180f, 0f);
+            Vector3 wf = cam != null ? cam.transform.forward : Vector3.back;
+            float fov = cam != null ? cam.fieldOfView : 23f;
+            float aspect = cam != null ? cam.aspect : (16f / 9f);
+            float nearC = cam != null ? cam.nearClipPlane : 0.05f;
+            float farC = cam != null ? cam.farClipPlane : 1000f;
+            bool enDepth = false;
+            float dFocal = 2.0f, dAper = 5.6f;
+            try
+            {
+                Type stType = Type.GetType("Studio.Studio, Assembly-CSharp");
+                if (stType != null)
+                {
+                    PropertyInfo ip = stType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                    object stInst = ip != null ? ip.GetValue(null, null) : null;
+                    object si = stInst != null ? GetMemberValue(stType, stInst, "sceneInfo") : null;
+                    if (si != null)
+                    {
+                        enDepth = GetBoolMember(si.GetType(), si, "enableDepth", false);
+                        dFocal = GetFloatMember(si.GetType(), si, "depthFocalSize", 2.0f);
+                        dAper = GetFloatMember(si.GetType(), si, "depthAperture", 5.6f);
+                    }
+                }
+            }
+            catch { }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"format\":\"kk_maya_camera_v1\",\"wpos\":[{0:R},{1:R},{2:R}],\"wrot\":[{3:R},{4:R},{5:R},{6:R}],\"wdir\":[{7:R},{8:R},{9:R}],\"fieldOfView\":{10:F3},\"aspect\":{11:F4},\"near\":{12:F4},\"far\":{13:F2},\"enableDepth\":{14},\"depthFocalSize\":{15:F4},\"depthAperture\":{16:F4}}}",
+                wp.x, wp.y, wp.z, wr.x, wr.y, wr.z, wr.w, wf.x, wf.y, wf.z,
+                fov, aspect, nearC, farC, enDepth ? "true" : "false", dFocal, dAper
+            );
+        }
+
+        private string BuildLayoutJson()
+        {
+            RefreshActiveCharacter();
+            List<string> charJsons = new List<string>();
+            for (int i = 0; i < _sceneCharas.Count; i++)
+            {
+                ChaControl c = _sceneCharas[i];
+                if (c == null) continue;
+                Transform tr = c.objTop != null ? c.objTop.transform : c.transform;
+                Vector3 wp = tr.position;
+                Quaternion wr = tr.rotation;
+                Vector3 ws = tr.lossyScale;
+                charJsons.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{{\"index\":{0},\"name\":\"{1}\",\"sex\":{2},\"wpos\":[{3:R},{4:R},{5:R}],\"wrot\":[{6:R},{7:R},{8:R},{9:R}],\"wscale\":[{10:R},{11:R},{12:R}],\"visible\":{13}}}",
+                    i, EscapeJson(GetCharacterName(c)), c.sex,
+                    wp.x, wp.y, wp.z, wr.x, wr.y, wr.z, wr.w, ws.x, ws.y, ws.z,
+                    c.visibleAll ? "true" : "false"
+                ));
+            }
+            return "{\"ok\":true,\"format\":\"kk_maya_layout_v1\",\"characters\":[" + string.Join(",", charJsons.ToArray()) + "],\"camera\":" + BuildCameraJson() + "}";
+        }
+
+        private string BuildAnimesListJson(int groupFilter, int catFilter, int limit)
+        {
+            List<string> groupsJson = new List<string>();
+            List<string> itemsJson = new List<string>();
+            Dictionary<int, string> groupNames = new Dictionary<int, string>();
+            Dictionary<string, string> catNames = new Dictionary<string, string>();
+            int lim = limit > 0 ? limit : 1000;
+            try
+            {
+                Type siType = Type.GetType("Studio.Info, Assembly-CSharp");
+                if (siType != null)
+                {
+                    PropertyInfo ip = siType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                    object siInst = ip != null ? ip.GetValue(null, null) : null;
+                    if (siInst != null)
+                    {
+                        IDictionary gDic = GetMemberValue(siType, siInst, "dicAGroupCategory") as IDictionary;
+                        if (gDic != null)
+                        {
+                            foreach (DictionaryEntry ge in gDic)
+                            {
+                                if (!(ge.Key is int) || ge.Value == null) continue;
+                                int gk = (int)ge.Key;
+                                string gn = GetMemberValue(ge.Value.GetType(), ge.Value, "name") as string;
+                                gn = gn ?? "";
+                                groupNames[gk] = gn;
+                                groupsJson.Add(string.Format(CultureInfo.InvariantCulture, "{{\"group\":{0},\"name\":\"{1}\"}}", gk, EscapeJson(gn)));
+                                IDictionary subCat = GetMemberValue(ge.Value.GetType(), ge.Value, "dicCategory") as IDictionary;
+                                if (subCat != null)
+                                {
+                                    foreach (DictionaryEntry ce in subCat)
+                                    {
+                                        if (!(ce.Key is int) || ce.Value == null) continue;
+                                        string cn = GetMemberValue(ce.Value.GetType(), ce.Value, "name") as string;
+                                        if (cn == null) cn = ce.Value as string;
+                                        catNames[gk + ":" + (int)ce.Key] = cn ?? "";
+                                    }
+                                }
+                            }
+                        }
+                        IDictionary aDic = GetMemberValue(siType, siInst, "dicAnimeLoadInfo") as IDictionary;
+                        if (aDic != null)
+                        {
+                            foreach (DictionaryEntry ge in aDic)
+                            {
+                                if (!(ge.Key is int)) continue;
+                                int gk = (int)ge.Key;
+                                if (groupFilter >= 0 && gk != groupFilter) continue;
+                                IDictionary cDic = ge.Value as IDictionary;
+                                if (cDic == null) continue;
+                                string gn = groupNames.ContainsKey(gk) ? groupNames[gk] : "";
+                                foreach (DictionaryEntry ce in cDic)
+                                {
+                                    if (!(ce.Key is int)) continue;
+                                    int ck = (int)ce.Key;
+                                    if (catFilter >= 0 && ck != catFilter) continue;
+                                    IDictionary nDic = ce.Value as IDictionary;
+                                    if (nDic == null) continue;
+                                    string cKey = gk + ":" + ck;
+                                    string cn = catNames.ContainsKey(cKey) ? catNames[cKey] : "";
+                                    foreach (DictionaryEntry ne in nDic)
+                                    {
+                                        if (!(ne.Key is int) || ne.Value == null) continue;
+                                        string an = GetMemberValue(ne.Value.GetType(), ne.Value, "name") as string;
+                                        itemsJson.Add(string.Format(
+                                            CultureInfo.InvariantCulture,
+                                            "{{\"group\":{0},\"category\":{1},\"no\":{2},\"name\":\"{3}\",\"groupName\":\"{4}\",\"categoryName\":\"{5}\"}}",
+                                            gk, ck, (int)ne.Key, EscapeJson(an ?? ""), EscapeJson(gn), EscapeJson(cn)
+                                        ));
+                                        if (itemsJson.Count >= lim) break;
+                                    }
+                                    if (itemsJson.Count >= lim) break;
+                                }
+                                if (itemsJson.Count >= lim) break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "{\"ok\":true,\"groups\":[" + string.Join(",", groupsJson.ToArray()) + "],\"items\":[" + string.Join(",", itemsJson.ToArray()) + "]}";
+        }
+
+        private void LookupAnimeNames(int group, int category, int no, out string groupName, out string catName, out string clipName)
+        {
+            groupName = "";
+            catName = "";
+            clipName = "";
+            if (group < 0 || category < 0 || no < 0) return;
+            try
+            {
+                Type siType = Type.GetType("Studio.Info, Assembly-CSharp");
+                if (siType == null) return;
+                PropertyInfo ip = siType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                object siInst = ip != null ? ip.GetValue(null, null) : null;
+                if (siInst == null) return;
+                IDictionary gDic = GetMemberValue(siType, siInst, "dicAGroupCategory") as IDictionary;
+                if (gDic != null && gDic.Contains(group) && gDic[group] != null)
+                {
+                    object gv = gDic[group];
+                    groupName = (GetMemberValue(gv.GetType(), gv, "name") as string) ?? "";
+                    IDictionary subCat = GetMemberValue(gv.GetType(), gv, "dicCategory") as IDictionary;
+                    if (subCat != null && subCat.Contains(category) && subCat[category] != null)
+                    {
+                        object cv = subCat[category];
+                        string cns = GetMemberValue(cv.GetType(), cv, "name") as string;
+                        catName = cns ?? (cv as string) ?? "";
+                    }
+                }
+                IDictionary aDic = GetMemberValue(siType, siInst, "dicAnimeLoadInfo") as IDictionary;
+                if (aDic != null && aDic.Contains(group))
+                {
+                    IDictionary cDic = aDic[group] as IDictionary;
+                    if (cDic != null && cDic.Contains(category))
+                    {
+                        IDictionary nDic = cDic[category] as IDictionary;
+                        if (nDic != null && nDic.Contains(no) && nDic[no] != null)
+                            clipName = (GetMemberValue(nDic[no].GetType(), nDic[no], "name") as string) ?? "";
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private string StartBridgeAnimeClipExport(
+            int index, int group, int category, int no, int fps, int maxFrames,
+            float startNorm, float endNorm, float speedOverride, int patternOverride,
+            float param1Override, float param2Override,
+            BridgeWaitHandle doneSignal, string reqId)
+        {
+            if (_isExporting) return "exporter busy";
+            RefreshActiveCharacter();
+            if (_sceneCharas.Count == 0) return "no character in scene";
+            if (index < 0 || index >= _sceneCharas.Count) index = 0;
+            _selectedCharaIdx = index;
+            _cachedChara = _sceneCharas[index];
+            SetBridgeState(false, "", "starting", "anime_clip", "", reqId);
+            StartCoroutine(ExportAnimeClipRoutine(
+                _cachedChara, group, category, no,
+                fps > 0 ? fps : 30, maxFrames > 0 ? maxFrames : 120,
+                startNorm, endNorm, speedOverride, patternOverride, param1Override, param2Override,
+                doneSignal, reqId
+            ));
+            return "";
+        }
+
+        private IEnumerator ExportAnimeClipRoutine(
+            ChaControl cha, int group, int category, int no, int fps, int maxFrames,
+            float startNorm, float endNorm, float speedOverride, int patternOverride,
+            float param1Override, float param2Override,
+            BridgeWaitHandle doneSignal, string reqId)
+        {
+            _isExporting = true;
+            Exception err = null;
+            CharacterSnapshot snap = null;
+            object ociChar = FindStudioOciChar(cha);
+            Dictionary<string, Quaternion> restRots = null;
+            Vector3 restHipsPos = Vector3.zero;
+            List<string> frameJsons = new List<string>();
+            string outFile = "";
+            int stateHash = 0;
+            float clipLen = 1.5f;
+
+            // Read live Studio animation control parameters (and restore after sampling)
+            float metaSpeed = 1f;
+            int metaPattern = 0;
+            bool metaForceLoop = false;
+            float metaOpt1 = 0f;
+            float metaOpt2 = 0f;
+            bool metaOptVis = false;
+            int effGroup = group;
+            int effCat = category;
+            int effNo = no;
+            float origSpeed = 1f;
+            int origPattern = 0;
+            float origOpt1 = 0f;
+            float origOpt2 = 0f;
+            bool hasOciAnimeState = false;
+            float sNorm = Mathf.Clamp01(startNorm);
+            float eNorm = Mathf.Clamp01(endNorm);
+            if (eNorm <= sNorm + 0.01f) { sNorm = 0f; eNorm = 1f; }
+
+            if (ociChar != null)
+            {
+                try
+                {
+                    Type ocT = ociChar.GetType();
+                    object aiObj = GetMemberValue(ocT, ociChar, "charInfo");
+                    object oiChar = GetMemberValue(ocT, ociChar, "oiCharInfo");
+                    object animeInfo = oiChar != null ? GetMemberValue(oiChar.GetType(), oiChar, "animeInfo") : null;
+                    if (animeInfo != null)
+                    {
+                        Type aiT = animeInfo.GetType();
+                        if (effGroup < 0)
+                        {
+                            object gV = GetMemberValue(aiT, animeInfo, "group");
+                            object cV = GetMemberValue(aiT, animeInfo, "category");
+                            object nV = GetMemberValue(aiT, animeInfo, "no");
+                            if (gV is int) effGroup = (int)gV;
+                            if (cV is int) effCat = (int)cV;
+                            if (nV is int) effNo = (int)nV;
+                        }
+                        object spV = GetMemberValue(ocT, ociChar, "animeSpeed");
+                        if (spV is float) { origSpeed = (float)spV; metaSpeed = origSpeed; }
+                        object ptV = GetMemberValue(ocT, ociChar, "animePattern");
+                        if (ptV is int) { origPattern = (int)ptV; metaPattern = origPattern; }
+                        object flV = GetMemberValue(ocT, ociChar, "isAnimeForceLoop");
+                        if (flV is bool) metaForceLoop = (bool)flV;
+                        object p1V = GetMemberValue(ocT, ociChar, "animeOptionParam1");
+                        if (p1V is float) { origOpt1 = (float)p1V; metaOpt1 = origOpt1; }
+                        object p2V = GetMemberValue(ocT, ociChar, "animeOptionParam2");
+                        if (p2V is float) { origOpt2 = (float)p2V; metaOpt2 = origOpt2; }
+                        object ovV = GetMemberValue(ocT, ociChar, "animeOptionVisible");
+                        if (ovV is bool) metaOptVis = (bool)ovV;
+                        hasOciAnimeState = (aiObj != null || oiChar != null);
+                    }
+                }
+                catch { }
+            }
+
+            string groupName, catName, resolvedClipName;
+            LookupAnimeNames(effGroup, effCat, effNo, out groupName, out catName, out resolvedClipName);
+
+            try
+            {
+                snap = CaptureSnapshot(cha);
+                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+            }
+            catch (Exception ex) { err = ex; }
+
+            if (err == null)
+            {
+                yield return null;
+                yield return new WaitForEndOfFrame();
+                try
+                {
+                    restRots = CaptureJointLocalRotations(cha, false);
+                    restHipsPos = CaptureHipsLocalPos(cha);
+                    if (cha.animBody != null) cha.animBody.enabled = true;
+                    if (ociChar != null)
+                    {
+                        Type ocT = ociChar.GetType();
+                        if (patternOverride >= 0)
+                        {
+                            PropertyInfo pp = ocT.GetProperty("animePattern", BindingFlags.Public | BindingFlags.Instance);
+                            if (pp != null && pp.CanWrite) { pp.SetValue(ociChar, patternOverride, null); metaPattern = patternOverride; }
+                        }
+                        if (param1Override > -100f)
+                        {
+                            PropertyInfo p1p = ocT.GetProperty("animeOptionParam1", BindingFlags.Public | BindingFlags.Instance);
+                            if (p1p != null && p1p.CanWrite) { p1p.SetValue(ociChar, param1Override, null); metaOpt1 = param1Override; }
+                        }
+                        if (param2Override > -100f)
+                        {
+                            PropertyInfo p2p = ocT.GetProperty("animeOptionParam2", BindingFlags.Public | BindingFlags.Instance);
+                            if (p2p != null && p2p.CanWrite) { p2p.SetValue(ociChar, param2Override, null); metaOpt2 = param2Override; }
+                        }
+                        if (speedOverride > 0.05f) metaSpeed = speedOverride;
+                        if (group >= 0 && category >= 0 && no >= 0)
+                        {
+                            MethodInfo la = ocT.GetMethod("LoadAnime", BindingFlags.Public | BindingFlags.Instance);
+                            if (la != null) la.Invoke(ociChar, new object[] { group, category, no, sNorm });
+                        }
+                    }
+                }
+                catch (Exception ex) { err = ex; }
+            }
+
+            if (err == null)
+            {
+                yield return null;
+                try
+                {
+                    if (cha.animBody != null)
+                    {
+                        AnimatorStateInfo st = cha.animBody.GetCurrentAnimatorStateInfo(0);
+                        stateHash = st.fullPathHash;
+                        AnimatorClipInfo[] clips = cha.animBody.GetCurrentAnimatorClipInfo(0);
+                        if (clips != null && clips.Length > 0 && clips[0].clip != null && clips[0].clip.length > 0.1f)
+                            clipLen = Mathf.Clamp(clips[0].clip.length, 0.2f, 12.0f);
+                    }
+                }
+                catch { }
+
+                float segLen = clipLen * Mathf.Max(0.05f, eNorm - sNorm);
+                int frameCount = Mathf.Clamp(Mathf.RoundToInt(segLen * fps), 6, maxFrames);
+                float restY = Mathf.Abs(restHipsPos.y) > 0.05f ? restHipsPos.y : 0.72f;
+                for (int fi = 0; err == null && fi < frameCount; fi++)
+                {
+                    float frac = (float)fi / (float)Mathf.Max(1, frameCount - 1);
+                    float normT = Mathf.Lerp(sNorm, eNorm, frac);
+                    try
+                    {
+                        if (ociChar != null && group >= 0 && category >= 0 && no >= 0)
+                        {
+                            MethodInfo la = ociChar.GetType().GetMethod("LoadAnime", BindingFlags.Public | BindingFlags.Instance);
+                            if (la != null) la.Invoke(ociChar, new object[] { group, category, no, normT });
+                        }
+                        else if (cha.animBody != null && stateHash != 0)
+                        {
+                            cha.animBody.Play(stateHash, 0, normT);
+                            cha.animBody.Update(0f);
+                        }
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                    yield return null;
+                    try
+                    {
+                        Dictionary<string, Quaternion> curRots = CaptureJointLocalRotations(cha, false);
+                        Vector3 curHips = CaptureHipsLocalPos(cha);
+                        Vector3 hd = (curHips - restHipsPos) / restY;
+                        string dJson = BuildDeltaRotationsJson(restRots, curRots, false, "");
+                        frameJsons.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "    {{\"frame\":{0},\"hipsDeltaNorm\":[{1:F6},{2:F6},{3:F6}],\"deltaRot\":{4}}}",
+                            fi, hd.x, hd.y, hd.z, dJson
+                        ));
+                    }
+                    catch (Exception ex) { err = ex; break; }
+                }
+            }
+
+            if (err == null)
+            {
+                try
+                {
+                    string animDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "animations");
+                    Directory.CreateDirectory(animDir);
+                    string cname = GetCharacterName(cha);
+                    string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                    string clipName = !string.IsNullOrEmpty(resolvedClipName)
+                        ? resolvedClipName
+                        : ((effGroup >= 0) ? string.Format(CultureInfo.InvariantCulture, "Anime_{0}_{1}_{2}", effGroup, effCat, effNo) : (cname + "_Clip"));
+                    string catLabel = !string.IsNullOrEmpty(groupName) ? groupName : "游戏动作片段";
+                    outFile = Path.Combine(animDir, stamp + "_" + SanitizeFileName(clipName) + ".json");
+                    string metaJson = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\"group\":{0},\"category\":{1},\"no\":{2},\"groupName\":\"{3}\",\"categoryName\":\"{4}\",\"speed\":{5:F3},\"pattern\":{6},\"isLoop\":{7},\"optionParam1\":{8:F3},\"optionParam2\":{9:F3},\"optionVisible\":{10},\"startNorm\":{11:F3},\"endNorm\":{12:F3},\"clipLengthSec\":{13:F3}}}",
+                        effGroup, effCat, effNo, EscapeJson(groupName), EscapeJson(catName),
+                        metaSpeed, metaPattern, metaForceLoop ? "true" : "false",
+                        metaOpt1, metaOpt2, metaOptVis ? "true" : "false",
+                        sNorm, eNorm, clipLen
+                    );
+                    string json = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "{{\n  \"format\": \"kk_maya_anim_v1\",\n  \"name\": \"{0}\",\n  \"category\": \"{1}\",\n  \"fps\": {2},\n  \"frameCount\": {3},\n  \"animeMeta\": {4},\n  \"frames\": [\n{5}\n  ]\n}}\n",
+                        EscapeJson(clipName), EscapeJson(catLabel), fps, frameJsons.Count, metaJson, string.Join(",\n", frameJsons.ToArray())
+                    );
+                    File.WriteAllText(outFile, json, new UTF8Encoding(false));
+                    SetBridgeExtendedResult(animDir, outFile, frameJsons.Count, metaJson, "", reqId);
+                }
+                catch (Exception ex) { err = ex; }
+            }
+
+            if (hasOciAnimeState && ociChar != null)
+            {
+                try
+                {
+                    Type ocT = ociChar.GetType();
+                    if (patternOverride >= 0) { PropertyInfo pp = ocT.GetProperty("animePattern", BindingFlags.Public | BindingFlags.Instance); if (pp != null && pp.CanWrite) pp.SetValue(ociChar, origPattern, null); }
+                    if (param1Override > -100f) { PropertyInfo p1p = ocT.GetProperty("animeOptionParam1", BindingFlags.Public | BindingFlags.Instance); if (p1p != null && p1p.CanWrite) p1p.SetValue(ociChar, origOpt1, null); }
+                    if (param2Override > -100f) { PropertyInfo p2p = ocT.GetProperty("animeOptionParam2", BindingFlags.Public | BindingFlags.Instance); if (p2p != null && p2p.CanWrite) p2p.SetValue(ociChar, origOpt2, null); }
+                    if (speedOverride > 0.05f) { PropertyInfo sp = ocT.GetProperty("animeSpeed", BindingFlags.Public | BindingFlags.Instance); if (sp != null && sp.CanWrite) sp.SetValue(ociChar, origSpeed, null); }
+                }
+                catch { }
+            }
+
+            if (snap != null) yield return StartCoroutine(RestoreSnapshot(cha, snap));
+            if (err != null) SetBridgeExtendedResult("", "", 0, "{}", err.Message, reqId);
+            _isExporting = false;
+            if (doneSignal != null) doneSignal.Signal();
+        }
+
+        #endregion
 
         #region Live Bridge HTTP Server (Loopback 127.0.0.1)
 
@@ -2632,67 +4890,304 @@ namespace KK_MayaExporter
 
                     if (path == "/health")
                     {
-                        respJson = "{\"ok\":true,\"plugin\":\"KK_MayaExporter\",\"version\":\"" + Version + "\"}";
+                        respJson = "{\"ok\":true,\"plugin\":\"KK_MayaExporter\",\"version\":\"" + Version + "\",\"bridgeVersion\":3}";
+                    }
+                    else if (path == "/status")
+                    {
+                        respJson = BuildBridgeStatusJson();
                     }
                     else if (path == "/scene")
                     {
-                        respJson = RunOnMainThreadSync(BuildSceneJson, 5000);
+                        respJson = RunOnMainThreadSync(BuildSceneJson, 8000);
+                    }
+                    else if (path == "/poses/list")
+                    {
+                        string folderParam = ParseQueryString(query, "folder", "");
+                        int limitParam = ParseQueryInt(query, "limit", 200);
+                        respJson = RunOnMainThreadSync(delegate() { return BuildPosesListJson(folderParam, limitParam); }, 10000);
+                    }
+                    else if (method == "POST" && path == "/export/hand_presets")
+                    {
+                        int idx = ParseQueryInt(query, "index", 0);
+                        string reqId = NextBridgeRequestId("hands");
+                        BridgeWaitHandle doneSignal = new BridgeWaitHandle();
+                        try
+                        {
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeHandPresetsExport(idx, doneSignal, reqId); }, 10000);
+                            if (!string.IsNullOrEmpty(startErr))
+                            {
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            }
+                            else if (!doneSignal.WaitOne(120000))
+                            {
+                                SetBridgeState(false, "", "timeout", "", "hand_presets export timeout", reqId);
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"hand_presets export timeout\"}";
+                            }
+                            else
+                            {
+                                string expErr, expDir, expFile, expMeta;
+                                int expCount;
+                                ReadBridgeExtendedResult(out expDir, out expErr, out expFile, out expCount, out expMeta);
+                                if (!string.IsNullOrEmpty(expErr))
+                                    respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(expErr) + "\"}";
+                                else
+                                    respJson = "{\"ok\":true,\"kind\":\"hand_presets\",\"requestId\":\"" + EscapeJson(reqId) + "\",\"filePath\":\"" + EscapeJson(expFile) + "\",\"count\":" + expCount + ",\"meta\":" + (string.IsNullOrEmpty(expMeta) ? "{}" : expMeta) + "}";
+                            }
+                        }
+                        finally { doneSignal.CloseSafe(); }
+                    }
+                    else if (method == "POST" && path == "/export/pose")
+                    {
+                        int idx = ParseQueryInt(query, "index", 0);
+                        string modeParam = ParseQueryString(query, "mode", "current");
+                        string folderParam = ParseQueryString(query, "folder", "");
+                        int offsetParam = ParseQueryInt(query, "offset", 0);
+                        int limitParam = ParseQueryInt(query, "limit", 30);
+                        int groupParam = ParseQueryInt(query, "group", -1);
+                        int catParam = ParseQueryInt(query, "category", -1);
+                        int noParam = ParseQueryInt(query, "no", -1);
+                        float timeParam = ParseQueryFloat(query, "time", 0f);
+                        string reqId = NextBridgeRequestId("pose");
+                        BridgeWaitHandle doneSignal = new BridgeWaitHandle();
+                        try
+                        {
+                            string startErr = RunOnMainThreadSync(delegate()
+                            {
+                                return StartBridgePoseExport(idx, modeParam, folderParam, offsetParam, limitParam, groupParam, catParam, noParam, timeParam, doneSignal, reqId);
+                            }, 10000);
+                            if (!string.IsNullOrEmpty(startErr))
+                            {
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            }
+                            else if (!doneSignal.WaitOne(180000))
+                            {
+                                SetBridgeState(false, "", "timeout", "", "pose export timeout", reqId);
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"pose export timeout\"}";
+                            }
+                            else
+                            {
+                                string expErr, expDir, expFile, expMeta;
+                                int expCount;
+                                ReadBridgeExtendedResult(out expDir, out expErr, out expFile, out expCount, out expMeta);
+                                if (!string.IsNullOrEmpty(expErr))
+                                    respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(expErr) + "\"}";
+                                else
+                                    respJson = "{\"ok\":true,\"kind\":\"pose_batch\",\"requestId\":\"" + EscapeJson(reqId) + "\",\"outDir\":\"" + EscapeJson(expDir) + "\",\"count\":" + expCount + ",\"files\":" + (string.IsNullOrEmpty(expMeta) ? "[]" : expMeta) + "}";
+                            }
+                        }
+                        finally { doneSignal.CloseSafe(); }
+                    }
+                    else if (path == "/inspect/scene_tree")
+                    {
+                        respJson = RunOnMainThreadSync(BuildSceneTreeJson, 10000);
+                    }
+                    else if (path == "/inspect/prop")
+                    {
+                        int id = ParseQueryInt(query, "id", 0);
+                        respJson = RunOnMainThreadSync(delegate() { return BuildInspectPropJson(id); }, 10000);
+                    }
+                    else if (path == "/inspect/camera")
+                    {
+                        respJson = RunOnMainThreadSync(BuildCameraJson, 8000);
+                    }
+                    else if (method == "POST" && path == "/export/camera")
+                    {
+                        respJson = RunOnMainThreadSync(delegate()
+                        {
+                            try
+                            {
+                                string camDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "cameras");
+                                Directory.CreateDirectory(camDir);
+                                string fp = Path.Combine(camDir, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_camera.json");
+                                string cj = BuildCameraJson();
+                                File.WriteAllText(fp, cj, new UTF8Encoding(false));
+                                return "{\"ok\":true,\"filePath\":\"" + EscapeJson(fp) + "\",\"camera\":" + cj + "}";
+                            }
+                            catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}"; }
+                        }, 8000);
+                    }
+                    else if (path == "/inspect/layout")
+                    {
+                        respJson = RunOnMainThreadSync(BuildLayoutJson, 8000);
+                    }
+                    else if (method == "POST" && path == "/export/layout")
+                    {
+                        respJson = RunOnMainThreadSync(delegate()
+                        {
+                            try
+                            {
+                                string layDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_PoseLibrary"), "layouts");
+                                Directory.CreateDirectory(layDir);
+                                string fp = Path.Combine(layDir, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_layout.json");
+                                string lj = BuildLayoutJson();
+                                File.WriteAllText(fp, lj, new UTF8Encoding(false));
+                                return "{\"ok\":true,\"filePath\":\"" + EscapeJson(fp) + "\",\"layout\":" + lj + "}";
+                            }
+                            catch (Exception ex) { return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}"; }
+                        }, 8000);
+                    }
+                    else if (path == "/animes/list")
+                    {
+                        int grpF = ParseQueryInt(query, "group", -1);
+                        int catF = ParseQueryInt(query, "category", -1);
+                        int limF = ParseQueryInt(query, "limit", 1000);
+                        respJson = RunOnMainThreadSync(delegate() { return BuildAnimesListJson(grpF, catF, limF); }, 8000);
+                    }
+                    else if (method == "POST" && path == "/export/anime_clip")
+                    {
+                        int idx = ParseQueryInt(query, "index", 0);
+                        int grp = ParseQueryInt(query, "group", -1);
+                        int cat = ParseQueryInt(query, "category", -1);
+                        int no = ParseQueryInt(query, "no", -1);
+                        int fps = ParseQueryInt(query, "fps", 30);
+                        int maxF = ParseQueryInt(query, "maxFrames", 120);
+                        float sNorm = ParseQueryFloat(query, "startNorm", 0f);
+                        float eNorm = ParseQueryFloat(query, "endNorm", 1f);
+                        float spd = ParseQueryFloat(query, "speed", 0f);
+                        int pat = ParseQueryInt(query, "pattern", -1);
+                        float p1 = ParseQueryFloat(query, "param1", -999f);
+                        float p2 = ParseQueryFloat(query, "param2", -999f);
+                        string reqId = NextBridgeRequestId("anim");
+                        BridgeWaitHandle doneSignal = new BridgeWaitHandle();
+                        try
+                        {
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeAnimeClipExport(idx, grp, cat, no, fps, maxF, sNorm, eNorm, spd, pat, p1, p2, doneSignal, reqId); }, 10000);
+                            if (!string.IsNullOrEmpty(startErr))
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            else if (!doneSignal.WaitOne(180000))
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"anime export timeout\"}";
+                            else
+                            {
+                                string expErr, expDir, expFile, expMeta;
+                                int expCount;
+                                ReadBridgeExtendedResult(out expDir, out expErr, out expFile, out expCount, out expMeta);
+                                if (!string.IsNullOrEmpty(expErr))
+                                    respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(expErr) + "\"}";
+                                else
+                                    respJson = "{\"ok\":true,\"kind\":\"anime_clip\",\"requestId\":\"" + EscapeJson(reqId) + "\",\"filePath\":\"" + EscapeJson(expFile) + "\",\"count\":" + expCount + ",\"meta\":" + (string.IsNullOrEmpty(expMeta) ? "{}" : expMeta) + "}";
+                            }
+                        }
+                        finally { doneSignal.CloseSafe(); }
+                    }
+                    else if (path == "/inspect/render")
+                    {
+                        respJson = RunOnMainThreadSync(delegate() { return BuildRenderProfileJson("", null); }, 10000);
+                    }
+                    else if (method == "POST" && path == "/export/render_profile")
+                    {
+                        respJson = RunOnMainThreadSync(delegate()
+                        {
+                            try
+                            {
+                                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                                string outDir = Path.Combine(Path.Combine(_exportRootDir.Value, "_RenderPresets"), stamp + "_render_profile");
+                                Directory.CreateDirectory(Path.Combine(outDir, "textures"));
+                                MaterialRegistry tmpReg = new MaterialRegistry { OutDir = outDir, ExportTextures = true };
+                                string rpJson = BuildRenderProfileJson(outDir, tmpReg);
+                                string fp = Path.Combine(outDir, "render_profile.json");
+                                File.WriteAllText(fp, rpJson, new UTF8Encoding(false));
+                                return "{\"ok\":true,\"outDir\":\"" + EscapeJson(outDir) + "\",\"filePath\":\"" + EscapeJson(fp) + "\"}";
+                            }
+                            catch (Exception ex)
+                            {
+                                return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+                            }
+                        }, 15000);
+                    }
+                    else if (path == "/inspect/character")
+                    {
+                        int idx = ParseQueryInt(query, "index", 0);
+                        respJson = RunOnMainThreadSync(delegate() { return BuildInspectCharacterJson(idx); }, 10000);
                     }
                     else if (method == "POST" && path == "/pull/character")
                     {
                         int idx = ParseQueryInt(query, "index", 0);
-                        ManualResetEvent doneSignal = new ManualResetEvent(false);
-                        string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, doneSignal); }, 10000);
-                        if (!string.IsNullOrEmpty(startErr))
+                        string slotsParam = ParseQueryString(query, "slots", "current");
+                        string reqId = NextBridgeRequestId("char");
+                        BridgeWaitHandle doneSignal = new BridgeWaitHandle();
+                        try
                         {
-                            respJson = "{\"ok\":false,\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, slotsParam, doneSignal, reqId); }, 10000);
+                            if (!string.IsNullOrEmpty(startErr))
+                            {
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            }
+                            else if (!doneSignal.WaitOne(120000))
+                            {
+                                SetBridgeState(false, "", "timeout", "", "character export timeout", reqId);
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"character export timeout\"}";
+                            }
+                            else
+                            {
+                                string expErr;
+                                string expDir;
+                                ReadBridgeResult(out expDir, out expErr);
+                                if (!string.IsNullOrEmpty(expErr))
+                                {
+                                    respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(expErr) + "\"}";
+                                }
+                                else
+                                {
+                                    string mp = Path.Combine(expDir, "kk_maya_manifest.json");
+                                    respJson = "{\"ok\":true,\"kind\":\"character\",\"requestId\":\"" + EscapeJson(reqId) + "\",\"exportDir\":\"" + EscapeJson(expDir) + "\",\"manifestPath\":\"" + EscapeJson(mp) + "\"}";
+                                }
+                            }
                         }
-                        else if (!doneSignal.WaitOne(120000))
+                        finally
                         {
-                            respJson = "{\"ok\":false,\"error\":\"character export timeout\"}";
+                            doneSignal.CloseSafe();
                         }
-                        else if (!string.IsNullOrEmpty(_lastBridgeExportError))
-                        {
-                            respJson = "{\"ok\":false,\"error\":\"" + EscapeJson(_lastBridgeExportError) + "\"}";
-                        }
-                        else
-                        {
-                            string mp = Path.Combine(_lastBridgeExportDir, "kk_maya_manifest.json");
-                            respJson = "{\"ok\":true,\"kind\":\"character\",\"exportDir\":\"" + EscapeJson(_lastBridgeExportDir) + "\",\"manifestPath\":\"" + EscapeJson(mp) + "\"}";
-                        }
-                        doneSignal.Close();
                     }
                     else if (method == "POST" && path == "/pull/prop")
                     {
                         int id = ParseQueryInt(query, "id", 0);
-                        ManualResetEvent doneSignal = new ManualResetEvent(false);
-                        string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal); }, 10000);
-                        if (!string.IsNullOrEmpty(startErr))
+                        string incRaw = ParseQueryString(query, "includeInactive", "");
+                        bool includeInactive = (_exportInactiveVariants != null) ? _exportInactiveVariants.Value : true;
+                        if (incRaw == "0" || string.Equals(incRaw, "false", StringComparison.OrdinalIgnoreCase)) includeInactive = false;
+                        else if (incRaw == "1" || string.Equals(incRaw, "true", StringComparison.OrdinalIgnoreCase)) includeInactive = true;
+                        string reqId = NextBridgeRequestId("prop");
+                        BridgeWaitHandle doneSignal = new BridgeWaitHandle();
+                        try
                         {
-                            respJson = "{\"ok\":false,\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal, reqId, includeInactive); }, 10000);
+                            if (!string.IsNullOrEmpty(startErr))
+                            {
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
+                            }
+                            else if (!doneSignal.WaitOne(120000))
+                            {
+                                SetBridgeState(false, "", "timeout", "", "prop export timeout", reqId);
+                                respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"prop export timeout\"}";
+                            }
+                            else
+                            {
+                                string expErr;
+                                string expDir;
+                                ReadBridgeResult(out expDir, out expErr);
+                                if (!string.IsNullOrEmpty(expErr))
+                                {
+                                    respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(expErr) + "\"}";
+                                }
+                                else
+                                {
+                                    string mp = Path.Combine(expDir, "kk_maya_manifest.json");
+                                    respJson = "{\"ok\":true,\"kind\":\"prop\",\"requestId\":\"" + EscapeJson(reqId) + "\",\"exportDir\":\"" + EscapeJson(expDir) + "\",\"manifestPath\":\"" + EscapeJson(mp) + "\",\"includeInactive\":" + (includeInactive ? "true" : "false") + "}";
+                                }
+                            }
                         }
-                        else if (!doneSignal.WaitOne(120000))
+                        finally
                         {
-                            respJson = "{\"ok\":false,\"error\":\"prop export timeout\"}";
+                            doneSignal.CloseSafe();
                         }
-                        else if (!string.IsNullOrEmpty(_lastBridgeExportError))
-                        {
-                            respJson = "{\"ok\":false,\"error\":\"" + EscapeJson(_lastBridgeExportError) + "\"}";
-                        }
-                        else
-                        {
-                            string mp = Path.Combine(_lastBridgeExportDir, "kk_maya_manifest.json");
-                            respJson = "{\"ok\":true,\"kind\":\"prop\",\"exportDir\":\"" + EscapeJson(_lastBridgeExportDir) + "\",\"manifestPath\":\"" + EscapeJson(mp) + "\"}";
-                        }
-                        doneSignal.Close();
                     }
                     else
                     {
                         statusCode = 404;
                     }
 
+                    string reason = statusCode == 404 ? "Not Found" : "OK";
                     byte[] body = Encoding.UTF8.GetBytes(respJson);
-                    string header = "HTTP/1.1 " + statusCode + " OK\r\n"
+                    string header = "HTTP/1.1 " + statusCode + " " + reason + "\r\n"
                         + "Content-Type: application/json; charset=utf-8\r\n"
                         + "Content-Length: " + body.Length + "\r\n"
                         + "Connection: close\r\n\r\n";
@@ -2701,7 +5196,118 @@ namespace KK_MayaExporter
                     stream.Write(body, 0, body.Length);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                try
+                {
+                    if (client != null && client.Connected)
+                    {
+                        byte[] errBody = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}");
+                        string errHdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + errBody.Length + "\r\nConnection: close\r\n\r\n";
+                        byte[] eh = Encoding.UTF8.GetBytes(errHdr);
+                        NetworkStream ns = client.GetStream();
+                        ns.Write(eh, 0, eh.Length);
+                        ns.Write(errBody, 0, errBody.Length);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private string NextBridgeRequestId(string kind)
+        {
+            lock (_bridgeStateLock)
+            {
+                _bridgeRequestSeq++;
+                return kind + "_" + _bridgeRequestSeq.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private void SetBridgeState(bool hasDir, string dir, string phase, string activeTask, string err, string reqId)
+        {
+            lock (_bridgeStateLock)
+            {
+                if (hasDir) _lastBridgeExportDir = dir ?? "";
+                _bridgePhase = phase ?? "idle";
+                _bridgeActiveTask = activeTask ?? "";
+                _lastBridgeExportError = err ?? "";
+                if (!string.IsNullOrEmpty(reqId)) _bridgeActiveRequestId = reqId;
+            }
+        }
+
+        private void ReadBridgeResult(out string dir, out string err)
+        {
+            lock (_bridgeStateLock)
+            {
+                dir = _lastBridgeExportDir ?? "";
+                err = _lastBridgeExportError ?? "";
+            }
+        }
+
+        private void SetBridgeExtendedResult(string dir, string filePath, int count, string metaJson, string err, string reqId)
+        {
+            lock (_bridgeStateLock)
+            {
+                if (!string.IsNullOrEmpty(dir)) _lastBridgeExportDir = dir;
+                _lastBridgeExportFile = filePath ?? "";
+                _lastBridgeExportCount = count;
+                _lastBridgeExportMetaJson = metaJson ?? "";
+                _lastBridgeExportError = err ?? "";
+                _bridgePhase = string.IsNullOrEmpty(err) ? "done" : "error";
+                _bridgeActiveTask = "";
+                if (!string.IsNullOrEmpty(reqId)) _bridgeActiveRequestId = reqId;
+            }
+        }
+
+        private void ReadBridgeExtendedResult(out string dir, out string err, out string filePath, out int count, out string metaJson)
+        {
+            lock (_bridgeStateLock)
+            {
+                dir = _lastBridgeExportDir ?? "";
+                err = _lastBridgeExportError ?? "";
+                filePath = _lastBridgeExportFile ?? "";
+                count = _lastBridgeExportCount;
+                metaJson = _lastBridgeExportMetaJson ?? "";
+            }
+        }
+
+        private static float ParseQueryFloat(string query, string key, float defVal)
+        {
+            string raw = ParseQueryString(query, key, "");
+            if (string.IsNullOrEmpty(raw)) return defVal;
+            float v;
+            if (float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return v;
+            return defVal;
+        }
+
+        private string BuildBridgeStatusJson()
+        {
+            string activeTask, phase, lastDir, lastErr, reqId;
+            lock (_bridgeStateLock)
+            {
+                activeTask = _bridgeActiveTask ?? "";
+                phase = _bridgePhase ?? "idle";
+                lastDir = _lastBridgeExportDir ?? "";
+                lastErr = _lastBridgeExportError ?? "";
+                reqId = _bridgeActiveRequestId ?? "";
+            }
+            int port = _bridgePort != null ? _bridgePort.Value : 17890;
+            bool expInactive = _exportInactiveVariants != null ? _exportInactiveVariants.Value : true;
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"ok\":true,\"plugin\":\"{0}\",\"version\":\"{1}\",\"bridgeVersion\":3,\"port\":{2},\"busy\":{3},\"requestId\":\"{4}\",\"activeTask\":\"{5}\",\"phase\":\"{6}\",\"statusMsg\":\"{7}\",\"lastExportDir\":\"{8}\",\"lastError\":\"{9}\",\"exportInactiveVariants\":{10}}}",
+                EscapeJson(PluginName),
+                EscapeJson(Version),
+                port,
+                _isExporting ? "true" : "false",
+                EscapeJson(reqId),
+                EscapeJson(activeTask),
+                EscapeJson(phase),
+                EscapeJson(_statusMsg),
+                EscapeJson(lastDir),
+                EscapeJson(lastErr),
+                expInactive ? "true" : "false"
+            );
         }
 
         private T RunOnMainThreadSync<T>(Func<T> fn, int timeoutMs)
@@ -2726,58 +5332,307 @@ namespace KK_MayaExporter
             return result;
         }
 
+        private class BridgeWaitHandle
+        {
+            private readonly ManualResetEvent _ev = new ManualResetEvent(false);
+            private readonly object _lk = new object();
+            private bool _disposed = false;
+
+            public bool WaitOne(int ms)
+            {
+                return _ev.WaitOne(ms);
+            }
+
+            public void Signal()
+            {
+                lock (_lk)
+                {
+                    if (!_disposed) { try { _ev.Set(); } catch { } }
+                }
+            }
+
+            public void CloseSafe()
+            {
+                lock (_lk)
+                {
+                    if (!_disposed) { _disposed = true; try { _ev.Close(); } catch { } }
+                }
+            }
+        }
+
+        private static string ParseQueryString(string query, string key, string defVal)
+        {
+            if (string.IsNullOrEmpty(query)) return defVal;
+            string[] pairs = query.Split('&');
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                int eq = pairs[i].IndexOf('=');
+                if (eq <= 0) continue;
+                string k = pairs[i].Substring(0, eq);
+                if (k == key)
+                {
+                    string v = pairs[i].Substring(eq + 1).Replace("+", "%20");
+                    return Uri.UnescapeDataString(v);
+                }
+            }
+            return defVal;
+        }
+
         private static int ParseQueryInt(string query, string key, int defVal)
         {
             if (string.IsNullOrEmpty(query)) return defVal;
             string[] pairs = query.Split('&');
             for (int i = 0; i < pairs.Length; i++)
             {
-                string[] kv = pairs[i].Split('=');
-                if (kv.Length == 2 && kv[0] == key)
+                int eq = pairs[i].IndexOf('=');
+                if (eq <= 0) continue;
+                if (pairs[i].Substring(0, eq) == key)
                 {
                     int v;
-                    if (int.TryParse(kv[1], out v)) return v;
+                    if (int.TryParse(pairs[i].Substring(eq + 1), out v)) return v;
                 }
             }
             return defVal;
         }
 
-        private string BuildSceneJson()
+        private class StudioPropEntry
         {
-            RefreshActiveCharacter();
-            StringBuilder sb = new StringBuilder();
-            sb.Append("{\"ok\":true,\"characters\":[");
-            for (int i = 0; i < _sceneCharas.Count; i++)
-            {
-                ChaControl c = _sceneCharas[i];
-                if (c == null) continue;
-                if (i > 0) sb.Append(",");
-                string cname = c.chaFile != null && c.chaFile.parameter != null ? c.chaFile.parameter.fullname : c.name;
-                sb.Append("{\"index\":").Append(i)
-                  .Append(",\"name\":\"").Append(EscapeJson(cname)).Append("\"")
-                  .Append(",\"sex\":").Append(c.sex)
-                  .Append(",\"isStudio\":false}");
-            }
-            sb.Append("],\"props\":[");
-            List<GameObject> props = FindSceneProps();
-            for (int i = 0; i < props.Count; i++)
-            {
-                GameObject p = props[i];
-                if (i > 0) sb.Append(",");
-                sb.Append("{\"id\":").Append(p.GetInstanceID())
-                  .Append(",\"name\":\"").Append(EscapeJson(p.name)).Append("\"")
-                  .Append(",\"studioWorldTransform\":[")
-                  .Append(p.transform.position.x.ToString("R", CultureInfo.InvariantCulture)).Append(",")
-                  .Append(p.transform.position.y.ToString("R", CultureInfo.InvariantCulture)).Append(",")
-                  .Append(p.transform.position.z.ToString("R", CultureInfo.InvariantCulture)).Append("]}");
-            }
-            sb.Append("]}");
-            return sb.ToString();
+            public int InstanceId;
+            public int DicKey = -1;
+            public int ParentDicKey = -1;
+            public string Kind = "item"; // "item", "folder", "scene_obj"
+            public string Name = "";
+            public string DisplayName = "";
+            public GameObject RootGo;
+            public bool Visible = true;
+            public bool IsStudio = false;
+            public int ItemGroup = -1;
+            public int ItemCategory = -1;
+            public int ItemNo = -1;
+            public bool IsFK = false;
+            public bool EnableFK = false;
+            public bool IsDynamicBone = false;
+            public bool EnableDynamicBone = false;
+            public bool IsChangeColor = false;
+            public bool UsePattern = false;
+            public bool CheckAlpha = false;
+            public float Alpha = 1f;
+            public bool CheckEmission = false;
+            public Color EmissionColor = Color.black;
+            public float EmissionPower = 0f;
+            public List<Color> Colors = new List<Color>();
+            public List<string> FkBoneNames = new List<string>();
+            public HashSet<int> FkBoneIds = new HashSet<int>();
+            public string ParentKind = "none"; // "none", "char", "item", "folder"
+            public string ParentName = "";
+            public string ParentBoneName = "";
         }
 
-        private List<GameObject> FindSceneProps()
+        private static IDictionary GetStudioDicObjectCtrl()
         {
-            List<GameObject> list = new List<GameObject>();
+            try
+            {
+                Type studioType = Type.GetType("Studio.Studio, Assembly-CSharp");
+                if (studioType == null) return null;
+                MethodInfo isInstMi = studioType.GetMethod("IsInstance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                if (isInstMi != null)
+                {
+                    object ok = isInstMi.Invoke(null, null);
+                    if (ok is bool && !((bool)ok)) return null;
+                }
+                PropertyInfo instProp = studioType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy);
+                object studioInst = instProp != null ? instProp.GetValue(null, null) : null;
+                if (studioInst == null) return null;
+                FieldInfo dicField = studioType.GetField("dicObjectCtrl", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                return dicField != null ? (dicField.GetValue(studioInst) as IDictionary) : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string GetOciDisplayName(object oci, GameObject fallbackGo)
+        {
+            try
+            {
+                object tno = GetMemberValue(oci.GetType(), oci, "treeNodeObject");
+                if (tno != null)
+                {
+                    string tn = GetMemberValue(tno.GetType(), tno, "textName") as string;
+                    if (!string.IsNullOrEmpty(tn)) return tn;
+                }
+                string fn = GetMemberValue(oci.GetType(), oci, "name") as string;
+                if (!string.IsNullOrEmpty(fn)) return fn;
+            }
+            catch { }
+            return fallbackGo != null ? fallbackGo.name : "Object";
+        }
+
+        private static bool GetOciVisible(object oci, GameObject go)
+        {
+            try
+            {
+                object visObj = GetMemberValue(oci.GetType(), oci, "visible");
+                if (visObj is bool) return (bool)visObj;
+                object tno = GetMemberValue(oci.GetType(), oci, "treeNodeObject");
+                if (tno != null)
+                {
+                    object tv = GetMemberValue(tno.GetType(), tno, "visible");
+                    if (tv is bool) return (bool)tv;
+                }
+            }
+            catch { }
+            return go != null && go.activeInHierarchy;
+        }
+
+        private static bool GetBoolMember(Type t, object obj, string name, bool defVal)
+        {
+            object v = GetMemberValue(t, obj, name);
+            return (v is bool) ? (bool)v : defVal;
+        }
+
+        private static int GetIntMember(Type t, object obj, string name, int defVal)
+        {
+            object v = GetMemberValue(t, obj, name);
+            return (v is int) ? (int)v : defVal;
+        }
+
+        private static float GetFloatMember(Type t, object obj, string name, float defVal)
+        {
+            object v = GetMemberValue(t, obj, name);
+            return (v is float) ? (float)v : defVal;
+        }
+
+        private List<StudioPropEntry> CollectStudioPropEntries()
+        {
+            List<StudioPropEntry> list = new List<StudioPropEntry>();
+            IDictionary dic = GetStudioDicObjectCtrl();
+            if (dic != null && dic.Count > 0)
+            {
+                Dictionary<object, int> ociToKey = new Dictionary<object, int>();
+                foreach (DictionaryEntry de in dic)
+                {
+                    if (de.Value != null && de.Key is int)
+                        ociToKey[de.Value] = (int)de.Key;
+                }
+
+                HashSet<int> seenIds = new HashSet<int>();
+                foreach (DictionaryEntry de in dic)
+                {
+                    object oci = de.Value;
+                    if (oci == null) continue;
+                    int dicKey = (de.Key is int) ? (int)de.Key : -1;
+                    Type oType = oci.GetType();
+                    string tName = oType.Name;
+                    bool isItem = tName.Contains("OCIItem");
+                    bool isFolder = tName.Contains("OCIFolder");
+                    if (!isItem && !isFolder) continue;
+
+                    GameObject go = GetMemberValue(oType, oci, "objectItem") as GameObject;
+                    if (go == null) continue;
+                    // For folders, only expose folders that actually hold renderers under them
+                    if (isFolder && go.GetComponentsInChildren<Renderer>(true).Length == 0) continue;
+
+                    int gid = go.GetInstanceID();
+                    if (seenIds.Contains(gid)) continue;
+                    seenIds.Add(gid);
+
+                    StudioPropEntry e = new StudioPropEntry();
+                    e.InstanceId = gid;
+                    e.DicKey = dicKey;
+                    e.Kind = isItem ? "item" : "folder";
+                    e.Name = go.name;
+                    e.DisplayName = GetOciDisplayName(oci, go);
+                    e.RootGo = go;
+                    e.Visible = GetOciVisible(oci, go);
+                    e.IsStudio = true;
+
+                    // Parent hierarchy (character / bone / folder / item)
+                    object parOci = GetMemberValue(oType, oci, "parentInfo");
+                    if (parOci != null)
+                    {
+                        int pk;
+                        if (ociToKey.TryGetValue(parOci, out pk)) e.ParentDicKey = pk;
+                        Type pType = parOci.GetType();
+                        if (pType.Name.Contains("OCIChar"))
+                        {
+                            e.ParentKind = "char";
+                            ChaControl pCha = GetMemberValue(pType, parOci, "charInfo") as ChaControl;
+                            e.ParentName = pCha != null ? GetCharacterName(pCha) : GetOciDisplayName(parOci, null);
+                            e.ParentBoneName = FindNearestAttachSlotName(go.transform);
+                        }
+                        else if (pType.Name.Contains("OCIItem"))
+                        {
+                            e.ParentKind = "item";
+                            GameObject pGo = GetMemberValue(pType, parOci, "objectItem") as GameObject;
+                            e.ParentName = GetOciDisplayName(parOci, pGo);
+                            e.ParentBoneName = go.transform.parent != null ? go.transform.parent.name : "";
+                        }
+                        else if (pType.Name.Contains("OCIFolder"))
+                        {
+                            e.ParentKind = "folder";
+                            GameObject pGo = GetMemberValue(pType, parOci, "objectItem") as GameObject;
+                            e.ParentName = GetOciDisplayName(parOci, pGo);
+                        }
+                    }
+                    else if (go.transform.parent != null)
+                    {
+                        e.ParentBoneName = FindNearestAttachSlotName(go.transform);
+                    }
+
+                    if (isItem)
+                    {
+                        e.IsFK = GetBoolMember(oType, oci, "isFK", false);
+                        e.IsDynamicBone = GetBoolMember(oType, oci, "isDynamicBone", false);
+                        e.IsChangeColor = GetBoolMember(oType, oci, "isChangeColor", false);
+                        e.UsePattern = GetBoolMember(oType, oci, "usePattern", false);
+                        e.CheckAlpha = GetBoolMember(oType, oci, "checkAlpha", false);
+                        e.CheckEmission = GetBoolMember(oType, oci, "checkEmission", false);
+
+                        object itemInfo = GetMemberValue(oType, oci, "itemInfo");
+                        if (itemInfo != null)
+                        {
+                            Type iiType = itemInfo.GetType();
+                            e.ItemGroup = GetIntMember(iiType, itemInfo, "group", -1);
+                            e.ItemCategory = GetIntMember(iiType, itemInfo, "category", -1);
+                            e.ItemNo = GetIntMember(iiType, itemInfo, "no", -1);
+                            e.EnableFK = GetBoolMember(iiType, itemInfo, "enableFK", false);
+                            e.EnableDynamicBone = GetBoolMember(iiType, itemInfo, "enableDynamicBone", false);
+                            e.Alpha = GetFloatMember(iiType, itemInfo, "alpha", 1f);
+                            e.EmissionPower = GetFloatMember(iiType, itemInfo, "emissionPower", 0f);
+                            object emColObj = GetMemberValue(iiType, itemInfo, "emissionColor");
+                            if (emColObj is Color) e.EmissionColor = (Color)emColObj;
+                            Color[] cols = GetMemberValue(iiType, itemInfo, "color") as Color[];
+                            if (cols != null)
+                            {
+                                for (int ci = 0; ci < cols.Length; ci++) e.Colors.Add(cols[ci]);
+                            }
+                        }
+
+                        IList boneList = GetMemberValue(oType, oci, "listBones") as IList;
+                        if (boneList != null)
+                        {
+                            for (int bi = 0; bi < boneList.Count; bi++)
+                            {
+                                object boneInfo = boneList[bi];
+                                if (boneInfo == null) continue;
+                                GameObject bGo = GetMemberValue(boneInfo.GetType(), boneInfo, "gameObject") as GameObject;
+                                if (bGo != null)
+                                {
+                                    e.FkBoneNames.Add(bGo.name);
+                                    e.FkBoneIds.Add(bGo.transform.GetInstanceID());
+                                }
+                            }
+                        }
+                    }
+
+                    list.Add(e);
+                }
+                if (list.Count > 0) return list;
+            }
+
+            // Fallback: non-Studio top-level scene objects
             try
             {
                 GameObject[] all = UnityEngine.Object.FindObjectsOfType<GameObject>();
@@ -2787,13 +5642,35 @@ namespace KK_MayaExporter
                     if (go == null || !go.activeInHierarchy) continue;
                     if (go.transform.parent != null) continue;
                     if (go.GetComponentInChildren<ChaControl>() != null) continue;
+                    if (go.GetComponentInChildren<Camera>() != null || go.GetComponentInChildren<Light>() != null) continue;
+                    if (go.GetComponentInChildren<Canvas>() != null) continue;
+                    string n = go.name;
+                    string nLow = n.ToLowerInvariant();
+                    if (n.StartsWith("Main Camera") || n.StartsWith("Directional") || n.StartsWith("BepInEx")
+                        || n.Contains("EventSystem") || n.Contains("Manager") || n.Contains("Stage")
+                        || n.Contains("Map") || n.Contains("BackGround") || n.Contains("Sky")
+                        || n.StartsWith("chaF") || n.StartsWith("chaM")
+                        || nLow.Contains("floor bar indicator") || nLow.Contains("gizmo")
+                        || nLow.Contains("indicator") || nLow.Contains("guideobject")
+                        || nLow.Contains("dragdrop") || nLow.EndsWith("_axis"))
+                        continue;
+                    Renderer firstR = go.GetComponent<Renderer>();
+                    if (firstR != null && firstR.sharedMaterial != null && firstR.sharedMaterial.shader != null)
+                    {
+                        string fsn = firstR.sharedMaterial.shader.name.ToLowerInvariant();
+                        if (fsn.Contains("flatcolortransparent") || fsn.Contains("gizmo")) continue;
+                    }
                     if (go.GetComponentInChildren<SkinnedMeshRenderer>() != null || go.GetComponentInChildren<MeshRenderer>() != null)
                     {
-                        if (go.name.Contains("Studio") || go.name.Contains("item") || go.name.Contains("Item") || go.name.Contains("cha") == false)
-                        {
-                            if (!go.name.StartsWith("Main Camera") && !go.name.StartsWith("Directional") && !go.name.StartsWith("BepInEx"))
-                                list.Add(go);
-                        }
+                        StudioPropEntry e = new StudioPropEntry();
+                        e.InstanceId = go.GetInstanceID();
+                        e.Kind = "scene_obj";
+                        e.Name = go.name;
+                        e.DisplayName = go.name;
+                        e.RootGo = go;
+                        e.Visible = go.activeInHierarchy;
+                        e.IsStudio = false;
+                        list.Add(e);
                     }
                 }
             }
@@ -2801,7 +5678,390 @@ namespace KK_MayaExporter
             return list;
         }
 
-        private string StartBridgeCharacterExport(int index, ManualResetEvent doneSignal)
+        private List<GameObject> FindSceneProps()
+        {
+            List<StudioPropEntry> entries = CollectStudioPropEntries();
+            List<GameObject> list = new List<GameObject>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].RootGo != null) list.Add(entries[i].RootGo);
+            }
+            return list;
+        }
+
+        private static string FormatColorArrayJson(Color c)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "[{0:F4},{1:F4},{2:F4},{3:F4}]", c.r, c.g, c.b, c.a);
+        }
+
+        private static string FormatVec3Json(Vector3 v)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R}]", v.x, v.y, v.z);
+        }
+
+        private static string FormatQuatJson(Quaternion q)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R},{3:R}]", q.x, q.y, q.z, q.w);
+        }
+
+        private string BuildSceneJson()
+        {
+            RefreshActiveCharacter();
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"bridgeVersion\":3,\"characters\":[");
+            for (int i = 0; i < _sceneCharas.Count; i++)
+            {
+                ChaControl c = _sceneCharas[i];
+                if (c == null) continue;
+                if (i > 0) sb.Append(",");
+                string cname = GetCharacterName(c);
+                int curSlot = c.fileStatus != null ? c.fileStatus.coordinateType : 0;
+                int slotCount = (c.chaFile != null && c.chaFile.coordinate != null) ? c.chaFile.coordinate.Length : 7;
+                int accCnt = CollectAllAccessories(c).Count;
+                sb.Append("{\"index\":").Append(i)
+                  .Append(",\"name\":\"").Append(EscapeJson(cname)).Append("\"")
+                  .Append(",\"sex\":").Append(c.sex)
+                  .Append(",\"slotIndex\":").Append(curSlot)
+                  .Append(",\"slotCount\":").Append(slotCount)
+                  .Append(",\"accessoryCount\":").Append(accCnt)
+                  .Append(",\"isStudio\":").Append(GetStudioDicObjectCtrl() != null ? "true" : "false").Append("}");
+            }
+            sb.Append("],\"props\":[");
+            List<StudioPropEntry> props = CollectStudioPropEntries();
+            for (int i = 0; i < props.Count; i++)
+            {
+                StudioPropEntry p = props[i];
+                if (p.RootGo == null) continue;
+                if (i > 0) sb.Append(",");
+                Transform tr = p.RootGo.transform;
+                sb.Append("{\"id\":").Append(p.InstanceId)
+                  .Append(",\"dicKey\":").Append(p.DicKey)
+                  .Append(",\"name\":\"").Append(EscapeJson(p.Name)).Append("\"")
+                  .Append(",\"displayName\":\"").Append(EscapeJson(p.DisplayName)).Append("\"")
+                  .Append(",\"kind\":\"").Append(EscapeJson(p.Kind)).Append("\"")
+                  .Append(",\"visible\":").Append(p.Visible ? "true" : "false")
+                  .Append(",\"isStudio\":").Append(p.IsStudio ? "true" : "false")
+                  .Append(",\"parentKind\":\"").Append(EscapeJson(p.ParentKind)).Append("\"")
+                  .Append(",\"parentName\":\"").Append(EscapeJson(p.ParentName)).Append("\"")
+                  .Append(",\"parentBoneName\":\"").Append(EscapeJson(p.ParentBoneName)).Append("\"")
+                  .Append(",\"isFK\":").Append(p.IsFK ? "true" : "false")
+                  .Append(",\"enableFK\":").Append(p.EnableFK ? "true" : "false")
+                  .Append(",\"isDynamicBone\":").Append(p.IsDynamicBone ? "true" : "false")
+                  .Append(",\"lossyScale\":").Append(FormatVec3Json(tr.lossyScale))
+                  .Append(",\"studioWorldTransform\":").Append(FormatVec3Json(tr.position)).Append("}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private string BuildSceneTreeJson()
+        {
+            IDictionary dic = GetStudioDicObjectCtrl();
+            if (dic == null || dic.Count == 0)
+            {
+                return BuildSceneJson();
+            }
+            Dictionary<object, int> ociToKey = new Dictionary<object, int>();
+            foreach (DictionaryEntry de in dic)
+            {
+                if (de.Value != null && de.Key is int) ociToKey[de.Value] = (int)de.Key;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"isStudio\":true,\"nodes\":[");
+            int written = 0;
+            foreach (DictionaryEntry de in dic)
+            {
+                object oci = de.Value;
+                if (oci == null) continue;
+                int dicKey = (de.Key is int) ? (int)de.Key : -1;
+                Type oType = oci.GetType();
+                string tName = oType.Name;
+                string kind = tName.Contains("OCIChar") ? "character"
+                    : (tName.Contains("OCIItem") ? "item"
+                    : (tName.Contains("OCIFolder") ? "folder" : tName));
+                GameObject go = GetMemberValue(oType, oci, "objectItem") as GameObject;
+                if (go == null && kind == "character")
+                {
+                    ChaControl cha = GetMemberValue(oType, oci, "charInfo") as ChaControl;
+                    if (cha != null) go = cha.gameObject;
+                }
+                int parentKey = -1;
+                object parOci = GetMemberValue(oType, oci, "parentInfo");
+                if (parOci != null)
+                {
+                    int pk;
+                    if (ociToKey.TryGetValue(parOci, out pk)) parentKey = pk;
+                }
+                if (written > 0) sb.Append(",");
+                written++;
+                sb.Append("{\"dicKey\":").Append(dicKey)
+                  .Append(",\"parentKey\":").Append(parentKey)
+                  .Append(",\"instanceId\":").Append(go != null ? go.GetInstanceID() : 0)
+                  .Append(",\"kind\":\"").Append(EscapeJson(kind)).Append("\"")
+                  .Append(",\"displayName\":\"").Append(EscapeJson(GetOciDisplayName(oci, go))).Append("\"")
+                  .Append(",\"name\":\"").Append(EscapeJson(go != null ? go.name : "")).Append("\"")
+                  .Append(",\"visible\":").Append(GetOciVisible(oci, go) ? "true" : "false")
+                  .Append(",\"parentBoneName\":\"").Append(EscapeJson(go != null ? FindNearestAttachSlotName(go.transform) : "")).Append("\"")
+                  .Append(",\"rendererCount\":").Append(go != null ? go.GetComponentsInChildren<Renderer>(true).Length : 0)
+                  .Append("}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private string BuildInspectMaterialJson(Material mat)
+        {
+            if (mat == null) return "null";
+            StringBuilder sb = new StringBuilder();
+            string sName = mat.shader != null ? mat.shader.name : "";
+            string snLow = sName.ToLowerInvariant();
+            int blendMode = mat.HasProperty("_Mode") ? (int)Mathf.Round(mat.GetFloat("_Mode")) : -1;
+            int cullMode = mat.HasProperty("_Cull") ? (int)Mathf.Round(mat.GetFloat("_Cull")) : -1;
+            bool isOpaqueShader = snLow.Contains("opaque") || snLow.Contains("main_skin") || snLow.Contains("main_hair") || snLow.Contains("toon_eyew");
+            bool isTrans = !isOpaqueShader && (
+                snLow.Contains("alpha") || snLow.Contains("glasses") || snLow.Contains("eyeline") ||
+                snLow.Contains("eyelash") || snLow.Contains("toon_eye") || snLow.Contains("transparent") ||
+                snLow.Contains("cutout") || snLow.Contains("fade") || blendMode >= 2 || mat.renderQueue >= 3000
+            );
+            sb.Append("{\"name\":\"").Append(EscapeJson(mat.name)).Append("\"")
+              .Append(",\"shader\":\"").Append(EscapeJson(sName)).Append("\"")
+              .Append(",\"renderQueue\":").Append(mat.renderQueue)
+              .Append(",\"transparent\":").Append(isTrans ? "true" : "false")
+              .Append(",\"doubleSided\":").Append(cullMode == 0 ? "true" : "false")
+              .Append(",\"cull\":").Append(cullMode)
+              .Append(",\"blendMode\":").Append(blendMode)
+              .Append(",\"zWrite\":").Append(mat.HasProperty("_ZWrite") ? (int)Mathf.Round(mat.GetFloat("_ZWrite")) : -1)
+              .Append(",\"cutoff\":").Append((mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : 0.5f).ToString("F3", CultureInfo.InvariantCulture))
+              .Append(",\"metallic\":").Append(mat.HasProperty("_Metallic") ? Mathf.Clamp01(mat.GetFloat("_Metallic")).ToString("F3", CultureInfo.InvariantCulture) : "null")
+              .Append(",\"smoothness\":").Append((mat.HasProperty("_Glossiness") || mat.HasProperty("_Smoothness")) ? Mathf.Clamp01(mat.HasProperty("_Glossiness") ? mat.GetFloat("_Glossiness") : mat.GetFloat("_Smoothness")).ToString("F3", CultureInfo.InvariantCulture) : "null")
+              .Append(",\"emissionPower\":").Append((mat.HasProperty("_EmissionPower") ? mat.GetFloat("_EmissionPower") : 0f).ToString("F3", CultureInfo.InvariantCulture))
+              .Append(",\"color\":").Append(FormatColorArrayJson(mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white))
+              .Append(",\"emissionColor\":").Append(FormatColorArrayJson(mat.HasProperty("_EmissionColor") ? mat.GetColor("_EmissionColor") : Color.black))
+              .Append(",\"keywords\":[");
+            string[] kws = mat.shaderKeywords != null ? mat.shaderKeywords : new string[0];
+            int kwOut = 0;
+            for (int i = 0; i < kws.Length; i++)
+            {
+                if (string.IsNullOrEmpty(kws[i])) continue;
+                if (kwOut > 0) sb.Append(",");
+                kwOut++;
+                sb.Append("\"").Append(EscapeJson(kws[i])).Append("\"");
+            }
+            sb.Append("],\"kkShaderProps\":").Append(BuildKkShaderPropsJson(mat))
+              .Append(",\"textures\":[");
+            int txOut = 0;
+            for (int i = 0; i < CommonTextureProps.Length; i++)
+            {
+                string prop = CommonTextureProps[i];
+                if (!mat.HasProperty(prop)) continue;
+                Texture tex = mat.GetTexture(prop);
+                if (tex == null) continue;
+                if (txOut > 0) sb.Append(",");
+                txOut++;
+                sb.Append("{\"slot\":\"").Append(EscapeJson(prop)).Append("\"")
+                  .Append(",\"name\":\"").Append(EscapeJson(tex.name ?? "")).Append("\"")
+                  .Append(",\"width\":").Append(tex.width)
+                  .Append(",\"height\":").Append(tex.height)
+                  .Append(",\"isRT\":").Append((tex is RenderTexture) ? "true" : "false")
+                  .Append(",\"linear\":").Append(IsLinearDataTextureProp(prop) ? "true" : "false")
+                  .Append(",\"wrap\":\"").Append(EscapeJson(tex.wrapMode.ToString())).Append("\"")
+                  .Append(",\"filter\":\"").Append(EscapeJson(tex.filterMode.ToString())).Append("\"")
+                  .Append(",\"uvHint\":\"").Append(EscapeJson(GetUvHintForTextureProp(prop))).Append("\"")
+                  .Append(",\"channelPacking\":\"").Append(EscapeJson(GetChannelPackingHint(prop))).Append("\"}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private string BuildInspectRenderersJson(GameObject rootGo, int maxMaterials)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[");
+            if (rootGo != null)
+            {
+                Renderer[] rends = rootGo.GetComponentsInChildren<Renderer>(true);
+                int rOut = 0;
+                for (int i = 0; i < rends.Length; i++)
+                {
+                    Renderer r = rends[i];
+                    if (r == null) continue;
+                    if (rOut > 0) sb.Append(",");
+                    rOut++;
+                    SkinnedMeshRenderer smr = r as SkinnedMeshRenderer;
+                    MeshFilter mf = r.GetComponent<MeshFilter>();
+                    Mesh src = smr != null ? smr.sharedMesh : (mf != null ? mf.sharedMesh : null);
+                    int vCnt = src != null ? src.vertexCount : 0;
+                    int bsCnt = src != null ? src.blendShapeCount : 0;
+                    int bCnt = (smr != null && smr.bones != null) ? smr.bones.Length : 0;
+                    sb.Append("{\"name\":\"").Append(EscapeJson(r.gameObject.name)).Append("\"")
+                      .Append(",\"type\":\"").Append(smr != null ? "SkinnedMeshRenderer" : r.GetType().Name).Append("\"")
+                      .Append(",\"active\":").Append((r.enabled && r.gameObject.activeInHierarchy) ? "true" : "false")
+                      .Append(",\"skipped\":").Append(ShouldSkipRenderer(r) ? "true" : "false")
+                      .Append(",\"vertices\":").Append(vCnt)
+                      .Append(",\"bones\":").Append(bCnt)
+                      .Append(",\"blendShapeCount\":").Append(bsCnt)
+                      .Append(",\"shadowCasting\":\"").Append(EscapeJson(r.shadowCastingMode.ToString())).Append("\"")
+                      .Append(",\"receiveShadows\":").Append(r.receiveShadows ? "true" : "false")
+                      .Append(",\"parent\":\"").Append(EscapeJson(r.transform.parent != null ? r.transform.parent.name : "")).Append("\"")
+                      .Append(",\"blendShapes\":[");
+                    if (src != null && bsCnt > 0)
+                    {
+                        int lim = bsCnt > 40 ? 40 : bsCnt;
+                        for (int b = 0; b < lim; b++)
+                        {
+                            if (b > 0) sb.Append(",");
+                            sb.Append("\"").Append(EscapeJson(src.GetBlendShapeName(b))).Append("\"");
+                        }
+                    }
+                    sb.Append("],\"materials\":[");
+                    Material[] mats = r.sharedMaterials;
+                    if (mats != null)
+                    {
+                        int mLim = mats.Length > maxMaterials ? maxMaterials : mats.Length;
+                        for (int m = 0; m < mLim; m++)
+                        {
+                            if (m > 0) sb.Append(",");
+                            sb.Append(BuildInspectMaterialJson(mats[m]));
+                        }
+                    }
+                    sb.Append("]}");
+                }
+            }
+            sb.Append("]");
+            return sb.ToString();
+        }
+
+        private string BuildInspectPropJson(int instanceId)
+        {
+            List<StudioPropEntry> props = CollectStudioPropEntries();
+            StudioPropEntry target = null;
+            for (int i = 0; i < props.Count; i++)
+            {
+                if (props[i].InstanceId == instanceId || (instanceId == 0 && i == 0))
+                {
+                    target = props[i];
+                    break;
+                }
+            }
+            if (target == null || target.RootGo == null)
+                return "{\"ok\":false,\"error\":\"prop not found\"}";
+
+            GameObject go = target.RootGo;
+            Transform tr = go.transform;
+            int dynCount = go.GetComponentsInChildren<DynamicBone>(true).Length
+                + go.GetComponentsInChildren<DynamicBone_Ver01>(true).Length
+                + go.GetComponentsInChildren<DynamicBone_Ver02>(true).Length;
+            int totalTransforms = go.GetComponentsInChildren<Transform>(true).Length;
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"id\":").Append(target.InstanceId)
+              .Append(",\"dicKey\":").Append(target.DicKey)
+              .Append(",\"parentDicKey\":").Append(target.ParentDicKey)
+              .Append(",\"name\":\"").Append(EscapeJson(target.Name)).Append("\"")
+              .Append(",\"displayName\":\"").Append(EscapeJson(target.DisplayName)).Append("\"")
+              .Append(",\"kind\":\"").Append(EscapeJson(target.Kind)).Append("\"")
+              .Append(",\"isStudio\":").Append(target.IsStudio ? "true" : "false")
+              .Append(",\"visible\":").Append(target.Visible ? "true" : "false")
+              .Append(",\"itemGroup\":").Append(target.ItemGroup)
+              .Append(",\"itemCategory\":").Append(target.ItemCategory)
+              .Append(",\"itemNo\":").Append(target.ItemNo)
+              .Append(",\"parentKind\":\"").Append(EscapeJson(target.ParentKind)).Append("\"")
+              .Append(",\"parentName\":\"").Append(EscapeJson(target.ParentName)).Append("\"")
+              .Append(",\"parentBoneName\":\"").Append(EscapeJson(target.ParentBoneName)).Append("\"")
+              .Append(",\"isFK\":").Append(target.IsFK ? "true" : "false")
+              .Append(",\"enableFK\":").Append(target.EnableFK ? "true" : "false")
+              .Append(",\"isDynamicBone\":").Append(target.IsDynamicBone ? "true" : "false")
+              .Append(",\"enableDynamicBone\":").Append(target.EnableDynamicBone ? "true" : "false")
+              .Append(",\"isChangeColor\":").Append(target.IsChangeColor ? "true" : "false")
+              .Append(",\"usePattern\":").Append(target.UsePattern ? "true" : "false")
+              .Append(",\"checkAlpha\":").Append(target.CheckAlpha ? "true" : "false")
+              .Append(",\"alpha\":").Append(target.Alpha.ToString("F4", CultureInfo.InvariantCulture))
+              .Append(",\"checkEmission\":").Append(target.CheckEmission ? "true" : "false")
+              .Append(",\"emissionColor\":").Append(FormatColorArrayJson(target.EmissionColor))
+              .Append(",\"emissionPower\":").Append(target.EmissionPower.ToString("F4", CultureInfo.InvariantCulture))
+              .Append(",\"dynamicBoneComponents\":").Append(dynCount)
+              .Append(",\"transformCount\":").Append(totalTransforms)
+              .Append(",\"worldPos\":").Append(FormatVec3Json(tr.position))
+              .Append(",\"worldRot\":").Append(FormatQuatJson(tr.rotation))
+              .Append(",\"localScale\":").Append(FormatVec3Json(tr.localScale))
+              .Append(",\"lossyScale\":").Append(FormatVec3Json(tr.lossyScale))
+              .Append(",\"fkBoneNames\":[");
+            for (int f = 0; f < target.FkBoneNames.Count; f++)
+            {
+                if (f > 0) sb.Append(",");
+                sb.Append("\"").Append(EscapeJson(target.FkBoneNames[f])).Append("\"");
+            }
+            sb.Append("],\"colors\":[");
+            for (int c = 0; c < target.Colors.Count; c++)
+            {
+                if (c > 0) sb.Append(",");
+                sb.Append(FormatColorArrayJson(target.Colors[c]));
+            }
+            sb.Append("],\"renderers\":").Append(BuildInspectRenderersJson(go, 12)).Append("}");
+            return sb.ToString();
+        }
+
+        private string BuildInspectCharacterJson(int index)
+        {
+            RefreshActiveCharacter();
+            if (_sceneCharas.Count == 0) return "{\"ok\":false,\"error\":\"no character in scene\"}";
+            if (index < 0 || index >= _sceneCharas.Count) index = 0;
+            ChaControl cha = _sceneCharas[index];
+            int curSlot = cha.fileStatus != null ? cha.fileStatus.coordinateType : 0;
+            int slotCount = (cha.chaFile != null && cha.chaFile.coordinate != null) ? cha.chaFile.coordinate.Length : 7;
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"ok\":true,\"index\":").Append(index)
+              .Append(",\"name\":\"").Append(EscapeJson(GetCharacterName(cha))).Append("\"")
+              .Append(",\"sex\":").Append(cha.sex)
+              .Append(",\"currentSlot\":").Append(curSlot)
+              .Append(",\"slotCount\":").Append(slotCount)
+              .Append(",\"clothesState\":[");
+            if (cha.fileStatus != null && cha.fileStatus.clothesState != null)
+            {
+                for (int k = 0; k < cha.fileStatus.clothesState.Length; k++)
+                {
+                    if (k > 0) sb.Append(",");
+                    sb.Append((int)cha.fileStatus.clothesState[k]);
+                }
+            }
+            sb.Append("],\"slotNames\":[");
+            for (int s = 0; s < slotCount; s++)
+            {
+                if (s > 0) sb.Append(",");
+                sb.Append("\"").Append(EscapeJson(ResolveSlotName(cha, s))).Append("\"");
+            }
+            sb.Append("],\"accessories\":[");
+            List<AccessoryEntry> accs = CollectAllAccessories(cha);
+            for (int ai = 0; ai < accs.Count; ai++)
+            {
+                AccessoryEntry ae = accs[ai];
+                GameObject ago = ae.RootGo;
+                if (ai > 0) sb.Append(",");
+                Transform atr = ago != null ? ago.transform : null;
+                string parBone = (atr != null && atr.parent != null) ? atr.parent.name : "";
+                string slotName = atr != null ? FindNearestAttachSlotName(atr) : "";
+                AccessorySemanticInfo sem = ClassifyAccessorySemantics(ago, ae.Index, ae.DisplayName, slotName);
+                sb.Append("{\"accIndex\":").Append(ae.Index)
+                  .Append(",\"name\":\"").Append(EscapeJson(ae.DisplayName)).Append("\"")
+                  .Append(",\"objectName\":\"").Append(EscapeJson(ago != null ? ago.name : "")).Append("\"")
+                  .Append(",\"visible\":").Append(ae.Visible ? "true" : "false")
+                  .Append(",\"parentBoneName\":\"").Append(EscapeJson(parBone)).Append("\"")
+                  .Append(",\"attachSlotName\":\"").Append(EscapeJson(slotName)).Append("\"")
+                  .Append(",\"semanticType\":\"").Append(EscapeJson(sem.SemanticType)).Append("\"")
+                  .Append(",\"isHairLike\":").Append(sem.IsHairLike ? "true" : "false")
+                  .Append(",\"confidence\":").Append(sem.Confidence.ToString("F2", CultureInfo.InvariantCulture))
+                  .Append(",\"reasons\":[").Append(JoinQuotedStrings(sem.Reasons)).Append("]")
+                  .Append(",\"hasHairShader\":").Append(sem.HasHairShader ? "true" : "false")
+                  .Append(",\"hasOverlayPair\":").Append(sem.HasOverlayPair ? "true" : "false")
+                  .Append(",\"hasDynamicBone\":").Append(sem.HasDynamicBone ? "true" : "false")
+                  .Append(",\"renderers\":").Append(BuildInspectRenderersJson(ago, 6)).Append("}");
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private string StartBridgeCharacterExport(int index, string slotsParam, BridgeWaitHandle doneSignal, string reqId)
         {
             if (_isExporting) return "exporter busy";
             RefreshActiveCharacter();
@@ -2809,33 +6069,103 @@ namespace KK_MayaExporter
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
             _selectedCharaIdx = index;
             _cachedChara = _sceneCharas[index];
+            int slotCount = (_cachedChara.chaFile != null && _cachedChara.chaFile.coordinate != null) ? _cachedChara.chaFile.coordinate.Length : 7;
             List<int> slots = new List<int>();
-            slots.Add(_cachedChara.fileStatus != null ? _cachedChara.fileStatus.coordinateType : 0);
-            StartCoroutine(ExportRoutine(_cachedChara, slots, doneSignal));
+            string sp = (slotsParam ?? "current").Trim().ToLowerInvariant();
+            if (sp == "all")
+            {
+                for (int i = 0; i < slotCount; i++) slots.Add(i);
+            }
+            else if (sp == "current" || string.IsNullOrEmpty(sp))
+            {
+                slots.Add(_cachedChara.fileStatus != null ? _cachedChara.fileStatus.coordinateType : 0);
+            }
+            else
+            {
+                string[] parts = sp.Split(',');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    int sv;
+                    if (int.TryParse(parts[i].Trim(), out sv) && sv >= 0 && sv < slotCount && !slots.Contains(sv))
+                        slots.Add(sv);
+                }
+                if (slots.Count == 0)
+                    slots.Add(_cachedChara.fileStatus != null ? _cachedChara.fileStatus.coordinateType : 0);
+            }
+            SetBridgeState(false, "", "starting", "character:" + GetCharacterName(_cachedChara), "", reqId);
+            StartCoroutine(ExportRoutineBridge(_cachedChara, slots, doneSignal, reqId));
             return "";
         }
 
-        private string StartBridgePropExport(int instanceId, ManualResetEvent doneSignal)
+        private IEnumerator ExportRoutineBridge(ChaControl cha, List<int> slots, BridgeWaitHandle doneSignal, string reqId)
+        {
+            string errMsg = "";
+            try
+            {
+                SetBridgeState(false, "", "exporting", "character:" + GetCharacterName(cha), "", reqId);
+                IEnumerator inner = ExportRoutine(cha, slots);
+                while (true)
+                {
+                    bool hasNext = false;
+                    object current = null;
+                    try
+                    {
+                        hasNext = inner.MoveNext();
+                        if (hasNext) current = inner.Current;
+                    }
+                    catch (Exception ex)
+                    {
+                        errMsg = ex.Message;
+                        break;
+                    }
+                    if (!hasNext) break;
+                    yield return current;
+                }
+                if (string.IsNullOrEmpty(errMsg)) errMsg = _lastBridgeExportError;
+                SetBridgeState(string.IsNullOrEmpty(errMsg), _lastExportDir, string.IsNullOrEmpty(errMsg) ? "done" : "error", "", errMsg, reqId);
+            }
+            finally
+            {
+                _isExporting = false;
+                if (doneSignal != null) doneSignal.Signal();
+            }
+        }
+
+        private string StartBridgePropExport(int instanceId, BridgeWaitHandle doneSignal, string reqId, bool includeInactive)
         {
             if (_isExporting) return "exporter busy";
-            List<GameObject> props = FindSceneProps();
-            GameObject target = null;
+            List<StudioPropEntry> props = CollectStudioPropEntries();
+            StudioPropEntry target = null;
             for (int i = 0; i < props.Count; i++)
             {
-                if (props[i].GetInstanceID() == instanceId) { target = props[i]; break; }
+                if (props[i].InstanceId == instanceId) { target = props[i]; break; }
             }
-            if (target == null && props.Count > 0) target = props[0];
-            if (target == null) return "prop not found";
-            string outDir = Path.Combine(_exportRootDir.Value, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_Prop_" + SanitizeFileName(target.name));
+            if (target == null && instanceId == 0 && props.Count > 0) target = props[0];
+            if (target == null || target.RootGo == null) return "prop not found";
+            string outDir = Path.Combine(_exportRootDir.Value, DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_Prop_" + SanitizeFileName(target.DisplayName));
             Directory.CreateDirectory(outDir);
-            StartCoroutine(ExportPropRoutine(target, outDir, doneSignal));
+            SetBridgeState(false, "", "starting", "prop:" + target.DisplayName, "", reqId);
+            StartCoroutine(ExportPropRoutine(target.RootGo, outDir, doneSignal, target, includeInactive, reqId));
             return "";
         }
 
-        private IEnumerator ExportPropRoutine(GameObject propObj, string outDir, ManualResetEvent doneSignal)
+        private static string ClassifyPropBoneRole(
+            Transform tr, HashSet<int> deformIds, HashSet<int> dynIds, HashSet<int> fkIds, HashSet<int> pivotIds)
+        {
+            int id = tr.GetInstanceID();
+            if (deformIds.Contains(id)) return "deform";
+            if (dynIds.Contains(id)) return "dyn";
+            if (fkIds.Contains(id)) return "fk";
+            if (pivotIds.Contains(id)) return "pivot";
+            return "helper";
+        }
+
+        private IEnumerator ExportPropRoutine(
+            GameObject propObj, string outDir, BridgeWaitHandle doneSignal,
+            StudioPropEntry studioEntry, bool includeInactive, string reqId)
         {
             _isExporting = true;
-            _lastBridgeExportError = "";
+            SetBridgeState(false, "", "exporting", "prop:" + (studioEntry != null ? studioEntry.DisplayName : propObj.name), "", reqId);
             yield return null;
             try
             {
@@ -2844,6 +6174,7 @@ namespace KK_MayaExporter
                 Directory.CreateDirectory(Path.Combine(outDir, "textures"));
 
                 Transform rootTr = propObj.transform;
+                // Unit-scale inverse: vertex bake already contains Studio lossyScale!
                 Matrix4x4 worldToProp = Matrix4x4.TRS(rootTr.position, rootTr.rotation, Vector3.one).inverse;
                 Quaternion invPropRot = Quaternion.Inverse(rootTr.rotation);
 
@@ -2859,11 +6190,11 @@ namespace KK_MayaExporter
                     InvCharRot = invPropRot
                 };
 
-                Transform[] allTrs = propObj.GetComponentsInChildren<Transform>(true);
-                for (int i = 0; i < allTrs.Length; i++)
-                {
-                    if (allTrs[i] != null) boneCol.AddBoneWithAncestors(allTrs[i]);
-                }
+                HashSet<int> deformIds = new HashSet<int>();
+                HashSet<int> dynIds = new HashSet<int>();
+                HashSet<int> fkIds = (studioEntry != null) ? new HashSet<int>(studioEntry.FkBoneIds) : new HashSet<int>();
+                HashSet<int> pivotIds = new HashSet<int>();
+                pivotIds.Add(rootTr.GetInstanceID());
 
                 List<ExportedPartInfo> parts = new List<ExportedPartInfo>();
                 Renderer[] rends = propObj.GetComponentsInChildren<Renderer>(true);
@@ -2871,48 +6202,155 @@ namespace KK_MayaExporter
                 for (int i = 0; i < rends.Length; i++)
                 {
                     Renderer r = rends[i];
-                    if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                    if (r == null) continue;
+                    bool isActive = r.enabled && r.gameObject.activeInHierarchy;
+                    if (!isActive && !includeInactive) continue;
                     if (ShouldSkipRenderer(r)) continue;
+
+                    SkinnedMeshRenderer smr = r as SkinnedMeshRenderer;
+                    if (smr != null && smr.bones != null)
+                    {
+                        for (int bi = 0; bi < smr.bones.Length; bi++)
+                        {
+                            if (smr.bones[bi] != null) deformIds.Add(smr.bones[bi].GetInstanceID());
+                        }
+                    }
+                    else
+                    {
+                        pivotIds.Add(r.transform.GetInstanceID());
+                        if (r.transform.parent != null && r.transform.parent != rootTr)
+                            pivotIds.Add(r.transform.parent.GetInstanceID());
+                    }
+
                     meshCounter++;
                     string partId = string.Format(CultureInfo.InvariantCulture, "prop_{0:D3}_{1}", meshCounter, SanitizeFileName(r.gameObject.name));
                     ExportedPartInfo info = ExportRenderer(r, partId, "Prop", "item", -1, -1, outDir, worldToProp, matReg, boneCol, _exportBlendShapes.Value);
-                    if (info != null) parts.Add(info);
+                    if (info != null)
+                    {
+                        info.Active = isActive;
+                        parts.Add(info);
+                    }
+                }
+
+                // Collect DynamicBones on the prop
+                List<string> physicsJsonEntries = new List<string>();
+                if (_exportPhysics.Value)
+                {
+                    CollectDynamicBones(rootTr, boneCol, new HashSet<int>(), physicsJsonEntries, -1);
+                }
+                DynamicBone[] dbs = propObj.GetComponentsInChildren<DynamicBone>(true);
+                for (int di = 0; di < dbs.Length; di++)
+                {
+                    if (dbs[di] == null || dbs[di].m_Root == null) continue;
+                    Transform[] dt = dbs[di].m_Root.GetComponentsInChildren<Transform>(true);
+                    for (int k = 0; k < dt.Length; k++)
+                    {
+                        if (dt[k] != null) dynIds.Add(dt[k].GetInstanceID());
+                    }
+                }
+                DynamicBone_Ver02[] dbs2 = propObj.GetComponentsInChildren<DynamicBone_Ver02>(true);
+                for (int di = 0; di < dbs2.Length; di++)
+                {
+                    if (dbs2[di] == null || dbs2[di].Bones == null) continue;
+                    for (int k = 0; k < dbs2[di].Bones.Count; k++)
+                    {
+                        if (dbs2[di].Bones[k] != null) dynIds.Add(dbs2[di].Bones[k].GetInstanceID());
+                    }
+                }
+
+                // Register FK & pivot transforms + tag semantic roles on all collected skeleton bones
+                Transform[] allTrs = propObj.GetComponentsInChildren<Transform>(true);
+                Dictionary<int, Transform> idToTr = new Dictionary<int, Transform>();
+                for (int i = 0; i < allTrs.Length; i++)
+                {
+                    Transform t = allTrs[i];
+                    if (t == null) continue;
+                    int tid = t.GetInstanceID();
+                    idToTr[tid] = t;
+                    if (deformIds.Contains(tid) || dynIds.Contains(tid) || fkIds.Contains(tid) || pivotIds.Contains(tid))
+                        boneCol.AddBoneWithAncestors(t);
+                }
+                foreach (KeyValuePair<int, BoneRecord> kv in boneCol.Records)
+                {
+                    Transform trRef;
+                    if (idToTr.TryGetValue(kv.Key, out trRef))
+                        kv.Value.Role = ClassifyPropBoneRole(trRef, deformIds, dynIds, fkIds, pivotIds);
                 }
 
                 WriteSkeletonJson(boneCol, Path.Combine(outDir, "skeleton.json"));
                 string materialsJson = "{\n  \"materials\": [\n" + string.Join(",\n", matReg.MaterialJsonList.ToArray()) + "\n  ]\n}\n";
                 File.WriteAllText(Path.Combine(outDir, "materials.json"), materialsJson, new UTF8Encoding(false));
+                string physicsJson = "{\n  \"chains\": [\n" + string.Join(",\n", physicsJsonEntries.ToArray()) + "\n  ]\n}\n";
+                File.WriteAllText(Path.Combine(outDir, "physics.json"), physicsJson, new UTF8Encoding(false));
+
+                string displayName = (studioEntry != null && !string.IsNullOrEmpty(studioEntry.DisplayName)) ? studioEntry.DisplayName : propObj.name;
+                string attachMetaJson = BuildPropAttachmentMetaJson(studioEntry, rootTr);
 
                 string manifestJson = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\n  \"format\": \"kk_maya_prop_v1\",\n  \"kind\": \"prop\",\n  \"exporter\": \"{0} v{1}\",\n  \"propName\": \"{2}\",\n  \"studioWorldTransform\": {{\"pos\":[{3},{4},{5}],\"rot\":[{6},{7},{8},{9}]}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"parts\": [\n{10}\n  ]\n}}\n",
+                    "{{\n  \"format\": \"kk_maya_prop_v1\",\n  \"kind\": \"prop\",\n  \"exporter\": \"{0} v{1}\",\n  \"propName\": \"{2}\",\n  \"displayName\": \"{3}\",\n  \"studioWorldTransform\": {{\"pos\":{4},\"rot\":{5},\"origLossyScale\":{6},\"scaleBakedIntoMesh\":true}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"physics\": \"physics.json\",\n  \"attachmentMeta\": {7},\n  \"parts\": [\n{8}\n  ]\n}}\n",
                     EscapeJson(PluginName),
                     EscapeJson(Version),
                     EscapeJson(propObj.name),
-                    rootTr.position.x.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.position.y.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.position.z.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.rotation.x.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.rotation.y.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.rotation.z.ToString("R", CultureInfo.InvariantCulture),
-                    rootTr.rotation.w.ToString("R", CultureInfo.InvariantCulture),
+                    EscapeJson(displayName),
+                    FormatVec3Json(rootTr.position),
+                    FormatQuatJson(rootTr.rotation),
+                    FormatVec3Json(rootTr.lossyScale),
+                    attachMetaJson,
                     string.Join(",\n", parts.Select(p => PartInfoToJson(p, "    ")).ToArray())
                 );
                 File.WriteAllText(Path.Combine(outDir, "kk_maya_manifest.json"), manifestJson, new UTF8Encoding(false));
                 _lastExportDir = outDir;
-                _lastBridgeExportDir = outDir;
-                _statusMsg = "LiveBridge Prop 导出完成: " + propObj.name;
+                SetBridgeState(true, outDir, "done", "", "", reqId);
+                _statusMsg = "LiveBridge Prop 导出完成: " + displayName;
             }
             catch (Exception ex)
             {
-                _lastBridgeExportError = ex.Message;
+                SetBridgeState(false, "", "error", "", ex.Message, reqId);
                 Log.LogError("[LiveBridge] Prop export failed: " + ex);
             }
             finally
             {
                 _isExporting = false;
-                if (doneSignal != null) doneSignal.Set();
+                if (doneSignal != null) doneSignal.Signal();
             }
+        }
+
+        private static string BuildPropAttachmentMetaJson(StudioPropEntry e, Transform rootTr)
+        {
+            if (e == null)
+            {
+                return "{\"isStudio\":false,\"visible\":true,\"parentKind\":\"none\",\"parentName\":\"\",\"parentBoneName\":\"\"}";
+            }
+            List<string> colList = new List<string>();
+            for (int i = 0; i < e.Colors.Count; i++) colList.Add(FormatColorArrayJson(e.Colors[i]));
+            List<string> fkList = new List<string>();
+            for (int i = 0; i < e.FkBoneNames.Count; i++) fkList.Add("\"" + EscapeJson(e.FkBoneNames[i]) + "\"");
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"isStudio\":{0},\"dicKey\":{1},\"parentDicKey\":{2},\"propKind\":\"{3}\",\"displayName\":\"{4}\",\"visible\":{5},\"itemGroup\":{6},\"itemCategory\":{7},\"itemNo\":{8},\"parentKind\":\"{9}\",\"parentName\":\"{10}\",\"parentBoneName\":\"{11}\",\"isFK\":{12},\"enableFK\":{13},\"isDynamicBone\":{14},\"enableDynamicBone\":{15},\"alpha\":{16:F4},\"emissionPower\":{17:F4},\"emissionColor\":{18},\"localPos\":{19},\"localRot\":{20},\"localScale\":{21},\"colors\":[{22}],\"fkBoneNames\":[{23}]}}",
+                e.IsStudio ? "true" : "false",
+                e.DicKey,
+                e.ParentDicKey,
+                EscapeJson(e.Kind),
+                EscapeJson(e.DisplayName),
+                e.Visible ? "true" : "false",
+                e.ItemGroup, e.ItemCategory, e.ItemNo,
+                EscapeJson(e.ParentKind),
+                EscapeJson(e.ParentName),
+                EscapeJson(e.ParentBoneName),
+                e.IsFK ? "true" : "false",
+                e.EnableFK ? "true" : "false",
+                e.IsDynamicBone ? "true" : "false",
+                e.EnableDynamicBone ? "true" : "false",
+                e.Alpha, e.EmissionPower,
+                FormatColorArrayJson(e.EmissionColor),
+                FormatVec3Json(rootTr.localPosition),
+                FormatQuatJson(rootTr.localRotation),
+                FormatVec3Json(rootTr.localScale),
+                string.Join(",", colList.ToArray()),
+                string.Join(",", fkList.ToArray())
+            );
         }
 
         #endregion

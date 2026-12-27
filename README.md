@@ -1,6 +1,28 @@
-# KK -> Maya 2025 商用级全流程导出与 ADV 自动绑定方案 (v3.6)
+# KK -> Maya 2025/2027 商用级全流程导出与 ADV 自动绑定方案 (v4.7.0)
 
-一套针对 **恋活 (Koikatsu)** 到 **Autodesk Maya 2025**（兼容 Maya 2022–2026）的商用级多角色通用导出与自动绑定工具链（兼容不同身高体型、女/男性角色、各类 Mod 身体/服装/饰品、以及 Studio 道具）。
+一套针对 **恋活 (Koikatsu)** 到 **Autodesk Maya 2027**（兼容 Maya 2022–2027）的商用级多角色通用导出与自动绑定工具链（兼容不同身高体型、女/男性角色、各类 Mod 身体/服装/饰品、以及 Studio 道具）。
+
+## v4.7.0 核心升级（四窗口正式合流版）
+- **绑定与蒙皮冻结验收（窗口 1）**：
+  - 眼神驱动升级为纯线性 DG 矩阵管线（`rig_sizing.py` / `rig_adv_style.py` / `rig_adv.py`），`EM=parallel/serial/off` 四向实时跟随且 `cycleCheck=0`；
+  - `CTRL_Outfit` 新增全身自动防穿模 `AutoFitBody` / `BodyFitStrength` 与基于平滑外法线的 `ClothesOffset`（含分部位偏移滑条）；
+  - `ctrl_master.py` 修复代理盒冷开残余显示；
+  - `importer.py` 将硬编码虹膜前推 `+0.12 cm` 调整为可配参数 `iris_forward_push_cm`（默认 `0.03 cm`），消除低眉角色眼球压眉毛。
+- **材质与渲染（窗口 2）**：支持面级 `.f[...]` 材质覆写、场景材质下拉定位、一键解锁 `Moxing_Suoding` 及 RTX 4060 低显存自动回退 CPU 提示；支持 `KKUTS` 蓝宝石 MatCap 球形反射还原。
+- **私处与通道控制 UI 挂载（窗口 3）**：Tab 2 `CTRL_Intimate` 挂载 `BreathPulse_Enable` / `BreathPulse_Rate` / `BreathPulse_Amp` / `Canal_Cutout_Mode` / `Canal_InnerGlow` 并纳入同步与一键 K 帧。
+- **游戏动画浏览器与时间轴 K 帧（窗口 4）**：
+  - `KK_MayaExporter.dll` v4.7.0 升级 `/animes/list` 返回分组/分类/真实名称，`/export/anime_clip` 支持导出真实动画名及 `speed` / `pattern` / `isLoop` / `optionParam1` / `optionParam2` / `optionVisible` / 起止相位快照；
+  - Tab 7 新增游戏动作浏览选择器与中文显示名映射，支持在当前时间轴游标（或选中时间范围）直接逐帧 K 帧，支持速度倍率、循环次数及曲线无限循环（`postInfinity=cycle`）；
+  - 修复离线本地 JSON 导入器对 `camera.json`（`fieldOfView` / `wpos`）的识别一致性。
+- **已知环境现象备注**：Maya 2027 通过外部脚本冷开多角色大场景后，偶发 `EM=parallel` 首次未向 VP2 刷新，切换一次 Evaluation Mode 即可恢复（非节点环问题）。
+
+## v4.3.0 核心升级（四窗口合流正式版）
+- **绑定与蒙皮全面升级**：真盆骨质心 `RootX_M` + `HipSwinger_M`、四元数无万向节翻转 Swing-Twist、纯 NumPy + OpenMaya v2 DQ 混合权重、短刘海与饰品伴生发链自适应 FK + 360° 径向裙撑、饰品栏头发与头饰分离及外置光环抓手控制器（`Shipin_Kongzhiqi`）。
+- **Arnold `aiToon` 自动化材质与渲染管线**：自动分档（`cloth`/`silk`/`leather`/`hair`/`metal`/`skin`）、原卡 `shadowColor` 与 PBR 元数据（`metallic`/`smoothness`/`_MetallicGlossMap`/`_SpecGlossMap`）接收、RTX 4060 四档渲染预设（`toon_draft`/`toon_gpu`/`toon_final`/`sss_gpu`）、面板选中材质质感覆写、`aiOpaque` 自动同步及 `uv2`/`uv3` 身体叠层精准链接。
+- **Live Bridge v3 + 道具装卸台 + 跨角色姿势与手势库**：
+  - 本地 HTTP/1.1 回环服务（端口 `17890`）支持 Studio 场景树、隐藏变体道具、饰品语义分类与实时姿势/手势采样；
+  - 新增 **「6. 道具装卸台」**（一键装备/卸下/切换挂点）与 **「7. 姿势与手势库」**（内置 21 套 Studio 手势预设 + 31 套通用全身 Pose，支持左右镜像、权重混合、局部范围、反向采集与 1 步 Undo）；
+  - 新增 `maya/uninstall_kk_maya.mel` 一键洁净卸载工具架按钮与本地缓存。
 
 ## v3.5.0 核心升级
 - **VP2 肤色零发黑/零过曝修复**：将 `NippleOpacity` / `PubicHairOpacity` / `SkinLineOpacity` 移至上游 `*_skinParams` network 节点消除 VP2 OGS 自环，身体叠层改用 `blendColors` 级联与 `Alpha Blending`，彻底解决身体发黑/过曝问题。

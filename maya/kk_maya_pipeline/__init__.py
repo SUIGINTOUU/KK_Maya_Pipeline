@@ -26,4 +26,4 @@ def import_prop(*args, **kwargs):
 
 
 __all__ = ["show_ui", "import_character", "import_prop"]
-__version__ = "3.6.0"
+__version__ = "4.7.0"

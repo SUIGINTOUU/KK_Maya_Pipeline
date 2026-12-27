@@ -1,0 +1,31 @@
+// Drag & Drop this file into the Maya viewport to cleanly uninstall KK2Maya shelf buttons and UI prefs.
+
+global proc kkMayaUninstall()
+{
+    if (`window -exists KKMayaPipelineWindow`) {
+        deleteUI KKMayaPipelineWindow;
+    }
+    if (`optionVar -exists KK_Maya_ExportDir`) {
+        optionVar -remove KK_Maya_ExportDir;
+    }
+    if (`optionVar -exists KK_Maya_PoseLibDir`) {
+        optionVar -remove KK_Maya_PoseLibDir;
+    }
+    global string $gShelfTopLevel;
+    if (`tabLayout -exists $gShelfTopLevel`) {
+        string $shelves[] = `tabLayout -q -childArray $gShelfTopLevel`;
+        for ($s in $shelves) {
+            if (`shelfLayout -exists $s`) {
+                string $btns[] = `shelfLayout -q -childArray $s`;
+                for ($b in $btns) {
+                    if (`shelfButton -exists $b` && `shelfButton -q -label $b` == "KK2Maya") {
+                        deleteUI $b;
+                    }
+                }
+            }
+        }
+    }
+    print("[KK_Maya] 已卸载 KK2Maya 工具架按钮与本地缓存配置（场景文件不受影响）。\n");
+}
+
+kkMayaUninstall();

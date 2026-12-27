@@ -136,10 +136,16 @@ def build_humanik_rig(
         cmds.warning(f"[KK_Maya] Only mapped {mapped} HumanIK joints; skeleton may be incomplete.")
         return char_node
 
-    # Set current HIK character & lock definition
+    # Set current HIK character & lock definition explicitly if unlocked
     try:
         mel.eval(f'hikSetCurrentCharacter("{char_node}");')
-        mel.eval("hikToggleLockDefinition();")
+        is_locked = 0
+        try:
+            is_locked = int(mel.eval(f'hikIsDefinitionLocked("{char_node}");'))
+        except Exception:
+            is_locked = 0
+        if not is_locked:
+            mel.eval("hikToggleLockDefinition();")
     except Exception as exc:
         cmds.warning(f"[KK_Maya] Could not lock HIK definition (check T-pose): {exc}")
         return char_node

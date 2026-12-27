@@ -24,6 +24,7 @@ import maya.api.OpenMaya as om2
 import maya.cmds as cmds
 
 from .materials import sanitize_maya_name
+from .rig_sizing import readable_ascii_name
 
 
 CAT_COLORS = {
@@ -113,6 +114,7 @@ def _create_oriented_ring(
     parent_node: str,
     color_idx: int,
     ref_center: Optional[Tuple[float, float, float]] = None,
+    line_width: float = 1.6,
 ) -> Tuple[str, str, str]:
     """Create 3-tier clean FK control: OFF (Aim-aligned to strand) -> SDK (ChainBend) -> CTRL."""
     off = _mk_grp(f"{name}_OFF", parent_node)
@@ -143,19 +145,28 @@ def _create_oriented_ring(
 
     sdk = _mk_grp(f"{name}_SDK", off)
     circ = cmds.circle(normal=(0.0, 1.0, 0.0), radius=max(0.8, radius), ch=False, name=name)[0]
-    _set_curve_style(circ, color_idx, line_width=1.6, on_top=True)
+    _set_curve_style(circ, color_idx, line_width=line_width, on_top=True)
     circ = cmds.ls(cmds.parent(circ, sdk)[0], long=True)[0]
     cmds.setAttr(f"{circ}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{circ}.rotate", 0.0, 0.0, 0.0)
-    for attr in ("tx", "ty", "tz", "sx", "sy", "sz", "v"):
+    for attr in ("sx", "sy", "sz", "v"):
         cmds.setAttr(f"{circ}.{attr}", lock=True, keyable=False, channelBox=False)
     return off, sdk, circ
 
 
-def _collect_skinned_joints(min_verts: int = 3, min_weight: float = 0.04) -> Set[str]:
+def _collect_skinned_joints(
+    min_verts: int = 3,
+    min_weight: float = 0.04,
+    geo_group: Optional[str] = None,
+    allowed_joints: Optional[Set[str]] = None,
+) -> Tuple[Set[str], Dict[str, dict]]:
     import maya.api.OpenMayaAnim as oma2
     import numpy as np
     skinned: Set[str] = set()
+    joint_stats: Dict[str, dict] = {}
+    allowed_geo_meshes: Optional[Set[str]] = None
+    if geo_group and cmds.objExists(geo_group):
+        allowed_geo_meshes = set(cmds.listRelatives(geo_group, allDescendents=True, type="mesh", fullPath=True) or [])
     for sc in cmds.ls(type="skinCluster") or []:
         try:
             sel = om2.MSelectionList()
@@ -166,17 +177,58 @@ def _collect_skinned_joints(min_verts: int = 3, min_weight: float = 0.04) -> Set
             if not geos:
                 continue
             dag = om2.MDagPath.getAPathTo(geos[0])
+            if allowed_geo_meshes is not None and dag.fullPathName() not in allowed_geo_meshes:
+                continue
             w_flat, n_inf = sc_fn.getWeights(dag, om2.MObject.kNullObj)
             if n_inf <= 0:
                 continue
             w_arr = np.asarray(w_flat, dtype=np.float32).reshape(-1, n_inf)
             counts = (w_arr > min_weight).sum(axis=0)
+            fn_m = om2.MFnMesh(dag)
+            pts = np.array([[p.x, p.y, p.z] for p in fn_m.getPoints(om2.MSpace.kWorld)], dtype=np.float32)
             for i, inf in enumerate(infs):
                 if int(counts[i]) >= min_verts:
-                    skinned.add(inf.fullPathName())
+                    fp = inf.fullPathName()
+                    if allowed_joints is None or fp in allowed_joints:
+                        skinned.add(fp)
+                        vmask = w_arr[:, i] > max(min_weight, 0.08)
+                        if np.any(vmask) and len(pts) == len(w_arr):
+                            sub_pts = pts[vmask]
+                            jp = np.array(_wpos(fp), dtype=np.float32)
+                            d_all = np.linalg.norm(sub_pts - jp[None, :], axis=1)
+                            min_d = float(d_all.min())
+                            d_near = d_all[d_all < 12.0]
+                            loc_r = float(np.percentile(d_near if len(d_near) >= 5 else d_all, 65))
+                            vcnt = int(len(sub_pts))
+                            min_y = float(sub_pts[:, 1].min())
+                            max_y = float(sub_pts[:, 1].max())
+                            max_w = float(w_arr[:, i].max())
+                            mesh_tr = (cmds.listRelatives(dag.fullPathName(), parent=True, fullPath=True) or [dag.fullPathName()])[0]
+                            prev = joint_stats.get(fp)
+                            if prev is None:
+                                joint_stats[fp] = {
+                                    "min_y": min_y,
+                                    "max_y": max_y,
+                                    "min_dist": min_d,
+                                    "local_r": loc_r,
+                                    "vert_count": vcnt,
+                                    "max_weight": max_w,
+                                    "mesh_vcounts": {mesh_tr: vcnt},
+                                    "dominant_mesh": mesh_tr,
+                                }
+                            else:
+                                prev["min_y"] = min(prev["min_y"], min_y)
+                                prev["max_y"] = max(prev["max_y"], max_y)
+                                prev["min_dist"] = min(prev["min_dist"], min_d)
+                                prev["local_r"] = max(prev.get("local_r", 0.0), loc_r)
+                                prev["vert_count"] = max(prev.get("vert_count", 0), vcnt)
+                                prev["max_weight"] = max(prev.get("max_weight", 0.0), max_w)
+                                mvc = prev["mesh_vcounts"]
+                                mvc[mesh_tr] = mvc.get(mesh_tr, 0) + vcnt
+                                prev["dominant_mesh"] = max(mvc.items(), key=lambda kv: kv[1])[0]
         except Exception:
             pass
-    return skinned
+    return skinned, joint_stats
 
 
 def _is_blocked_chain_name(name: str) -> bool:
@@ -218,59 +270,227 @@ CONTAINER_SKIP_SUFFIXES = (
 )
 
 
-def _classify_extra_joint(jnt_full: str) -> Optional[str]:
-    """Return 'hair' or 'accessory' if an unvisited skinned joint belongs to hair bangs or accessory ribbons."""
-    full_low = jnt_full.lower()
+_BODY_SKIP_MESH_KW = (
+    "o_body", "cf_o_face", "cm_o_face", "o_face", "o_dankon", "o_dan_f",
+    "o_tang", "mayuge", "eyeline", "eyelash", "namida", "tooth", "canine", "ohitomi",
+)
+
+_ORNAMENT_SUBMESH_KW = (
+    "头饰", "发饰", "hairacc", "hair_acc", "fashi", "toushi", "veil", "crown",
+    "tiara", "hat", "ribbon", "bow", "flower", "clip", "pin", "tousha", "piaodai",
+    "ornament", "hdj", "erzhui", "erhuan", "hairbri", "hairpin", "hairclip", "hairband",
+)
+
+_CORE_SKIP_PREFIXES = (
+    "cf_j_", "cm_j_", "cf_s_", "cm_s_", "cf_d_", "cm_d_", "cf_n_", "cm_n_",
+    "p_cf_", "p_cm_", "a_n_", "k_f_", "ct_", "ca_slot", "n_move", "o_", "cf_o_", "cm_o_",
+)
+
+_CORE_BUST_BUTT_NAMES = (
+    "cf_d_bust", "cf_j_bust", "cm_d_bust", "cm_j_bust",
+    "cf_d_siri", "cf_j_siri", "cm_d_siri", "cm_j_siri",
+)
+
+
+def _classify_mesh_dag_category(mesh_tr_path: str, hint_names: Optional[List[str]] = None) -> str:
+    """Classify a skinned mesh transform by its Maya DAG hierarchy & attributes."""
+    if not mesh_tr_path:
+        return ""
+    full_low = mesh_tr_path.lower()
     short_low = full_low.split("|")[-1]
-    if _is_blocked_chain_name(short_low):
-        return None
-    if any(k in full_low for k in DISCOVER_EXCLUDE_PATH_KW):
-        return None
-    if any(k in short_low for k in DISCOVER_EXCLUDE_SHORT_KW):
-        return None
-    if short_low.startswith(CONTAINER_SKIP_PREFIXES) or short_low.endswith(CONTAINER_SKIP_SUFFIXES):
-        return None
-    # Distinguish accessory/ribbons vs hair (check accessory/ribbon tokens first so hair ribbons & hairpins classify as accessory!)
-    if any(k in full_low for k in ("ca_slot", "cf_acs_", "cm_acs_", "acs_")) or any(
-        k in short_low for k in ("hairbri", "ribbon", "ribon", "bow_", "_bow", "tail", "wing", "scarf", "muffler", "tassel")
-    ):
-        return "accessory"
-    if any(k in full_low for k in HAIR_DISCOVER_KW):
+    if any(k in short_low for k in _BODY_SKIP_MESH_KW):
+        return "body_skip"
+    if ("_body_grp|" in full_low or "_head_grp|" in full_low) and "_hair_grp|" not in full_low:
+        return "body_skip"
+    if "_hair_grp|" in full_low:
         return "hair"
-    if any(k in full_low for k in ACC_DISCOVER_KW):
+    if "_accessories_grp|" in full_low:
+        cur = mesh_tr_path
+        acc_node = None
+        while cur and cmds.objExists(cur):
+            pars = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+            if not pars:
+                break
+            if "_accessories_grp" in pars[0].split("|")[-1].lower():
+                acc_node = cur
+                break
+            cur = pars[0]
+        is_hair_acc = False
+        if acc_node and cmds.attributeQuery("kkIsHairLike", node=acc_node, exists=True):
+            try:
+                is_hair_acc = bool(cmds.getAttr(f"{acc_node}.kkIsHairLike"))
+            except Exception:
+                is_hair_acc = False
+        if is_hair_acc:
+            import re as _re_m
+            stripped = _re_m.sub(r"^s\d+_acc\d+_\d+_?", "", short_low)
+            hints_low = " ".join([stripped] + [str(h or "").lower() for h in (hint_names or [])])
+            if any(k in hints_low for k in _ORNAMENT_SUBMESH_KW):
+                return "accessory"
+            return "hair"
         return "accessory"
-    return None
+    if "_outfits_grp|" in full_low:
+        return "clothes"
+    return ""
 
 
-def _discover_unvisited_hair_acc_entries(
+def _resolve_chain_true_category(
+    jnts: List[str],
+    joint_stats: Dict[str, dict],
+    raw_name: str,
+    entry_cat_hint: str,
+) -> str:
+    """Resolve true category ('hair'|'clothes'|'accessory'|'body_skip') from dominant skinned mesh."""
+    agg: Dict[str, int] = {}
+    for j in jnts:
+        st = joint_stats.get(j)
+        if not st:
+            continue
+        for mpath, vc in (st.get("mesh_vcounts") or {}).items():
+            agg[mpath] = agg.get(mpath, 0) + int(vc)
+    if agg:
+        dom_mesh = max(agg.items(), key=lambda kv: kv[1])[0]
+        hints = [raw_name] + [j.split("|")[-1] for j in jnts]
+        mcat = _classify_mesh_dag_category(dom_mesh, hint_names=hints)
+        if mcat:
+            return mcat
+    c = (entry_cat_hint or "clothes").lower()
+    return c if c in ("hair", "clothes", "accessory") else "clothes"
+
+
+def _has_any_constraint(node: str) -> bool:
+    for t in ("parentConstraint", "orientConstraint", "pointConstraint"):
+        if cmds.listConnections(node, s=True, d=False, type=t):
+            return True
+    return False
+
+
+def _split_chains_without_hub_hijack(
+    cleaned_chains: List[List[str]],
+    joint_stats: Dict[str, dict],
+) -> List[List[str]]:
+    """Strip shared radial hub roots and split trunk/side-branches cleanly without hub hijacking."""
+    if len(cleaned_chains) < 2:
+        return cleaned_chains
+
+    root_counts: Dict[str, List[List[str]]] = {}
+    for ch in cleaned_chains:
+        if ch:
+            root_counts.setdefault(ch[0], []).append(ch)
+
+    hub_roots: Set[str] = set()
+    for r, grp in root_counts.items():
+        if len(grp) >= 3:
+            hub_roots.add(r)
+        elif len(grp) == 2 and len(grp[0]) >= 2 and len(grp[1]) >= 2:
+            p_r = _wpos(r)
+            d0 = _norm_vec(p_r, _wpos(grp[0][1]))
+            d1 = _norm_vec(p_r, _wpos(grp[1][1]))
+            if (d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]) < 0.5:
+                hub_roots.add(r)
+
+    stripped: List[List[str]] = []
+    for ch in cleaned_chains:
+        if ch and ch[0] in hub_roots and len(ch) >= 2:
+            stripped.append(ch[1:])
+        else:
+            stripped.append(ch)
+
+    stripped.sort(
+        key=lambda c: (-len(c), -sum(int(joint_stats.get(j, {}).get("vert_count", 0)) for j in c))
+    )
+
+    local_used: Set[str] = set()
+    result: List[List[str]] = []
+    for ch in stripped:
+        idx = 0
+        while idx < len(ch) and ch[idx] in local_used:
+            idx += 1
+        sub = ch[idx:]
+        if not sub:
+            continue
+        for j in sub:
+            local_used.add(j)
+        result.append(sub)
+    return result
+
+
+def _discover_unvisited_secondary_entries(
     skinned_joints: Set[str],
     visited_joints: Set[str],
+    joint_stats: Dict[str, dict],
 ) -> List[dict]:
-    """Auto-discover skinned front/side hair bangs & accessory ribbons that lacked Unity DynamicBone entries."""
-    cand_cat: Dict[str, str] = {}
+    """Topology- & skinning-driven discovery of unvisited hair/clothes/accessory chains."""
+    raw_cands: Dict[str, str] = {}
     for j in skinned_joints:
-        if j in visited_joints or not cmds.objExists(j):
+        if j in visited_joints or not cmds.objExists(j) or cmds.nodeType(j) != "joint":
             continue
-        if cmds.nodeType(j) != "joint":
+        if _has_any_constraint(j):
             continue
-        cat = _classify_extra_joint(j)
-        if cat:
-            cand_cat[j] = cat
+        short_low = j.split("|")[-1].lower()
+        if "錘" in j.split("|")[-1]:
+            continue
+        if short_low.startswith(_CORE_SKIP_PREFIXES) or _is_blocked_chain_name(short_low):
+            continue
+        if any(k in short_low for k in DISCOVER_EXCLUDE_SHORT_KW):
+            continue
+        if any(k in j.lower() for k in DISCOVER_EXCLUDE_PATH_KW):
+            continue
+        cat = _resolve_chain_true_category([j], joint_stats, short_low, "accessory")
+        if cat in ("hair", "clothes", "accessory"):
+            raw_cands[j] = cat
+
+    if not raw_cands:
+        return []
+
+    # Filter out static scalp/pelvis hubs and rigid-accessory-root anchors
+    cand_cat: Dict[str, str] = {}
+    for j, cat in raw_cands.items():
+        kids = cmds.listRelatives(j, children=True, type="joint", fullPath=True) or []
+        visited_or_cons_kids = sum(1 for k in kids if (k in visited_joints or _has_any_constraint(k)))
+        if visited_or_cons_kids >= 2:
+            continue
+        unvisited_cand_kids = sum(1 for k in kids if k in raw_cands)
+
+        anc_driven = False
+        cur = j
+        while True:
+            pars = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+            if not pars:
+                break
+            p = pars[0]
+            pshort = p.split("|")[-1].lower()
+            if pshort.startswith(("cf_j_", "cm_j_", "cf_s_", "cm_s_", "cf_d_", "cm_d_")) or "skeleton_grp" in pshort:
+                break
+            if _has_any_constraint(p):
+                anc_driven = True
+                break
+            cur = p
+
+        short_low = j.split("|")[-1].lower()
+        if anc_driven and unvisited_cand_kids == 0 and (
+            visited_or_cons_kids >= 1 or short_low in ("joint", "head_m", "bip001_head", "bone", "hair_root")
+        ):
+            continue
+
+        vc = int(joint_stats.get(j, {}).get("vert_count", 0))
+        if vc < 15 and unvisited_cand_kids == 0:
+            pars = cmds.listRelatives(j, parent=True, fullPath=True) or []
+            if not pars or pars[0] not in raw_cands:
+                continue
+        cand_cat[j] = cat
 
     if not cand_cat:
         return []
 
-    # Identify top roots of each unvisited hair/accessory subtree
-    roots: List[str] = []
-    for j in sorted(cand_cat.keys()):
-        pars = cmds.listRelatives(j, parent=True, fullPath=True) or []
-        if not pars or pars[0] not in cand_cat:
-            roots.append(j)
-
-    extra_entries: List[dict] = []
+    roots: List[str] = [
+        j for j in sorted(cand_cat.keys())
+        if not (cmds.listRelatives(j, parent=True, fullPath=True) or [None])[0] in cand_cat
+    ]
     local_seen: Set[str] = set()
+    extra_entries: List[dict] = []
 
-    def _collect_chains_from(start_j: str, cat: str) -> List[List[str]]:
+    def _collect_chains_from(start_j: str) -> List[List[str]]:
         chains: List[List[str]] = []
 
         def _walk(cur: str, path: List[str]) -> None:
@@ -279,44 +499,43 @@ def _discover_unvisited_hair_acc_entries(
                 k for k in (cmds.listRelatives(cur, children=True, type="joint", fullPath=True) or [])
                 if k not in visited_joints and k not in local_seen and not _is_blocked_chain_name(k.split("|")[-1])
             ]
-            # Prefer children that are themselves candidates OR leaf tip joints defining bone length
             valid_kids = []
             for k in kids:
                 if k in cand_cat:
                     valid_kids.append(k)
                 else:
-                    # Include immediate non-container leaf tip child for clean bone orientation
                     k_short = k.split("|")[-1].lower()
-                    if not k_short.startswith(CONTAINER_SKIP_PREFIXES):
-                        k_sub = cmds.listRelatives(k, children=True, type="joint", fullPath=True) or []
-                        if not k_sub:
+                    if not k_short.startswith(CONTAINER_SKIP_PREFIXES) and "錘" not in k.split("|")[-1]:
+                        if not (cmds.listRelatives(k, children=True, type="joint", fullPath=True) or []):
                             valid_kids.append(k)
             if not valid_kids:
                 chains.append(path)
             elif len(valid_kids) == 1:
                 _walk(valid_kids[0], path + [valid_kids[0]])
             else:
-                # Branching hair/ribbon root: keep trunk + spawn each sub-branch as its own FK chain
                 chains.append(path)
                 for bk in valid_kids:
                     _walk(bk, [bk])
 
         _walk(start_j, [start_j])
-        return chains
+        return _split_chains_without_hub_hijack(chains, joint_stats)
 
     for r in roots:
         if r in local_seen:
             continue
-        cat = cand_cat[r]
-        found_chains = _collect_chains_from(r, cat)
-        if found_chains:
-            extra_entries.append({
-                "rootBoneName": r.split("|")[-1],
-                "category": cat,
-                "slotIndex": -1,
-                "joint_chains": found_chains,
-                "auto_discovered": True,
-            })
+        found_chains = _collect_chains_from(r)
+        if not found_chains:
+            continue
+        cat = _resolve_chain_true_category(found_chains[0], joint_stats, r.split("|")[-1], cand_cat[r])
+        if cat == "body_skip":
+            continue
+        extra_entries.append({
+            "rootBoneName": r.split("|")[-1],
+            "category": cat,
+            "slotIndex": -1,
+            "joint_chains": found_chains,
+            "auto_discovered": True,
+        })
 
     return extra_entries
 
@@ -354,6 +573,7 @@ def build_secondary_and_physics_rig(
     secondary_fk_layer: Optional[str] = None,
     mode: Optional[str] = None,
     bone_name_to_node: Optional[Dict[str, str]] = None,
+    geo_group: Optional[str] = None,
 ) -> Tuple[Optional[str], List[dict]]:
     """Build pruned commercial FK chains + flip-proof clothes/accessory nHair physics (default OFF)."""
     if mode is not None and mode.lower() in ("fk", "fk_only"):
@@ -365,6 +585,8 @@ def build_secondary_and_physics_rig(
 
     phys_grp = _mk_grp(sanitize_maya_name(f"{prefix}_Secondary_GRP"), root_group)
     fk_root_grp = _mk_grp(sanitize_maya_name(f"{prefix}_SecondaryFK_GRP"), phys_grp)
+    slaves_grp = _mk_grp(sanitize_maya_name(f"{prefix}_SecondarySlaves_GRP"), phys_grp)
+    cmds.setAttr(f"{slaves_grp}.visibility", 0)
 
     # Adaptive character height scale (supports chibi, teen, tall, male & custom bodies!)
     from .controllers import measure_character_metrics
@@ -381,6 +603,11 @@ def build_secondary_and_physics_rig(
 
     cmds.addAttr(ctrl, longName="ShowSecondaryFK", attributeType="bool", defaultValue=True, keyable=True)
     cmds.connectAttr(f"{ctrl}.ShowSecondaryFK", f"{fk_root_grp}.visibility", force=True)
+    cmds.addAttr(ctrl, longName="BustJiggle", niceName="胸部弹性抖动", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="ButtJiggle", niceName="臀部弹性抖动", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="CollideTorsoLegs", niceName="躯干大腿碰撞", attributeType="bool", defaultValue=True, keyable=True)
+    cmds.addAttr(ctrl, longName="CollideHeadShoulders", niceName="头肩防穿模碰撞", attributeType="bool", defaultValue=True, keyable=True)
+    cmds.addAttr(ctrl, longName="ShowColliders", niceName="显示碰撞胶囊", attributeType="bool", defaultValue=False, keyable=True)
 
     cat_fk_grps: Dict[str, str] = {}
     for cat, attr_name in (
@@ -396,7 +623,12 @@ def build_secondary_and_physics_rig(
 
     fk_chain_records: List[dict] = []
     if bone_name_to_node:
-        _build_dedicated_bust_controls(prefix, bone_name_to_node, cat_fk_grps["bust"], secondary_fk_layer, fk_chain_records)
+        from .rig_sizing import sample_body_mesh_points
+        geo_pts = sample_body_mesh_points(geo_group) if geo_group and cmds.objExists(geo_group) else []
+        _build_dedicated_bust_controls(
+            prefix, bone_name_to_node, cat_fk_grps["bust"], secondary_fk_layer, fk_chain_records,
+            ctrl=ctrl, hs=hs, physics_data=physics_data, geo_pts=geo_pts,
+        )
 
     # Physics Master Controls (STRICTLY clothes & accessory; DEFAULT PhysicsEnable = False!)
     nucleus = None
@@ -454,7 +686,7 @@ def build_secondary_and_physics_rig(
             cmds.setAttr(f"{hs_shape}.attractionDamp", 0.65)
             cmds.setAttr(f"{hs_shape}.damp", 0.78)
             cmds.setAttr(f"{hs_shape}.drag", 0.28)
-            cmds.setAttr(f"{hs_shape}.collide", 0)
+            cmds.setAttr(f"{hs_shape}.collide", 1)
             cmds.setAttr(f"{hs_shape}.selfCollide", 0)
 
             md1 = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_{cat}_physMD1"))
@@ -480,21 +712,56 @@ def build_secondary_and_physics_rig(
             cmds.connectAttr(f"{outfit_ctrl}.OutfitSlot", f"{cond}.firstTerm", force=True)
             slot_vis_plugs[slot_idx] = f"{cond}.outColorR"
 
-    skinned_joints = _collect_skinned_joints()
+    allowed_jnts = set(bone_id_to_node.values()) if bone_id_to_node else None
+    skinned_joints, joint_stats = _collect_skinned_joints(geo_group=geo_group, allowed_joints=allowed_jnts)
+    pelvis_z = -2.5
+    if bone_name_to_node:
+        for pj_name in ("cf_j_waist02", "cm_j_waist02", "cf_j_hips", "cm_j_hips"):
+            pj = bone_name_to_node.get(pj_name)
+            if pj and cmds.objExists(pj):
+                pelvis_z = float(_wpos(pj)[2])
+                break
+    joint_to_slots: Dict[str, Set[int]] = {}
+    if geo_group and cmds.objExists(geo_group):
+        import re as _re_slot
+        for _sc in cmds.ls(type="skinCluster") or []:
+            _geos = cmds.skinCluster(_sc, q=True, geometry=True) or []
+            _s_set: Set[int] = set()
+            for _g in _geos:
+                _fp = (cmds.ls(_g, long=True) or [""])[0]
+                if not _fp.startswith(geo_group):
+                    continue
+                _m_slot = _re_slot.search(r"_Outfit_(\d+)_", _fp)
+                if _m_slot:
+                    _s_set.add(int(_m_slot.group(1)))
+            if _s_set:
+                for _inf in cmds.skinCluster(_sc, q=True, influence=True) or []:
+                    _l_inf = (cmds.ls(_inf, long=True) or [_inf])[0]
+                    if allowed_jnts is None or _l_inf in allowed_jnts:
+                        joint_to_slots.setdefault(_l_inf, set()).update(_s_set)
     visited_joints: Set[str] = set()
     # Two-pass pre-collection of ALL candidate clothes/accessory dynamic joints BEFORE choosing stable_parent
-    # so even arbitrarily ordered nested modded outfits/capes/wings/tails NEVER create a DG cycle!
+    # using true mesh-topology classification so hair mis-labeled "accessory" never enters all_dyn_joints.
     all_dyn_joints: Set[str] = set()
     for _e in entries:
-        _cat = str(_e.get("category", "clothes")).lower()
         _rname = str(_e.get("rootBoneName") or _e.get("name") or "")
-        if _cat in ("clothes", "accessory") and not _is_blocked_chain_name(_rname):
-            for _cids in _e.get("chains", []):
-                for _bid in _cids:
-                    _jn = bone_id_to_node.get(_bid)
-                    if _jn and cmds.objExists(_jn) and not _is_blocked_chain_name(_jn.split("|")[-1]):
-                        all_dyn_joints.add(_jn)
+        if _is_blocked_chain_name(_rname):
+            continue
+        _e_jnts = [
+            bone_id_to_node[bid]
+            for cids in _e.get("chains", [])
+            for bid in cids
+            if bid in bone_id_to_node and cmds.objExists(bone_id_to_node[bid])
+        ]
+        if not _e_jnts:
+            continue
+        _true_cat = _resolve_chain_true_category(_e_jnts, joint_stats, _rname, str(_e.get("category", "clothes")))
+        if _true_cat in ("clothes", "accessory"):
+            for _jn in _e_jnts:
+                if not _is_blocked_chain_name(_jn.split("|")[-1]):
+                    all_dyn_joints.add(_jn)
     built_spatial_sigs: Set[tuple] = set()
+    built_master_chains: List[dict] = []
     used_dyn_attrs: Set[str] = set()
     pending_dyn_bindings: List[tuple] = []
     pruned_count = 0
@@ -509,21 +776,13 @@ def build_secondary_and_physics_rig(
             e_idx = e_counter
             e_counter += 1
             raw_name = str(entry.get("rootBoneName") or entry.get("name") or f"chain_{e_idx:02d}")
-            cat = str(entry.get("category", "clothes")).lower()
+            cat_hint = str(entry.get("category", "clothes")).lower()
             is_auto = bool(entry.get("auto_discovered", False))
+            from_acc_slot = bool(entry.get("fromAccessorySlot", False))
 
-            if cat in ("bust", "butt") or _is_blocked_chain_name(raw_name):
+            if _is_blocked_chain_name(raw_name):
                 pruned_count += 1
                 continue
-            if cat not in ("hair", "clothes", "accessory"):
-                cat = "clothes"
-
-            color_idx = CAT_COLORS.get(cat, 18)
-            slot_idx = int(entry.get("slotIndex", -1))
-            entry_label = sanitize_maya_name(raw_name, f"{cat}_{e_idx:02d}")
-            is_hair_or_acc = cat in ("hair", "accessory")
-            min_stub_span = min_stub_span_hair_acc if is_hair_or_acc else min_stub_span_cloth
-            dedup_grid = 2.5 if is_hair_or_acc else 0.5  # 0.4cm grid for adjacent bangs/ribbons, 2cm for cloth overlays
 
             raw_joint_chains: List[List[str]] = []
             if is_auto:
@@ -541,16 +800,73 @@ def build_secondary_and_physics_rig(
                     if jnts:
                         raw_joint_chains.append(jnts)
 
-            valid_chains: List[List[str]] = []
+            if not raw_joint_chains:
+                continue
+
+            flat_jnts = [j for jc in raw_joint_chains for j in jc]
+            if cat_hint in ("bust", "butt") and not from_acc_slot:
+                if all(j.split("|")[-1].lower().startswith(_CORE_BUST_BUTT_NAMES) for j in flat_jnts):
+                    pruned_count += 1
+                    continue
+
+            cat = _resolve_chain_true_category(flat_jnts, joint_stats, raw_name, cat_hint)
+            if cat == "body_skip" or (cat in ("bust", "butt") and not from_acc_slot):
+                pruned_count += 1
+                continue
+            if cat not in ("hair", "clothes", "accessory"):
+                cat = "clothes"
+
+            color_idx = CAT_COLORS.get(cat, 18)
+            slot_idx = int(entry.get("slotIndex", -1))
+            entry_label = readable_ascii_name(raw_name, f"{cat}_{e_idx:02d}")
+            is_hair_or_acc = cat in ("hair", "accessory")
+            min_stub_span = min_stub_span_hair_acc if is_hair_or_acc else min_stub_span_cloth
+            dedup_grid = 2.5 if is_hair_or_acc else 0.5  # 0.4cm grid for adjacent bangs/ribbons, 2cm for cloth overlays
+
+            pre_chains: List[List[str]] = []
+            tip_hints_by_first: Dict[str, Tuple[float, float, float]] = {}
             for jnts in raw_joint_chains:
                 if cat == "hair":
                     jnts = [j for j in jnts if "錘" not in j.split("|")[-1]]
+                orig_len = len(jnts)
+                tip_pos_hint = _wpos(jnts[-1]) if orig_len >= 2 else None
                 if skinned_joints:
                     while jnts and jnts[-1] not in skinned_joints:
                         jnts.pop()
                     while jnts and jnts[0] not in skinned_joints:
                         jnts.pop(0)
-                if not jnts or (len(jnts) < 2 and not (is_auto and is_hair_or_acc)):
+                    # Safe hem trimming: never trim a real tip bone with >= 50 skinned vertices!
+                    if cat in ("clothes", "accessory") and len(jnts) > 2:
+                        while len(jnts) > 2:
+                            st = joint_stats.get(jnts[-1])
+                            if st is None:
+                                break
+                            jp_y = _wpos(jnts[-1])[1]
+                            vc = int(st.get("vert_count", 0))
+                            mw = float(st.get("max_weight", 1.0))
+                            if (vc < 25 and (jp_y < st["min_y"] - 3.5 * hs or st["min_dist"] > 7.5 * hs)) or (vc < 50 and mw < 0.12):
+                                jnts.pop()
+                            else:
+                                break
+                if jnts:
+                    if tip_pos_hint is not None:
+                        tip_hints_by_first[jnts[0]] = tip_pos_hint
+                    pre_chains.append(jnts)
+
+            if not pre_chains:
+                continue
+
+            split_chains = _split_chains_without_hub_hijack(pre_chains, joint_stats)
+            for _pc in pre_chains:
+                if _pc and all(_sc[0] != _pc[0] for _sc in split_chains if _sc):
+                    visited_joints.add(_pc[0])
+            valid_chains: List[List[str]] = []
+            chain_tip_hints: Dict[int, Tuple[float, float, float]] = {}
+            for jnts in split_chains:
+                jnts = [j for j in jnts if j not in visited_joints]
+                total_vc = sum(int(joint_stats.get(j, {}).get("vert_count", 0)) for j in jnts)
+                keep_single_leaf = len(jnts) == 1 and (cat == "hair" or total_vc >= 60)
+                if not jnts or (len(jnts) < 2 and not (is_auto and is_hair_or_acc) and not keep_single_leaf):
                     pruned_count += 1
                     continue
                 if any(_is_blocked_chain_name(j.split("|")[-1]) for j in jnts):
@@ -558,11 +874,13 @@ def build_secondary_and_physics_rig(
                     continue
                 p0, p1 = _wpos(jnts[0]), _wpos(jnts[-1])
                 span = math.dist(p0, p1)
-                if len(jnts) == 2 and span < min_stub_span:
+                eff_min_span = max(1.8, 2.0 * hs) if (not is_hair_or_acc and total_vc >= 60) else min_stub_span
+                if len(jnts) == 2 and span < eff_min_span:
                     pruned_count += 1
                     continue
+                chain_slots = tuple(sorted(set().union(*(joint_to_slots.get(j, ()) for j in jnts))))
                 sig = (
-                    slot_idx,
+                    chain_slots if chain_slots else (slot_idx,),
                     round(p0[0] * dedup_grid), round(p0[1] * dedup_grid), round(p0[2] * dedup_grid),
                     round(p1[0] * dedup_grid), round(p1[1] * dedup_grid), round(p1[2] * dedup_grid),
                 )
@@ -572,21 +890,67 @@ def build_secondary_and_physics_rig(
                 built_spatial_sigs.add(sig)
                 for j in jnts:
                     visited_joints.add(j)
+                if jnts[0] in tip_hints_by_first:
+                    chain_tip_hints[len(valid_chains)] = tip_hints_by_first[jnts[0]]
                 valid_chains.append(jnts)
 
             if not valid_chains:
                 continue
 
-            entry_grp = _mk_grp(sanitize_maya_name(f"{prefix}_{cat}_{e_idx:02d}_{entry_label}_GRP"), cat_fk_grps[cat])
-            if slot_idx in slot_vis_plugs:
-                cmds.connectAttr(slot_vis_plugs[slot_idx], f"{entry_grp}.visibility", force=True)
+            # Pre-detect co-located companion slave chains BEFORE creating entry_grp or Dyn_* attrs!
+            slave_matches: Dict[int, dict] = {}
+            non_slave_chains: List[List[str]] = []
+            for c_idx, joints in enumerate(valid_chains):
+                n_jnts = len(joints)
+                positions = [_wpos(j) for j in joints]
+                matched_master = None
+                if cat in ("hair", "accessory") and n_jnts >= 2:
+                    c_dir = _norm_vec(positions[0], positions[-1])
+                    c_slots = set().union(*(joint_to_slots.get(j, ()) for j in joints))
+                    if not c_slots and slot_idx >= 0:
+                        c_slots = {slot_idx}
+                    for m in built_master_chains:
+                        if c_slots and m["slots"] and not (c_slots & m["slots"]):
+                            continue
+                        if math.dist(positions[0], m["root_pos"]) < 1.2 * hs:
+                            dot = c_dir[0] * m["dir"][0] + c_dir[1] * m["dir"][1] + c_dir[2] * m["dir"][2]
+                            if dot > 0.90:
+                                matched_master = m
+                                break
+                if matched_master is not None:
+                    slave_matches[c_idx] = matched_master
+                else:
+                    non_slave_chains.append(joints)
+
+            entry_grp = None
+            if non_slave_chains:
+                entry_grp = _mk_grp(sanitize_maya_name(f"{prefix}_{cat}_{e_idx:02d}_{entry_label}_GRP"), cat_fk_grps[cat])
+                owning_slots: Set[int] = set()
+                for _vc in non_slave_chains:
+                    for _vj in _vc:
+                        owning_slots.update(joint_to_slots.get(_vj, ()))
+                active_slot_plugs = [slot_vis_plugs[s] for s in sorted(owning_slots) if s in slot_vis_plugs]
+                if not active_slot_plugs and slot_idx in slot_vis_plugs:
+                    active_slot_plugs = [slot_vis_plugs[slot_idx]]
+                if len(active_slot_plugs) == 1:
+                    cmds.connectAttr(active_slot_plugs[0], f"{entry_grp}.visibility", force=True)
+                elif len(active_slot_plugs) > 1:
+                    _pma = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_{cat}_{e_idx:02d}_visOR"))
+                    for _pi, _vp in enumerate(active_slot_plugs):
+                        cmds.connectAttr(_vp, f"{_pma}.input1D[{_pi}]", force=True)
+                    _clp = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_{cat}_{e_idx:02d}_visClp"))
+                    cmds.setAttr(f"{_clp}.maxR", 1.0)
+                    cmds.connectAttr(f"{_pma}.output1D", f"{_clp}.inputR", force=True)
+                    cmds.connectAttr(f"{_clp}.outputR", f"{entry_grp}.visibility", force=True)
 
             do_entry_phys = enable_clothes_acc_physics and (cat in ("clothes", "accessory")) and (nucleus is not None)
-            # Only create a local Dyn_* attribute if at least one chain in this entry qualifies for nHair (>=2 jnts & >=min_dyn_len)
             has_dyn_candidate = False
-            if do_entry_phys:
-                for jnts in valid_chains:
+            if do_entry_phys and non_slave_chains:
+                for jnts in non_slave_chains:
                     if len(jnts) >= 2:
+                        j_par = (cmds.listRelatives(jnts[0], parent=True, fullPath=True) or [None])[0]
+                        if j_par and j_par in all_dyn_joints:
+                            continue
                         pts_chk = [_wpos(j) for j in jnts]
                         if sum(math.dist(pts_chk[k], pts_chk[k + 1]) for k in range(len(jnts) - 1)) >= min_dyn_len:
                             has_dyn_candidate = True
@@ -606,7 +970,8 @@ def build_secondary_and_physics_rig(
                     local_dyn_attr = f"{base_attr}_{dup_n}"
                 used_dyn_attrs.add(local_dyn_attr)
 
-                cmds.addAttr(ctrl, longName=local_dyn_attr, attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
+                dyn_nice = f"物理_{raw_name}" if any(ord(ch) > 127 for ch in raw_name) else local_dyn_attr
+                cmds.addAttr(ctrl, longName=local_dyn_attr, niceName=dyn_nice, attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
                 local_dyn_md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_{local_dyn_attr}_effMD"))
                 cmds.connectAttr(f"{dyn_cat_blend[cat]}.outputX", f"{local_dyn_md}.input1X", force=True)
                 cmds.connectAttr(f"{ctrl}.{local_dyn_attr}", f"{local_dyn_md}.input2X", force=True)
@@ -619,16 +984,89 @@ def build_secondary_and_physics_rig(
                 n_jnts = len(joints)
                 chain_span = math.dist(positions[0], positions[-1]) if n_jnts >= 2 else 0.0
 
-                ctrl_indices = _choose_control_indices(n_jnts, max_ctrls=4 if cat == "hair" else 5)
+                if c_idx in slave_matches:
+                    m = slave_matches[c_idx]
+                    m_idx_to_slave_drv: Dict[int, str] = {}
+                    prev_s_drv: Optional[str] = None
+                    for mk_pos, m_j_idx in enumerate(m["ctrl_indices"]):
+                        s_off = _mk_grp(sanitize_maya_name(f"{prefix}_slvOFF_{e_idx:02d}_{c_idx:02d}_{mk_pos:02d}"), prev_s_drv or slaves_grp)
+                        cmds.xform(s_off, ws=True, matrix=cmds.xform(m["fk_offs"][mk_pos], q=True, ws=True, matrix=True))
+                        s_sdk = _mk_grp(sanitize_maya_name(f"{prefix}_slvSDK_{e_idx:02d}_{c_idx:02d}_{mk_pos:02d}"), s_off)
+                        s_drv = _mk_grp(sanitize_maya_name(f"{prefix}_slvDRV_{e_idx:02d}_{c_idx:02d}_{mk_pos:02d}"), s_sdk)
+                        if prev_s_drv is None:
+                            j_parents = cmds.listRelatives(joints[0], parent=True, fullPath=True)
+                            if j_parents and cmds.objExists(j_parents[0]):
+                                pc_s = cmds.parentConstraint(j_parents[0], s_off, name=sanitize_maya_name(f"{prefix}_slvRootPC_{e_idx:02d}_{c_idx:02d}"), maintainOffset=True)[0]
+                                cmds.setAttr(f"{pc_s}.interpType", 2)
+                        cmds.connectAttr(f"{m['fk_sdks'][mk_pos]}.translate", f"{s_sdk}.translate", force=True)
+                        cmds.connectAttr(f"{m['fk_sdks'][mk_pos]}.rotate", f"{s_sdk}.rotate", force=True)
+                        cmds.connectAttr(f"{m['fk_ctrls'][mk_pos]}.translate", f"{s_drv}.translate", force=True)
+                        cmds.connectAttr(f"{m['fk_ctrls'][mk_pos]}.rotate", f"{s_drv}.rotate", force=True)
+                        m_idx_to_slave_drv[m_j_idx] = s_drv
+                        prev_s_drv = s_drv
+
+                    m_pos_list = m["positions"]
+                    m_cidxs = m["ctrl_indices"]
+                    for s_i, real_j in enumerate(joints):
+                        if _has_any_constraint(real_j):
+                            continue
+                        sp = positions[s_i]
+                        m_idx = min(range(len(m_pos_list)), key=lambda k: math.dist(sp, m_pos_list[k]))
+                        if m_idx in m_idx_to_slave_drv:
+                            drv = m_idx_to_slave_drv[m_idx]
+                        else:
+                            prev_ci = max((ci for ci in m_cidxs if ci < m_idx), default=m_cidxs[0])
+                            next_cands = [ci for ci in m_cidxs if ci > m_idx]
+                            if next_cands:
+                                next_ci = min(next_cands)
+                                alpha = (m_idx - prev_ci) / float(next_ci - prev_ci)
+                                s_ig = _mk_grp(sanitize_maya_name(f"{prefix}_slvInterp_{e_idx:02d}_{c_idx:02d}_{s_i:02d}"), m_idx_to_slave_drv[prev_ci])
+                                cmds.xform(s_ig, ws=True, translation=sp)
+                                sp_p = _mk_grp(sanitize_maya_name(f"{prefix}_slvIPrev_{e_idx:02d}_{c_idx:02d}_{s_i:02d}"), m_idx_to_slave_drv[prev_ci])
+                                cmds.xform(sp_p, ws=True, translation=sp)
+                                sp_n = _mk_grp(sanitize_maya_name(f"{prefix}_slvINext_{e_idx:02d}_{c_idx:02d}_{s_i:02d}"), m_idx_to_slave_drv[next_ci])
+                                cmds.xform(sp_n, ws=True, translation=sp)
+                                ptc_s = cmds.pointConstraint(sp_p, sp_n, s_ig, maintainOffset=False)[0]
+                                pwa_s = cmds.pointConstraint(ptc_s, q=True, weightAliasList=True) or []
+                                if len(pwa_s) >= 2:
+                                    cmds.setAttr(f"{ptc_s}.{pwa_s[0]}", 1.0 - alpha)
+                                    cmds.setAttr(f"{ptc_s}.{pwa_s[1]}", alpha)
+                                oc_s = cmds.orientConstraint(m_idx_to_slave_drv[prev_ci], m_idx_to_slave_drv[next_ci], s_ig, maintainOffset=True)[0]
+                                cmds.setAttr(f"{oc_s}.interpType", 2)
+                                wa_s = cmds.orientConstraint(oc_s, q=True, weightAliasList=True) or []
+                                if len(wa_s) >= 2:
+                                    cmds.setAttr(f"{oc_s}.{wa_s[0]}", 1.0 - alpha)
+                                    cmds.setAttr(f"{oc_s}.{wa_s[1]}", alpha)
+                                drv = s_ig
+                            else:
+                                drv = m_idx_to_slave_drv[prev_ci]
+                        pc_slv = cmds.parentConstraint(drv, real_j, name=sanitize_maya_name(f"{prefix}_slvPC_{e_idx:02d}_{c_idx:02d}_{s_i:02d}"), maintainOffset=True)[0]
+                        cmds.setAttr(f"{pc_slv}.interpType", 2)
+                    continue
+
+                if chain_span < 10.0 * hs:
+                    adaptive_max = 2
+                elif chain_span < 22.0 * hs:
+                    adaptive_max = 3
+                elif chain_span < 38.0 * hs:
+                    adaptive_max = 4
+                else:
+                    adaptive_max = 5
+                if cat == "hair":
+                    adaptive_max = min(4, adaptive_max)
+                ctrl_indices = _choose_control_indices(n_jnts, max_ctrls=adaptive_max)
                 idx_to_fk_ctrl: Dict[int, str] = {}
+                fk_offs: List[str] = []
                 fk_ctrls: List[str] = []
                 fk_sdks: List[str] = []
                 prev_ctrl_full: Optional[str] = None
                 root_fk_ctrl: Optional[str] = None
 
-                # Sleek compact rings for short front/side bangs & small accessory ribbons!
+                max_vcnt = max((joint_stats.get(j, {}).get("vert_count", 0) for j in joints), default=0)
+                is_voluminous_hair = (cat == "hair" and chain_span >= 12.0 * hs and max_vcnt >= 500)
+                ring_lw = 2.0 if is_voluminous_hair else 1.6
                 if cat == "hair":
-                    base_radius = 1.25 * hs if chain_span < 8.5 * hs else 1.95 * hs
+                    base_radius = 1.35 * hs if chain_span < 8.5 * hs else 2.1 * hs
                 elif cat == "accessory":
                     base_radius = 1.95 * hs if chain_span < 8.5 * hs else 2.85 * hs
                 else:
@@ -642,22 +1080,33 @@ def build_secondary_and_physics_rig(
 
                 for ci_pos, j_idx in enumerate(ctrl_indices):
                     jnt = joints[j_idx]
-                    jnt_short = jnt.split("|")[-1]
+                    jnt_short = readable_ascii_name(jnt.split("|")[-1], f"j{j_idx:02d}")
                     cname = sanitize_maya_name(f"{prefix}_FK_{e_idx:02d}_{c_idx:02d}_{ci_pos:02d}_{jnt_short}")
 
                     if n_jnts == 1:
-                        j_pars = cmds.listRelatives(jnt, parent=True, fullPath=True) or []
-                        w_norm = _norm_vec(_wpos(j_pars[0]), positions[0]) if j_pars else (0.0, -1.0, 0.0)
+                        tip_hint = chain_tip_hints.get(c_idx)
+                        if tip_hint is not None and math.dist(positions[0], tip_hint) > 1e-3:
+                            w_norm = _norm_vec(positions[0], tip_hint)
+                        else:
+                            j_pars = cmds.listRelatives(jnt, parent=True, fullPath=True) or []
+                            w_norm = _norm_vec(_wpos(j_pars[0]), positions[0]) if j_pars else (0.0, -1.0, 0.0)
                     elif j_idx < n_jnts - 1:
                         w_norm = _norm_vec(positions[j_idx], positions[j_idx + 1])
                     else:
                         w_norm = _norm_vec(positions[j_idx - 1], positions[j_idx])
 
                     t = ci_pos / max(1, len(ctrl_indices) - 1)
-                    rad = base_radius * (1.0 - 0.36 * t)
+                    if is_voluminous_hair:
+                        loc_r = float(joint_stats.get(jnt, {}).get("local_r", 5.0 * hs))
+                        rad = max(3.6 * hs, min(6.2 * hs, loc_r * 0.78)) * (1.0 - 0.18 * t)
+                    else:
+                        rad = base_radius * (1.0 - 0.30 * t)
                     parent_target = prev_ctrl_full if prev_ctrl_full else entry_grp
 
-                    off, sdk, fk_ctrl = _create_oriented_ring(cname, rad, w_norm, jnt, parent_target, color_idx, ref_center=head_ref)
+                    ring_ref = head_ref if cat == "hair" else (0.0, positions[j_idx][1], pelvis_z)
+                    off, sdk, fk_ctrl = _create_oriented_ring(
+                        cname, rad, w_norm, jnt, parent_target, color_idx, ref_center=ring_ref, line_width=ring_lw
+                    )
 
                     if prev_ctrl_full is None:
                         j_parents = cmds.listRelatives(jnt, parent=True, fullPath=True)
@@ -668,9 +1117,23 @@ def build_secondary_and_physics_rig(
                         root_fk_ctrl = fk_ctrl
 
                     idx_to_fk_ctrl[j_idx] = fk_ctrl
+                    fk_offs.append(off)
                     fk_ctrls.append(fk_ctrl)
                     fk_sdks.append(sdk)
                     prev_ctrl_full = fk_ctrl
+
+                if root_fk_ctrl and fk_sdks:
+                    cmds.addAttr(
+                        root_fk_ctrl,
+                        longName="OutPush",
+                        niceName="径向外推",
+                        attributeType="double",
+                        min=-10.0,
+                        max=15.0,
+                        defaultValue=0.0,
+                        keyable=True,
+                    )
+                    cmds.connectAttr(f"{root_fk_ctrl}.OutPush", f"{fk_sdks[0]}.translateZ", force=True)
 
                 if root_fk_ctrl and len(fk_sdks) >= 2:
                     for axis in ("X", "Y", "Z"):
@@ -689,12 +1152,37 @@ def build_secondary_and_physics_rig(
                         per_joint_fk_driver.append(idx_to_fk_ctrl[j_idx])
                     else:
                         prev_ci = max(ci for ci in ctrl_indices if ci < j_idx)
-                        per_joint_fk_driver.append(idx_to_fk_ctrl[prev_ci])
+                        next_cands = [ci for ci in ctrl_indices if ci > j_idx]
+                        if next_cands:
+                            next_ci = min(next_cands)
+                            alpha = (j_idx - prev_ci) / float(next_ci - prev_ci)
+                            interp_grp = _mk_grp(sanitize_maya_name(f"{prefix}_fkInterp_{e_idx:02d}_{c_idx:02d}_{j_idx:02d}"), idx_to_fk_ctrl[prev_ci])
+                            cmds.xform(interp_grp, ws=True, translation=positions[j_idx])
+                            s_prev = _mk_grp(sanitize_maya_name(f"{prefix}_fkIPrev_{e_idx:02d}_{c_idx:02d}_{j_idx:02d}"), idx_to_fk_ctrl[prev_ci])
+                            cmds.xform(s_prev, ws=True, translation=positions[j_idx])
+                            s_next = _mk_grp(sanitize_maya_name(f"{prefix}_fkINext_{e_idx:02d}_{c_idx:02d}_{j_idx:02d}"), idx_to_fk_ctrl[next_ci])
+                            cmds.xform(s_next, ws=True, translation=positions[j_idx])
+                            ptc_i = cmds.pointConstraint(s_prev, s_next, interp_grp, maintainOffset=False)[0]
+                            pwa_i = cmds.pointConstraint(ptc_i, q=True, weightAliasList=True) or []
+                            if len(pwa_i) >= 2:
+                                cmds.setAttr(f"{ptc_i}.{pwa_i[0]}", 1.0 - alpha)
+                                cmds.setAttr(f"{ptc_i}.{pwa_i[1]}", alpha)
+                            oc_i = cmds.orientConstraint(idx_to_fk_ctrl[prev_ci], idx_to_fk_ctrl[next_ci], interp_grp, maintainOffset=True)[0]
+                            cmds.setAttr(f"{oc_i}.interpType", 2)
+                            wa_i = cmds.orientConstraint(oc_i, q=True, weightAliasList=True) or []
+                            if len(wa_i) >= 2:
+                                cmds.setAttr(f"{oc_i}.{wa_i[0]}", 1.0 - alpha)
+                                cmds.setAttr(f"{oc_i}.{wa_i[1]}", alpha)
+                            per_joint_fk_driver.append(interp_grp)
+                        else:
+                            per_joint_fk_driver.append(idx_to_fk_ctrl[prev_ci])
 
-                # Flip-proof Aim-On-Curve nHair helper (ONLY for clothes & accessory!)
+                # Flip-proof Aim-On-Curve nHair helper (ONLY for clothes & accessory, never nested under another dyn joint!)
                 dyn_drivers: List[str] = []
                 out_crv_tr = None
-                if do_entry_phys and local_dyn_md is not None and local_dyn_rev is not None and n_jnts >= 2:
+                j_par = (cmds.listRelatives(joints[0], parent=True, fullPath=True) or [None])[0]
+                parent_is_dyn = bool(j_par and j_par in all_dyn_joints)
+                if do_entry_phys and local_dyn_md is not None and local_dyn_rev is not None and n_jnts >= 2 and not parent_is_dyn:
                     total_len = sum(math.dist(positions[k], positions[k + 1]) for k in range(n_jnts - 1))
                     if total_len >= min_dyn_len:
                         stable_ref = _find_stable_ancestor(joints[0], all_dyn_joints, curves_grp)
@@ -718,15 +1206,35 @@ def build_secondary_and_physics_rig(
                     pending_dyn_bindings.append((e_idx, c_idx, per_joint_fk_driver, dyn_drivers, joints, local_dyn_rev, local_dyn_md, out_crv_tr))
                 else:
                     for j_i, (fk_drv, real_j) in enumerate(zip(per_joint_fk_driver, joints)):
-                        oc_name = sanitize_maya_name(f"{prefix}_fkOC_{e_idx:02d}_{c_idx:02d}_{j_i:02d}")
-                        oc = cmds.orientConstraint(fk_drv, real_j, name=oc_name, maintainOffset=True)[0]
-                        cmds.setAttr(f"{oc}.interpType", 2)
+                        if (
+                            cmds.listConnections(real_j, s=True, d=False, type="orientConstraint")
+                            or cmds.listConnections(real_j, s=True, d=False, type="parentConstraint")
+                        ):
+                            continue
+                        pc_name = sanitize_maya_name(f"{prefix}_fkPC_{e_idx:02d}_{c_idx:02d}_{j_i:02d}")
+                        pc_j = cmds.parentConstraint(fk_drv, real_j, name=pc_name, maintainOffset=True)[0]
+                        cmds.setAttr(f"{pc_j}.interpType", 2)
 
                 if secondary_fk_layer and cmds.objExists(secondary_fk_layer):
                     try:
                         cmds.editDisplayLayerMembers(secondary_fk_layer, fk_ctrls, noRecurse=True)
                     except Exception:
                         pass
+
+                if cat in ("hair", "accessory") and n_jnts >= 2:
+                    m_slots = set().union(*(joint_to_slots.get(j, ()) for j in joints))
+                    if not m_slots and slot_idx >= 0:
+                        m_slots = {slot_idx}
+                    built_master_chains.append({
+                        "slots": m_slots,
+                        "root_pos": positions[0],
+                        "dir": _norm_vec(positions[0], positions[-1]),
+                        "ctrl_indices": ctrl_indices,
+                        "fk_offs": fk_offs,
+                        "fk_sdks": fk_sdks,
+                        "fk_ctrls": fk_ctrls,
+                        "positions": positions,
+                    })
 
                 fk_chain_records.append({
                     "name": f"{entry_label}_{c_idx:02d}" if len(valid_chains) > 1 else entry_label,
@@ -737,14 +1245,46 @@ def build_secondary_and_physics_rig(
                 })
         return e_counter
 
-    next_e_idx = _process_entry_list(entries, 0)
+    dedicated_roots: Set[str] = set()
+    for e in entries:
+        c_list = e.get("chains", [])
+        if len(c_list) <= 2:
+            for cids in c_list:
+                if cids and cids[0] in bone_id_to_node:
+                    dedicated_roots.add(bone_id_to_node[cids[0]])
 
-    # Pass 2: Auto-discover ALL remaining skinned front/side hair bangs & accessory ribbons without DynamicBone!
-    auto_entries = _discover_unvisited_hair_acc_entries(skinned_joints, visited_joints)
+    def _entry_sort_key(e: dict) -> tuple:
+        c_list = e.get("chains", [])
+        rname = str(e.get("rootBoneName") or e.get("name") or "")
+        e_jnts = [bone_id_to_node[bid] for cids in c_list for bid in cids if bid in bone_id_to_node]
+        c = _resolve_chain_true_category(e_jnts, joint_stats, rname, str(e.get("category", "clothes")))
+        cat_pri = 0 if c == "hair" else (1 if c == "clothes" else (2 if c == "accessory" else 3))
+        is_mega = 0
+        if len(c_list) >= 3:
+            hits = sum(
+                1 for cids in c_list
+                if len(cids) >= 2 and bone_id_to_node.get(cids[1]) in dedicated_roots
+            )
+            if hits >= max(2, len(c_list) // 2):
+                is_mega = 1
+        max_v = 0
+        max_l = 0
+        for cids in c_list:
+            max_l = max(max_l, len(cids))
+            for bid in cids:
+                jn = bone_id_to_node.get(bid)
+                if jn:
+                    max_v = max(max_v, int(joint_stats.get(jn, {}).get("vert_count", 0)))
+        return (cat_pri, is_mega, -max_v, -max_l)
+
+    sorted_entries = sorted(entries, key=_entry_sort_key)
+    next_e_idx = _process_entry_list(sorted_entries, 0)
+
+    # Pass 2: Topology- & skinning-driven discovery across ALL remaining hair/clothes/accessory chains
+    auto_entries = _discover_unvisited_secondary_entries(skinned_joints, visited_joints, joint_stats)
     if auto_entries:
-        # Pre-add any auto-discovered accessory dynamic candidates to all_dyn_joints before wiring
         for _ae in auto_entries:
-            if _ae.get("category") == "accessory":
+            if _ae.get("category") in ("clothes", "accessory"):
                 for _jc in _ae.get("joint_chains", []):
                     if len(_jc) >= 2:
                         for _jn in _jc:
@@ -768,6 +1308,11 @@ def build_secondary_and_physics_rig(
 
         for (e_idx, c_idx, fk_drivers, dyn_drvs, real_jnts, rev_node, eff_md, _) in pending_dyn_bindings:
             for j_i, (fk_drv, dyn_d, real_j) in enumerate(zip(fk_drivers, dyn_drvs, real_jnts)):
+                if (
+                    cmds.listConnections(real_j, s=True, d=False, type="orientConstraint")
+                    or cmds.listConnections(real_j, s=True, d=False, type="parentConstraint")
+                ):
+                    continue
                 real_pos = _wpos(real_j)
                 real_rot = _wrot(real_j)
 
@@ -779,16 +1324,19 @@ def build_secondary_and_physics_rig(
                 cmds.xform(dyn_match, ws=True, translation=real_pos)
                 cmds.xform(dyn_match, ws=True, rotation=real_rot)
 
-                oc_name = sanitize_maya_name(f"{prefix}_dynOC_{e_idx:02d}_{c_idx:02d}_{j_i:02d}")
-                oc = cmds.orientConstraint(fk_match, dyn_match, real_j, name=oc_name, maintainOffset=False)[0]
-                oc_full = cmds.ls(oc, long=True)[0]
-                cmds.setAttr(f"{oc_full}.interpType", 2)
-                w_attrs = cmds.orientConstraint(oc_full, q=True, weightAliasList=True)
-                cmds.connectAttr(f"{rev_node}.outputX", f"{oc_full}.{w_attrs[0]}", force=True)
-                cmds.connectAttr(f"{eff_md}.outputX", f"{oc_full}.{w_attrs[1]}", force=True)
+                pc_name = sanitize_maya_name(f"{prefix}_dynPC_{e_idx:02d}_{c_idx:02d}_{j_i:02d}")
+                pc = cmds.parentConstraint(fk_match, dyn_match, real_j, name=pc_name, maintainOffset=False)[0]
+                pc_full = cmds.ls(pc, long=True)[0]
+                cmds.setAttr(f"{pc_full}.interpType", 2)
+                w_attrs = cmds.parentConstraint(pc_full, q=True, weightAliasList=True)
+                cmds.connectAttr(f"{rev_node}.outputX", f"{pc_full}.{w_attrs[0]}", force=True)
+                cmds.connectAttr(f"{eff_md}.outputX", f"{pc_full}.{w_attrs[1]}", force=True)
 
         # Now hook nucleus.enable -> CTRL_Physics.PhysicsEnable (defaults to False = pure T-Pose!)
         cmds.connectAttr(f"{ctrl}.PhysicsEnable", f"{nucleus}.enable", force=True)
+
+        # Dual-group nRigid capsule colliders (TorsoLegs + HeadShoulders)
+        _build_dual_nrigid_colliders(prefix, bone_name_to_node or {}, nucleus, phys_grp, ctrl, hs)
 
     print(
         f"[KK_Maya] Secondary FK & Flip-Proof Physics v3.2: "
@@ -804,35 +1352,88 @@ def _build_dedicated_bust_controls(
     parent_grp: str,
     secondary_fk_layer: Optional[str],
     fk_chain_records: List[dict],
+    ctrl: Optional[str] = None,
+    hs: float = 1.0,
+    physics_data: Optional[dict] = None,
+    geo_pts: Optional[List[Tuple[float, float, float]]] = None,
 ) -> None:
-    """Create 2 sleek commercial Bust L/R secondary controls (never nHair, never buried)."""
-    for side, col in (("L", 9), ("R", 9)):
-        j_bust = None
-        for cand in (f"cf_j_bust01_{side}", f"cf_d_bust01_{side}"):
+    """Create sleek commercial Bust (L/R, +bust02/03) & Butt (L/R) secondary controls with T/R/S + optional Jiggle."""
+    from .rig_sizing import measure_local_radius
+    bust_soft = float((physics_data or {}).get("bustSoftness", 0.5))
+    bust_wt = float((physics_data or {}).get("bustWeight", 0.5))
+
+    specs = [
+        ("Bust", ("cf_j_bust01_L", "cf_d_bust01_L"), "L", (0, 0, 1), 6.5 * hs, 4.2 * hs, 9, True, "BustJiggle"),
+        ("Bust", ("cf_j_bust01_R", "cf_d_bust01_R"), "R", (0, 0, 1), 6.5 * hs, 4.2 * hs, 9, True, "BustJiggle"),
+        ("Bust02", ("cf_j_bust02_L",), "L", (0, 0, 1), 4.5 * hs, 3.0 * hs, 9, False, ""),
+        ("Bust02", ("cf_j_bust02_R",), "R", (0, 0, 1), 4.5 * hs, 3.0 * hs, 9, False, ""),
+        ("Bust03", ("cf_j_bust03_L",), "L", (0, 0, 1), 3.0 * hs, 2.0 * hs, 9, False, ""),
+        ("Bust03", ("cf_j_bust03_R",), "R", (0, 0, 1), 3.0 * hs, 2.0 * hs, 9, False, ""),
+        ("Butt", ("cf_j_siri_L", "cm_j_siri_L"), "L", (0, 0, 1), -6.0 * hs, 5.2 * hs, 13, True, "ButtJiggle"),
+        ("Butt", ("cf_j_siri_R", "cm_j_siri_R"), "R", (0, 0, 1), -6.0 * hs, 5.2 * hs, 13, True, "ButtJiggle"),
+    ]
+    for kind, cands, side, norm, z_off, base_rad, col, use_jiggle, jiggle_attr in specs:
+        j_tgt = None
+        for cand in cands:
             if cand in bmap and cmds.objExists(bmap[cand]):
-                j_bust = bmap[cand]
+                j_tgt = bmap[cand]
                 break
-        if not j_bust:
+        if not j_tgt:
             continue
-        p = _wpos(j_bust)
-        cname = sanitize_maya_name(f"{prefix}_CTRL_Bust_{side}")
+        p = _wpos(j_tgt)
+        rad = measure_local_radius(geo_pts, p, axis="z", margin=1.2 * hs, fallback=base_rad) if geo_pts else base_rad
+        rad = max(1.5 * hs, min(base_rad * 1.4, rad))
+        cname = sanitize_maya_name(f"{prefix}_CTRL_{kind}_{side}")
         off = _mk_grp(f"{cname}_OFF", parent_grp)
         cmds.xform(off, ws=True, translation=p)
-        cmds.xform(off, ws=True, rotation=_wrot(j_bust))
+        cmds.xform(off, ws=True, rotation=_wrot(j_tgt))
+        if side == "R":
+            cmds.rotate(180.0, 0.0, 0.0, off, r=True, os=True)
 
-        circ = cmds.circle(normal=(0, 0, 1), radius=4.2, ch=False, name=cname)[0]
+        jiggle_sdk = _mk_grp(f"{cname}_JiggleSDK", off)
+        circ = cmds.circle(normal=norm, radius=rad, ch=False, name=cname)[0]
         _set_curve_style(circ, col, line_width=1.8, on_top=True)
-        cmds.xform(circ, ws=True, translation=(p[0], p[1], p[2] + 6.5))
-        circ = cmds.ls(cmds.parent(circ, off)[0], long=True)[0]
+        cmds.xform(circ, ws=True, translation=(p[0], p[1], p[2] + z_off))
+        circ = cmds.ls(cmds.parent(circ, jiggle_sdk)[0], long=True)[0]
         cmds.makeIdentity(circ, apply=True, translate=True, rotate=True, scale=True)
         cmds.xform(circ, ws=True, pivots=p)
 
-        j_parents = cmds.listRelatives(j_bust, parent=True, fullPath=True)
-        if j_parents and cmds.objExists(j_parents[0]):
-            pc = cmds.parentConstraint(j_parents[0], off, name=sanitize_maya_name(f"{prefix}_bustPC_{side}"), maintainOffset=True)[0]
+        j_parents = cmds.listRelatives(j_tgt, parent=True, fullPath=True)
+        j_parent = j_parents[0] if (j_parents and cmds.objExists(j_parents[0])) else None
+        if j_parent:
+            pc = cmds.parentConstraint(j_parent, off, name=sanitize_maya_name(f"{prefix}_{kind.lower()}PC_{side}"), maintainOffset=True)[0]
             cmds.setAttr(f"{pc}.interpType", 2)
-        oc = cmds.orientConstraint(circ, j_bust, name=sanitize_maya_name(f"{prefix}_bustOC_{side}"), maintainOffset=True)[0]
-        cmds.setAttr(f"{oc}.interpType", 2)
+        drv_src = circ
+        if side == "R":
+            drv_src = _mk_grp(f"{cname}_Drv", circ)
+            cmds.xform(drv_src, ws=True, translation=p)
+            cmds.xform(drv_src, ws=True, rotation=_wrot(j_tgt))
+        pc_drv = cmds.parentConstraint(drv_src, j_tgt, name=sanitize_maya_name(f"{prefix}_{kind.lower()}DrvPC_{side}"), maintainOffset=True)[0]
+        cmds.setAttr(f"{pc_drv}.interpType", 2)
+        cmds.scaleConstraint(drv_src, j_tgt, name=sanitize_maya_name(f"{prefix}_{kind.lower()}DrvSC_{side}"), maintainOffset=True)
+
+        if use_jiggle and jiggle_attr and ctrl and cmds.objExists(ctrl) and cmds.attributeQuery(jiggle_attr, node=ctrl, exists=True) and j_parent:
+            try:
+                pl = cmds.polyPlane(w=0.5, h=0.5, sx=1, sy=1, ch=False, name=sanitize_maya_name(f"{prefix}_{kind}_{side}_jiggleProxy"))[0]
+                pl = cmds.ls(cmds.parent(pl, j_parent)[0], long=True)[0]
+                cmds.xform(pl, ws=True, translation=p)
+                cmds.setAttr(f"{pl}.visibility", 0)
+                jg = cmds.deformer(pl, type="jiggle", name=sanitize_maya_name(f"{prefix}_{kind}_{side}_jiggle"))[0]
+                cmds.setAttr(f"{jg}.stiffness", max(0.15, 0.85 - 0.60 * bust_soft))
+                cmds.setAttr(f"{jg}.damping", max(0.15, 0.70 - 0.45 * bust_soft))
+                cmds.setAttr(f"{jg}.weight", max(0.3, min(1.5, 0.5 + bust_wt)))
+                cmds.connectAttr(f"{ctrl}.{jiggle_attr}", f"{jg}.jiggleWeight", force=True)
+                loc_j = _mk_grp(sanitize_maya_name(f"{prefix}_{kind}_{side}_jiggleLoc"), off)
+                cmds.select(f"{pl}.vtx[0]", loc_j, replace=True)
+                cmds.pointOnPolyConstraint(pl, loc_j, maintainOffset=False)
+                pma_d = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_{kind}_{side}_jiggleDelta"))
+                cmds.setAttr(f"{pma_d}.operation", 2)
+                cmds.connectAttr(f"{loc_j}.translate", f"{pma_d}.input3D[0]", force=True)
+                rest_loc = cmds.getAttr(f"{loc_j}.translate")[0]
+                cmds.setAttr(f"{pma_d}.input3D[1]", rest_loc[0], rest_loc[1], rest_loc[2], type="double3")
+                cmds.connectAttr(f"{pma_d}.output3D", f"{jiggle_sdk}.translate", force=True)
+            except Exception:
+                pass
 
         if secondary_fk_layer and cmds.objExists(secondary_fk_layer):
             try:
@@ -840,7 +1441,7 @@ def _build_dedicated_bust_controls(
             except Exception:
                 pass
         fk_chain_records.append({
-            "name": f"Bust_{side}",
+            "name": f"{kind}_{side}",
             "category": "bust",
             "slotIndex": -1,
             "ctrls": [circ],
@@ -978,3 +1579,143 @@ def _build_flipproof_aim_chain(
 def build_physics_rig(*args, **kwargs):
     ctrl, _ = build_secondary_and_physics_rig(*args, **kwargs)
     return ctrl
+
+
+def _build_dual_nrigid_colliders(
+    prefix: str,
+    bmap: Dict[str, str],
+    nucleus: str,
+    phys_grp: str,
+    ctrl: str,
+    hs: float,
+) -> None:
+    """Create dual-group nRigid capsule colliders (TorsoLegs + HeadShoulders)."""
+    groups = [
+        ("TorsoLegs", "CollideTorsoLegs", [
+            ("cf_j_hips", 9.5 * hs, 14.0 * hs),
+            ("cf_j_spine01", 9.0 * hs, 14.0 * hs),
+            ("cf_j_spine03", 10.0 * hs, 16.0 * hs),
+            ("cf_j_thigh00_L", 6.2 * hs, 24.0 * hs),
+            ("cf_j_thigh00_R", 6.2 * hs, 24.0 * hs),
+            ("cf_j_leg01_L", 4.8 * hs, 24.0 * hs),
+            ("cf_j_leg01_R", 4.8 * hs, 24.0 * hs),
+        ]),
+        ("HeadShoulders", "CollideHeadShoulders", [
+            ("cf_j_head", 9.5 * hs, 16.0 * hs),
+            ("cf_j_neck", 4.2 * hs, 8.0 * hs),
+            ("cf_j_shoulder_L", 4.8 * hs, 10.0 * hs),
+            ("cf_j_shoulder_R", 4.8 * hs, 10.0 * hs),
+            ("cf_j_arm00_L", 3.8 * hs, 18.0 * hs),
+            ("cf_j_arm00_R", 3.8 * hs, 18.0 * hs),
+        ]),
+    ]
+    passive_slot = 0
+    for gname, attr_name, specs in groups:
+        cgrp = _mk_grp(sanitize_maya_name(f"{prefix}_Collide_{gname}_GRP"), phys_grp)
+        cmds.connectAttr(f"{ctrl}.ShowColliders", f"{cgrp}.visibility", force=True)
+        for jname, rad, h in specs:
+            j = bmap.get(jname) or bmap.get(jname.replace("cf_", "cm_"))
+            if not j or not cmds.objExists(j):
+                continue
+            try:
+                cyl = cmds.polyCylinder(r=rad, h=h, sx=8, sy=1, sz=1, ch=False, name=sanitize_maya_name(f"{prefix}_col_{jname}"))[0]
+                cyl = cmds.ls(cmds.parent(cyl, cgrp)[0], long=True)[0]
+                cmds.xform(cyl, ws=True, translation=_wpos(j))
+                cmds.parentConstraint(j, cyl, maintainOffset=True)
+                cyl_shp = (cmds.listRelatives(cyl, shapes=True, type="mesh", fullPath=True) or [None])[0]
+                if not cyl_shp:
+                    continue
+                nrig_shp = cmds.createNode("nRigid", name=sanitize_maya_name(f"{prefix}_nRigid_{jname}Shape"))
+                nrig_tr = cmds.listRelatives(nrig_shp, parent=True, fullPath=True)[0]
+                nrig_tr = cmds.rename(nrig_tr, sanitize_maya_name(f"{prefix}_nRigid_{jname}"))
+                nrig_tr = cmds.ls(cmds.parent(nrig_tr, cgrp)[0], long=True)[0]
+                nrig_shp = cmds.listRelatives(nrig_tr, shapes=True, fullPath=True)[0]
+                cmds.connectAttr(f"{cyl_shp}.worldMesh[0]", f"{nrig_shp}.inputMesh", force=True)
+                cmds.connectAttr("time1.outTime", f"{nrig_shp}.currentTime", force=True)
+                cmds.connectAttr(f"{nucleus}.startFrame", f"{nrig_shp}.startFrame", force=True)
+                cmds.connectAttr(f"{nrig_shp}.currentState", f"{nucleus}.inputPassive[{passive_slot}]", force=True)
+                cmds.connectAttr(f"{nrig_shp}.startState", f"{nucleus}.inputPassiveStart[{passive_slot}]", force=True)
+                cmds.connectAttr(f"{ctrl}.{attr_name}", f"{nrig_shp}.collide", force=True)
+                passive_slot += 1
+            except Exception:
+                pass
+
+
+def add_contact_squash_deformer(target_mesh: str, name: str, pos: Tuple[float, float, float], radius: float = 6.0) -> Optional[str]:
+    """Create an optional lightweight sculpt contact-squash deformer at pos."""
+    if not target_mesh or not cmds.objExists(target_mesh):
+        return None
+    try:
+        res = cmds.sculpt(target_mesh, mode="stretch", insideMode="even", name=sanitize_maya_name(name))
+        if res and len(res) >= 2:
+            cmds.xform(res[1], ws=True, translation=pos)
+            cmds.setAttr(f"{res[0]}.maximumDisplacement", radius)
+            return res[1]
+    except Exception:
+        pass
+    return None
+
+
+def _find_driven_joint_for_fk_ctrl(fc: str) -> Optional[str]:
+    """Trace fk_ctrl -> fkM child -> downstream parentConstraint/orientConstraint -> driven joint."""
+    fkms = [c for c in (cmds.listRelatives(fc, children=True, type="transform", fullPath=True) or []) if "_fkM_" in c]
+    srcs = fkms + [fc]
+    for s in srcs:
+        for ctype in ("parentConstraint", "orientConstraint"):
+            cons = cmds.listConnections(s, s=False, d=True, type=ctype) or []
+            for cn in cons:
+                jnts = cmds.listConnections(cn, s=False, d=True, type="joint") or []
+                if jnts:
+                    return jnts[0]
+    return None
+
+
+def bake_physics_to_fk(phys_ctrl: str, start_frame: float, end_frame: float) -> int:
+    """Cycle-free two-pass bake of nHair/physics-driven secondary FK controls to keyframes."""
+    if not phys_ctrl or not cmds.objExists(phys_ctrl):
+        return 0
+    prefix = phys_ctrl.split("|")[-1].replace("_CTRL_Physics", "")
+    fk_grp = f"{prefix}_SecondaryFK_GRP"
+    if not cmds.objExists(fk_grp):
+        return 0
+    shps = cmds.listRelatives(fk_grp, allDescendents=True, type="nurbsCurve", fullPath=True) or []
+    fk_ctrls = sorted(
+        list(dict.fromkeys(
+            cmds.listRelatives(s, parent=True, fullPath=True)[0]
+            for s in shps if cmds.listRelatives(s, parent=True, fullPath=True)
+        )),
+        key=lambda p: p.count("|"),
+    )
+    if not fk_ctrls:
+        return 0
+    locs: List[str] = []
+    temp_cons: List[str] = []
+    pairs: List[Tuple[str, str]] = []
+    try:
+        for idx, fc in enumerate(fk_ctrls):
+            real_j = _find_driven_joint_for_fk_ctrl(fc)
+            if not real_j:
+                continue
+            loc = cmds.spaceLocator(name=f"__kk_bake_loc_{idx}__")[0]
+            cmds.xform(loc, ws=True, matrix=cmds.xform(fc, q=True, ws=True, matrix=True))
+            locs.append(loc)
+            pairs.append((fc, loc))
+            pc = cmds.parentConstraint(real_j, loc, maintainOffset=True)[0]
+            temp_cons.append(pc)
+        if not locs:
+            return 0
+        cmds.bakeResults(locs, simulation=True, time=(float(start_frame), float(end_frame)), sampleBy=1.0)
+        cmds.delete(temp_cons)
+        temp_cons.clear()
+        if cmds.attributeQuery("PhysicsEnable", node=phys_ctrl, exists=True):
+            cmds.setAttr(f"{phys_ctrl}.PhysicsEnable", 0)
+        for fc, loc in pairs:
+            oc = cmds.orientConstraint(loc, fc, maintainOffset=False)[0]
+            temp_cons.append(oc)
+        cmds.bakeResults([p[0] for p in pairs], simulation=False, time=(float(start_frame), float(end_frame)), sampleBy=1.0, minimizeRotation=True)
+    finally:
+        if temp_cons:
+            cmds.delete([c for c in temp_cons if cmds.objExists(c)])
+        if locs:
+            cmds.delete([l for l in locs if cmds.objExists(l)])
+    return len(pairs)

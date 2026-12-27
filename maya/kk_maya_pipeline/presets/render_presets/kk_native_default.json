@@ -1,0 +1,84 @@
+{
+  "ok": true,
+  "format": "kk_maya_render_profile_v1",
+  "coordinateSpace": "unity_left_handed_y_up_meters",
+  "isStudio": true,
+  "toon": {
+    "rampId": 0,
+    "rampTexture": "",
+    "rampSamples": [
+      [0.0000, 0.3500, 0.3300, 0.3800],
+      [0.0667, 0.3500, 0.3300, 0.3800],
+      [0.1333, 0.3500, 0.3300, 0.3800],
+      [0.2000, 0.3600, 0.3400, 0.3900],
+      [0.2667, 0.3700, 0.3500, 0.4000],
+      [0.3333, 0.3900, 0.3700, 0.4200],
+      [0.4000, 0.4200, 0.4000, 0.4500],
+      [0.4667, 0.5800, 0.5600, 0.6000],
+      [0.5333, 0.8800, 0.8700, 0.8900],
+      [0.6000, 0.9600, 0.9600, 0.9700],
+      [0.6667, 0.9900, 0.9900, 0.9900],
+      [0.7333, 1.0000, 1.0000, 1.0000],
+      [0.8000, 1.0000, 1.0000, 1.0000],
+      [0.8667, 1.0000, 1.0000, 1.0000],
+      [0.9333, 1.0000, 1.0000, 1.0000],
+      [1.0000, 1.0000, 1.0000, 1.0000]
+    ],
+    "ambientShadow": [0.7600, 0.7200, 0.8000, 1.0000],
+    "ambientShadowG": 0.3500,
+    "shadowDepth": 0.3500,
+    "lineColor": [0.2200, 0.1600, 0.2000, 1.0000],
+    "lineColorG": 0.5500,
+    "lineWidthG": 0.2500,
+    "enableShadow": true,
+    "faceNormal": true,
+    "faceShadow": false
+  },
+  "ambient": {
+    "skyColor": [0.9200, 0.9400, 1.0000],
+    "lightColor": [0.8500, 0.8600, 0.9200],
+    "intensity": 1.0000
+  },
+  "lights": [
+    {
+      "name": "KK_CharaKeyLight",
+      "role": "chara_key",
+      "type": "Directional",
+      "color": [1.0000, 0.9700, 0.9500],
+      "intensity": 1.0000,
+      "wpos": [0.0000, 1.6000, 2.0000],
+      "wrot": [0.0000, 0.0000, 0.0000, 1.0000],
+      "wdir": [-0.3600, -0.3700, 0.8550],
+      "shadows": true,
+      "shadowStrength": 0.6500,
+      "range": 10.0000,
+      "spotAngle": 30.00
+    },
+    {
+      "name": "KK_CharaRimLight",
+      "role": "rim",
+      "type": "Directional",
+      "color": [0.8500, 0.9200, 1.0000],
+      "intensity": 0.4500,
+      "wpos": [0.0000, 1.6000, -2.0000],
+      "wrot": [0.0000, 0.0000, 0.0000, 1.0000],
+      "wdir": [0.5500, -0.2500, -0.7900],
+      "shadows": false,
+      "shadowStrength": 0.5000,
+      "range": 10.0000,
+      "spotAngle": 30.00
+    }
+  ],
+  "post": {
+    "enableBloom": true,
+    "bloomIntensity": 0.3500,
+    "bloomThreshold": 0.8500,
+    "bloomBlur": 0.4000,
+    "aceNo": 0,
+    "aceBlend": 0.0000,
+    "enableAOE": false,
+    "enableVignette": false,
+    "enableFog": false,
+    "fogColor": [0.5000, 0.5000, 0.5000]
+  }
+}

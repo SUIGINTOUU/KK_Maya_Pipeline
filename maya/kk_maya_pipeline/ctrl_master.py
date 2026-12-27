@@ -1,0 +1,490 @@
+"""Overhead Pinyin Master Controller, Breathing Rig, 60fps Proxy Cage, and Asset Publisher."""
+from __future__ import annotations
+
+import os
+from typing import Dict, List, Optional
+
+import maya.cmds as cmds
+
+from .materials import sanitize_maya_name
+from .rig_sizing import (
+    _add_template_label,
+    _add_viewport_nameplate,
+    _set_color,
+    measure_character_metrics,
+    tag_char_display_name,
+)
+
+
+def _connect_vis_safe(src_plug: str, node: Optional[str]) -> bool:
+    if not node or not cmds.objExists(node):
+        return False
+    try:
+        cmds.setAttr(f"{node}.visibility", lock=False)
+        cmds.connectAttr(src_plug, f"{node}.visibility", force=True)
+        return True
+    except Exception:
+        return False
+
+
+def _connect_shapes_vis_safe(src_plug: str, transform_nodes: List[str]) -> int:
+    count = 0
+    for tr in transform_nodes:
+        if not tr or not cmds.objExists(tr):
+            continue
+        for shp in cmds.listRelatives(tr, shapes=True, type="nurbsCurve", fullPath=True) or []:
+            if _connect_vis_safe(src_plug, shp):
+                count += 1
+    return count
+
+
+def build_overhead_master_controller(
+    prefix: str,
+    root_group: str,
+    geo_group: str,
+    skel_group: str,
+    bone_name_to_node: Optional[Dict[str, str]] = None,
+    rig_main: Optional[str] = None,
+    rig_type: str = "",
+    outfit_ctrl: Optional[str] = None,
+    face_ctrl: Optional[str] = None,
+    face_board_off: Optional[str] = None,
+    on_face_grp: Optional[str] = None,
+    intimate_ctrl: Optional[str] = None,
+    physics_ctrl: Optional[str] = None,
+    geo_layers: Optional[List[str]] = None,
+    jnt_layer: Optional[str] = None,
+    char_name: str = "",
+) -> str:
+    """Build Commercial Overhead Master Controller (`*_Touding_Zongkong`) with Chinese niceNames & namespace isolation."""
+    metrics = measure_character_metrics(bone_name_to_node, geo_group)
+    hs = metrics["h_scale"]
+    bmap = bone_name_to_node or {}
+    head_jnt = bmap.get("cf_j_head") or bmap.get("cm_j_head") or bmap.get("Head") or bmap.get("head")
+
+    off_name = sanitize_maya_name(f"{prefix}_Touding_Zongkong_OFF")
+    off = cmds.group(empty=True, name=off_name, parent=root_group)
+    off = f"{root_group}|{off.split('|')[-1]}"
+
+    hover_y = metrics["head_top_y"] + 13.0 * hs
+    hover_x, hover_z = 0.0, 0.0
+    if head_jnt and cmds.objExists(head_jnt):
+        hp = cmds.xform(head_jnt, q=True, ws=True, translation=True)
+        hover_x, hover_z = float(hp[0]), float(hp[2])
+    cmds.xform(off, ws=True, translation=(hover_x, hover_y, hover_z))
+
+    if head_jnt and cmds.objExists(head_jnt):
+        try:
+            cmds.pointConstraint(head_jnt, off, name=sanitize_maya_name(f"{prefix}_toudingPtC"), maintainOffset=True)
+        except Exception:
+            pass
+    if rig_main and cmds.objExists(rig_main):
+        try:
+            oc = cmds.orientConstraint(rig_main, off, name=sanitize_maya_name(f"{prefix}_toudingOrC"), maintainOffset=True)[0]
+            cmds.setAttr(f"{oc}.interpType", 2)
+        except Exception:
+            pass
+
+    ctrl_name = sanitize_maya_name(f"{prefix}_Touding_Zongkong")
+    r_outer = 9.5 * hs
+    r_inner = 4.2 * hs
+    outer_ring = cmds.circle(name=ctrl_name, normal=(0, 1, 0), radius=r_outer, ch=False)[0]
+    star_pts = [
+        (0.0, 0.0, r_outer), (r_inner * 0.45, 0.0, r_inner * 0.45),
+        (r_outer, 0.0, 0.0), (r_inner * 0.45, 0.0, -r_inner * 0.45),
+        (0.0, 0.0, -r_outer), (-r_inner * 0.45, 0.0, -r_inner * 0.45),
+        (-r_outer, 0.0, 0.0), (-r_inner * 0.45, 0.0, r_inner * 0.45),
+        (0.0, 0.0, r_outer),
+    ]
+    star_crv = cmds.curve(degree=1, point=star_pts, name=ctrl_name + "_star")
+    star_shp = cmds.listRelatives(star_crv, shapes=True, fullPath=True)[0]
+    cmds.parent(star_shp, outer_ring, shape=True, relative=True)
+    cmds.delete(star_crv)
+
+    _set_color(outer_ring, 17, line_width=2.4, on_top=True)
+    ctrl = cmds.ls(cmds.parent(outer_ring, off)[0], long=True)[0]
+    cmds.setAttr(f"{ctrl}.translate", 0.0, 0.0, 0.0)
+    cmds.setAttr(f"{ctrl}.rotate", 0.0, 0.0, 0.0)
+    for a in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"):
+        cmds.setAttr(f"{ctrl}.{a}", lock=True, keyable=False, channelBox=False)
+
+    disp_name = char_name or prefix
+    tag_char_display_name(ctrl, disp_name)
+    _add_template_label("TOUDING ZONGKONG", (0.0, 2.2 * hs, 0.0), 0.48 * hs, ctrl, f"{prefix}_toudingLbl")
+    _add_viewport_nameplate(disp_name, (0.0, 5.2 * hs, 0.0), ctrl, f"{prefix}_nameplate")
+
+    def _add_divider(attr_name: str, nice_n: str, label: str) -> None:
+        cmds.addAttr(ctrl, longName=attr_name, niceName=nice_n, attributeType="enum", enumName=label, keyable=False)
+        cmds.setAttr(f"{ctrl}.{attr_name}", channelBox=True, lock=True)
+
+    # Derive ADV namespace prefix if official ADV was built into {prefix}_ADV:
+    adv_ns_prefix = ""
+    if rig_main and ":" in rig_main:
+        adv_ns_prefix = rig_main.split("|")[-1].rsplit(":", 1)[0] + ":"
+
+    # --- Section 1: Controller Toggles ---
+    _add_divider("Kongzhiqi_Kaiguan", "=== 控制器开关 ===", "===_Kongzhiqi_===")
+    for aname, nice_n in (
+        ("Shenti_Kongzhiqi", "身体主控制器"),
+        ("Jianbang_Kongzhiqi", "肩膀控制"),
+        ("Shixian_Kongzhiqi", "视线控制"),
+        ("Lianbu_Kongzhiqi", "脸部直控"),
+        ("Biaoqing_Mianban", "表情面板"),
+        ("Huanzhuang_Kongzhiqi", "换装控制"),
+        ("Shipin_Kongzhiqi", "饰品抓取控制"),
+        ("Sichu_Kongzhiqi", "私处控制"),
+        ("Wuli_Kongzhiqi", "物理控制"),
+    ):
+        cmds.addAttr(ctrl, longName=aname, niceName=nice_n, attributeType="bool", defaultValue=True, keyable=True)
+
+    body_ctrl_grp_hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_BodyCtrls_GRP')}", type="transform", long=True) or []
+    if body_ctrl_grp_hits:
+        _connect_vis_safe(f"{ctrl}.Shenti_Kongzhiqi", body_ctrl_grp_hits[0])
+    else:
+        for adv_sys in (f"{adv_ns_prefix}FKSystem", f"{adv_ns_prefix}IKSystem", f"{adv_ns_prefix}BendSystem"):
+            if cmds.objExists(adv_sys):
+                _connect_vis_safe(f"{ctrl}.Shenti_Kongzhiqi", adv_sys)
+
+    scap_nodes: List[str] = []
+    for pat in (
+        f"*|{sanitize_maya_name(f'{prefix}_FKScapula_L')}",
+        f"*|{sanitize_maya_name(f'{prefix}_FKScapula_R')}",
+        f"{adv_ns_prefix}FKScapula_L",
+        f"{adv_ns_prefix}FKScapula_R",
+    ):
+        for hit in cmds.ls(pat, type="transform", long=True) or []:
+            if hit not in scap_nodes:
+                scap_nodes.append(hit)
+    _connect_shapes_vis_safe(f"{ctrl}.Jianbang_Kongzhiqi", scap_nodes)
+
+    eye_aim_off_hits = (
+        cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_CTRL_EyeAim')}_OFF", type="transform", long=True)
+        or cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_EyeAim')}_OFF", type="transform", long=True)
+        or []
+    )
+    if eye_aim_off_hits:
+        _connect_vis_safe(f"{ctrl}.Shixian_Kongzhiqi", eye_aim_off_hits[0])
+    else:
+        aim_nodes = [n for n in (f"{adv_ns_prefix}AimEye_M", f"{adv_ns_prefix}AimEye_L", f"{adv_ns_prefix}AimEye_R") if cmds.objExists(n)]
+        if aim_nodes:
+            _connect_shapes_vis_safe(f"{ctrl}.Shixian_Kongzhiqi", aim_nodes)
+        elif cmds.objExists(f"{adv_ns_prefix}AimSystem"):
+            _connect_vis_safe(f"{ctrl}.Shixian_Kongzhiqi", f"{adv_ns_prefix}AimSystem")
+
+    if on_face_grp and cmds.objExists(on_face_grp):
+        _connect_vis_safe(f"{ctrl}.Lianbu_Kongzhiqi", on_face_grp)
+
+    board_target = face_board_off if (face_board_off and cmds.objExists(face_board_off)) else face_ctrl
+    if board_target and cmds.objExists(board_target):
+        _connect_vis_safe(f"{ctrl}.Biaoqing_Mianban", board_target)
+
+    if outfit_ctrl and cmds.objExists(outfit_ctrl):
+        _connect_vis_safe(f"{ctrl}.Huanzhuang_Kongzhiqi", outfit_ctrl)
+
+    acc_ctrl_grp_hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_AccessoryCtrls_GRP')}", type="transform", long=True) or []
+    if acc_ctrl_grp_hits:
+        _connect_vis_safe(f"{ctrl}.Shipin_Kongzhiqi", acc_ctrl_grp_hits[0])
+
+    if intimate_ctrl and cmds.objExists(intimate_ctrl):
+        int_pars = cmds.listRelatives(intimate_ctrl, parent=True, fullPath=True) or []
+        int_target = int_pars[0] if (int_pars and "CTRL_Intimate_OFF" in int_pars[0]) else intimate_ctrl
+        _connect_vis_safe(f"{ctrl}.Sichu_Kongzhiqi", int_target)
+
+    if physics_ctrl and cmds.objExists(physics_ctrl):
+        _connect_vis_safe(f"{ctrl}.Wuli_Kongzhiqi", physics_ctrl)
+
+    # --- Section 2: Secondary FK & Physics Proxies ---
+    _add_divider("Ciji_FK_Kaiguan", "=== 次级FK与物理 ===", "===_Ciji_FK_===")
+    for py_name, nice_n, src_attr, def_val in (
+        ("Toufa_FK", "头发FK", "ShowHairFK", True),
+        ("Yifu_FK", "衣服FK", "ShowClothesFK", True),
+        ("Shipin_FK", "饰品FK", "ShowAccessoryFK", True),
+        ("Xiongbu_FK", "胸部FK", "ShowBustFK", True),
+        ("Wuli_Moni", "物理模拟", "PhysicsEnable", False),
+    ):
+        if physics_ctrl and cmds.objExists(f"{physics_ctrl}.{src_attr}"):
+            try:
+                cmds.addAttr(ctrl, longName=py_name, niceName=nice_n, proxy=f"{physics_ctrl}.{src_attr}")
+                continue
+            except Exception:
+                pass
+        cmds.addAttr(ctrl, longName=py_name, niceName=nice_n, attributeType="bool", defaultValue=def_val, keyable=True)
+
+    # --- Section 3: Model Display, Proxy Mode & Breathing ---
+    _add_divider("Moxing_Yu_Guge", "=== 模型与性能 ===", "===_Moxing_Guge_===")
+    cmds.addAttr(ctrl, longName="Moxing_Xianshi", niceName="显示模型", attributeType="bool", defaultValue=True, keyable=True)
+    if geo_group and cmds.objExists(geo_group):
+        _connect_vis_safe(f"{ctrl}.Moxing_Xianshi", geo_group)
+
+    cmds.addAttr(ctrl, longName="Daili_Moshi", niceName="代理模式60fps", attributeType="bool", defaultValue=False, keyable=True)
+
+    cmds.addAttr(ctrl, longName="Moxing_Suoding", niceName="模型锁定", attributeType="enum", enumName="Zhengchang:Moban:Cankao", defaultValue=2, keyable=True)
+    for lyr in geo_layers or []:
+        if lyr and cmds.objExists(lyr):
+            try:
+                cmds.connectAttr(f"{ctrl}.Moxing_Suoding", f"{lyr}.displayType", force=True)
+            except Exception:
+                pass
+
+    if rig_main and cmds.objExists(f"{rig_main}.ShowSkeleton"):
+        try:
+            cmds.addAttr(ctrl, longName="Guge_Xianshi", niceName="显示骨骼", proxy=f"{rig_main}.ShowSkeleton")
+        except Exception:
+            cmds.addAttr(ctrl, longName="Guge_Xianshi", niceName="显示骨骼", attributeType="bool", defaultValue=False, keyable=True)
+            _connect_vis_safe(f"{ctrl}.Guge_Xianshi", skel_group)
+    else:
+        cmds.addAttr(ctrl, longName="Guge_Xianshi", niceName="显示骨骼", attributeType="bool", defaultValue=False, keyable=True)
+        _connect_vis_safe(f"{ctrl}.Guge_Xianshi", skel_group)
+
+    if jnt_layer and cmds.objExists(jnt_layer):
+        try:
+            src_sk = f"{rig_main}.ShowSkeleton" if (rig_main and cmds.objExists(f"{rig_main}.ShowSkeleton")) else f"{ctrl}.Guge_Xianshi"
+            cmds.connectAttr(src_sk, f"{jnt_layer}.visibility", force=True)
+        except Exception:
+            pass
+
+    cmds.addAttr(ctrl, longName="Kongzhiqi_ZhiDing", niceName="控制器置顶", attributeType="bool", defaultValue=True, keyable=True)
+    for shp in cmds.listRelatives(root_group, allDescendents=True, type="nurbsCurve", fullPath=True) or []:
+        try:
+            if cmds.getAttr(f"{shp}.template"):
+                continue
+            cmds.connectAttr(f"{ctrl}.Kongzhiqi_ZhiDing", f"{shp}.alwaysDrawOnTop", force=True)
+        except Exception:
+            pass
+
+    if rig_main and cmds.objExists(rig_main):
+        def_proxies = [
+            ("AutoButtCorrective", "抬腿臀部矫正"),
+            ("AutoKneeElbowCorrective", "膝肘辅助骨矫正"),
+            ("AutoClavicle", "抬臂自动带肩"),
+            ("JointSmooth", "关节折痕柔化"),
+            ("HeelHeightOffset", "鞋跟高度补偿"),
+        ]
+        avail = [(a, nn) for a, nn in def_proxies if cmds.attributeQuery(a, node=rig_main, exists=True)]
+        if avail:
+            _add_divider("Mengpi_Yu_Jiaozheng", "=== 蒙皮与矫正 ===", "===_Mengpi_Jiaozheng_===")
+            for a, nn in avail:
+                try:
+                    if not cmds.attributeQuery(a, node=ctrl, exists=True):
+                        cmds.addAttr(ctrl, longName=a, niceName=nn, proxy=f"{rig_main}.{a}")
+                except Exception:
+                    pass
+
+    print(f"[KK_Maya] Overhead Master Controller built: {ctrl} (Y={hover_y:.1f}cm)")
+    return ctrl
+
+
+def wire_breathing_rig(
+    prefix: str,
+    bone_name_to_node: Optional[Dict[str, str]],
+    overhead_ctrl: Optional[str],
+    rig_main: Optional[str] = None,
+) -> None:
+    """Pure core-Maya DG procedural breathing (`eulerToQuat` sine wave, zero scriptJobs)."""
+    if not overhead_ctrl or not cmds.objExists(overhead_ctrl) or not bone_name_to_node:
+        return
+    bmap = bone_name_to_node
+    j_chest = bmap.get("cf_j_spine03") or bmap.get("cm_j_spine03")
+    if not j_chest or not cmds.objExists(j_chest):
+        return
+
+    cmds.addAttr(overhead_ctrl, longName="BreathEnable", niceName="呼吸开关", attributeType="bool", defaultValue=False, keyable=True)
+    cmds.addAttr(overhead_ctrl, longName="BreathRate", niceName="呼吸频率", attributeType="double", min=0.1, max=5.0, defaultValue=0.35, keyable=True)
+    cmds.addAttr(overhead_ctrl, longName="BreathAmp", niceName="呼吸幅度", attributeType="double", min=0.0, max=3.0, defaultValue=1.0, keyable=True)
+
+    # time1.outTime (sec) -> angle = outTime * BreathRate * 2*pi -> sin.input -> sin.output
+    md_freq = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathFreqMD"))
+    cmds.connectAttr("time1.outTime", f"{md_freq}.input1X", force=True)
+    cmds.connectAttr(f"{overhead_ctrl}.BreathRate", f"{md_freq}.input2X", force=True)
+
+    md_rad = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathRadMD"))
+    cmds.connectAttr(f"{md_freq}.outputX", f"{md_rad}.input1X", force=True)
+    cmds.setAttr(f"{md_rad}.input2X", 6.2831853)
+
+    sin_n = cmds.createNode("sin", name=sanitize_maya_name(f"{prefix}_breathSin"))
+    cmds.connectAttr(f"{md_rad}.outputX", f"{sin_n}.input", force=True)
+
+    md_amp = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathAmpMD"))
+    cmds.connectAttr(f"{sin_n}.output", f"{md_amp}.input1X", force=True)
+    cmds.connectAttr(f"{overhead_ctrl}.BreathAmp", f"{md_amp}.input2X", force=True)
+
+    md_en = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathEnableMD"))
+    cmds.connectAttr(f"{md_amp}.outputX", f"{md_en}.input1X", force=True)
+    cmds.connectAttr(f"{overhead_ctrl}.BreathEnable", f"{md_en}.input2X", force=True)
+    breath_wave = f"{md_en}.outputX"
+
+    def _add_oc_offset(jnt: Optional[str], axis: str, amp_deg: float, tag: str) -> None:
+        if not jnt or not cmds.objExists(jnt):
+            return
+        ocs = cmds.listConnections(jnt, s=True, d=False, type="orientConstraint") or []
+        if not ocs:
+            return
+        oc = ocs[0]
+        rest_off = float(cmds.getAttr(f"{oc}.offset{axis}"))
+        md_o = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_br_{tag}_md"))
+        cmds.connectAttr(breath_wave, f"{md_o}.input1X", force=True)
+        cmds.setAttr(f"{md_o}.input2X", amp_deg)
+        pma_o = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_br_{tag}_pma"))
+        cmds.setAttr(f"{pma_o}.input1D[0]", rest_off)
+        cmds.connectAttr(f"{md_o}.outputX", f"{pma_o}.input1D[1]", force=True)
+        cmds.connectAttr(f"{pma_o}.output1D", f"{oc}.offset{axis}", force=True)
+
+    _add_oc_offset(j_chest, "X", 1.8, "chest")
+    _add_oc_offset(bmap.get("cf_j_shoulder_L") or bmap.get("cm_j_shoulder_L"), "Z", 1.2, "clavL")
+    _add_oc_offset(bmap.get("cf_j_shoulder_R") or bmap.get("cm_j_shoulder_R"), "Z", -1.2, "clavR")
+
+    # Subtle chest & belly scale expansion on unconstrained cf_s_* bones
+    for sbone, axes, amp_s, tag in (
+        (bmap.get("cf_s_spine03") or bmap.get("cm_s_spine03"), ("X", "Z"), 0.028, "sChest"),
+        (bmap.get("cf_s_waist01") or bmap.get("cm_s_waist01"), ("Z",), 0.032, "sBelly"),
+    ):
+        if not sbone or not cmds.objExists(sbone):
+            continue
+        for ax in axes:
+            if cmds.listConnections(f"{sbone}.scale{ax}", s=True, d=False):
+                continue
+            rest_s = float(cmds.getAttr(f"{sbone}.scale{ax}"))
+            md_s = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_br_{tag}{ax}_md"))
+            cmds.connectAttr(breath_wave, f"{md_s}.input1X", force=True)
+            cmds.setAttr(f"{md_s}.input2X", amp_s * rest_s)
+            pma_s = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_br_{tag}{ax}_pma"))
+            cmds.setAttr(f"{pma_s}.input1D[0]", rest_s)
+            cmds.connectAttr(f"{md_s}.outputX", f"{pma_s}.input1D[1]", force=True)
+            cmds.connectAttr(f"{pma_s}.output1D", f"{sbone}.scale{ax}", force=True)
+
+    # Proxy onto FKChest_M if present
+    chest_ctrl = None
+    if rig_main and ":" in rig_main:
+        adv_ns = rig_main.split("|")[-1].rsplit(":", 1)[0]
+        if cmds.objExists(f"{adv_ns}:FKChest_M"):
+            chest_ctrl = f"{adv_ns}:FKChest_M"
+    if not chest_ctrl:
+        hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_FKChest_M')}", type="transform", long=True) or []
+        if hits:
+            chest_ctrl = hits[0]
+    if chest_ctrl and cmds.objExists(chest_ctrl):
+        for attr, nice_n in (("BreathEnable", "呼吸开关"), ("BreathRate", "呼吸频率"), ("BreathAmp", "呼吸幅度")):
+            try:
+                if not cmds.attributeQuery(attr, node=chest_ctrl, exists=True):
+                    cmds.addAttr(chest_ctrl, longName=attr, niceName=nice_n, proxy=f"{overhead_ctrl}.{attr}")
+            except Exception:
+                pass
+
+
+def build_proxy_cage_rig(
+    prefix: str,
+    bone_name_to_node: Optional[Dict[str, str]],
+    root_group: str,
+    geo_group: str,
+    overhead_ctrl: Optional[str],
+) -> Optional[str]:
+    """Build ultra-lightweight 60fps rigid proxy cage parent-constrained to core bones."""
+    if not bone_name_to_node or not overhead_ctrl or not cmds.objExists(overhead_ctrl):
+        return None
+    bmap = bone_name_to_node
+    proxy_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ProxyCage_GRP"), parent=root_group)
+    proxy_grp = f"{root_group}|{proxy_grp.split('|')[-1]}"
+
+    specs = [
+        ("cf_j_head", "Head", (13.0, 16.0, 14.0)),
+        ("cf_j_neck", "Neck", (7.0, 7.0, 7.0)),
+        ("cf_j_spine03", "Chest", (20.0, 18.0, 14.0)),
+        ("cf_j_spine01", "Waist", (16.0, 12.0, 12.0)),
+        ("cf_j_hips", "Hips", (20.0, 12.0, 14.0)),
+        ("cf_j_arm00_L", "ArmL", (16.0, 6.5, 6.5)),
+        ("cf_j_forearm01_L", "ForeL", (16.0, 5.5, 5.5)),
+        ("cf_j_hand_L", "HandL", (8.0, 3.0, 6.0)),
+        ("cf_j_arm00_R", "ArmR", (16.0, 6.5, 6.5)),
+        ("cf_j_forearm01_R", "ForeR", (16.0, 5.5, 5.5)),
+        ("cf_j_hand_R", "HandR", (8.0, 3.0, 6.0)),
+        ("cf_j_thigh00_L", "ThighL", (10.0, 28.0, 10.0)),
+        ("cf_j_leg01_L", "ShinL", (7.5, 28.0, 7.5)),
+        ("cf_j_leg03_L", "FootL", (7.5, 5.0, 15.0)),
+        ("cf_j_thigh00_R", "ThighR", (10.0, 28.0, 10.0)),
+        ("cf_j_leg01_R", "ShinR", (7.5, 28.0, 7.5)),
+        ("cf_j_leg03_R", "FootR", (7.5, 5.0, 15.0)),
+    ]
+    created = 0
+    for bname, tag, (w, h, d) in specs:
+        jnt = bmap.get(bname) or bmap.get(bname.replace("cf_", "cm_"))
+        if not jnt or not cmds.objExists(jnt):
+            continue
+        box = cmds.polyCube(name=sanitize_maya_name(f"{prefix}_Proxy_{tag}"), w=w, h=h, d=d, ch=False)[0]
+        jpos = cmds.xform(jnt, q=True, ws=True, translation=True)
+        cmds.xform(box, ws=True, translation=jpos)
+        box = cmds.ls(cmds.parent(box, proxy_grp)[0], long=True)[0]
+        cmds.parentConstraint(jnt, box, maintainOffset=True)
+        cmds.setAttr(f"{box}.visibility", False)
+        cmds.connectAttr(f"{overhead_ctrl}.Daili_Moshi", f"{box}.visibility", force=True)
+        created += 1
+
+    if created == 0:
+        cmds.delete(proxy_grp)
+        return None
+
+    cmds.setAttr(f"{proxy_grp}.visibility", False)
+    cmds.connectAttr(f"{overhead_ctrl}.Daili_Moshi", f"{proxy_grp}.visibility", force=True)
+    if geo_group and cmds.objExists(geo_group):
+        rev_p = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_proxyHideGeoRev"))
+        cmds.connectAttr(f"{overhead_ctrl}.Daili_Moshi", f"{rev_p}.inputX", force=True)
+        md_v = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_geoVisGateMD"))
+        cmds.connectAttr(f"{overhead_ctrl}.Moxing_Xianshi", f"{md_v}.input1X", force=True)
+        cmds.connectAttr(f"{rev_p}.outputX", f"{md_v}.input2X", force=True)
+        cmds.connectAttr(f"{md_v}.outputX", f"{geo_group}.visibility", force=True)
+    return proxy_grp
+
+
+def publish_character_asset(prefix: str, out_path: str) -> str:
+    """Clean, organize Selection Sets (StudioLibrary/animBot ready), and export a clean .ma asset."""
+    root_grp = f"{prefix}_ROOT"
+    if not cmds.objExists(root_grp):
+        raise RuntimeError(f"Character root not found: {root_grp}")
+
+    # Create clean animator Selection Sets
+    main_set = sanitize_maya_name(f"{prefix}_AnimCtrls_SET")
+    body_set = sanitize_maya_name(f"{prefix}_BodyCtrls_SET")
+    face_set = sanitize_maya_name(f"{prefix}_FaceCtrls_SET")
+    sec_set = sanitize_maya_name(f"{prefix}_SecondaryCtrls_SET")
+    for s in (main_set, body_set, face_set, sec_set):
+        if cmds.objExists(s):
+            cmds.delete(s)
+
+    body_ctrls: List[str] = []
+    face_ctrls: List[str] = []
+    sec_ctrls: List[str] = []
+
+    for shp in cmds.listRelatives(root_grp, allDescendents=True, type="nurbsCurve", fullPath=True) or []:
+        if cmds.getAttr(f"{shp}.template"):
+            continue
+        pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
+        if not pars:
+            continue
+        tr = pars[0]
+        short = tr.split("|")[-1]
+        if any(k in short for k in ("_SLD_", "_JOY_", "CTRL_Face", "Meimao", "Meixin", "Yanpi", "XiaYanpi", "Bizi", "Lianjia", "Zuiba", "Zuijiao", "Xiaba", "Shetou")):
+            face_ctrls.append(tr)
+        elif any(k in short for k in ("_FK_", "_Acc_s", "CTRL_Bust", "CTRL_Butt", "CTRL_Physics", "CTRL_Outfit", "CTRL_Intimate")):
+            sec_ctrls.append(tr)
+        else:
+            body_ctrls.append(tr)
+
+    b_s = cmds.sets(list(dict.fromkeys(body_ctrls)), name=body_set)
+    f_s = cmds.sets(list(dict.fromkeys(face_ctrls)), name=face_set)
+    s_s = cmds.sets(list(dict.fromkeys(sec_ctrls)), name=sec_set)
+    m_s = cmds.sets([b_s, f_s, s_s], name=main_set)
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir and not os.path.isdir(out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+
+    unknowns = cmds.ls(type="unknown") or []
+    if unknowns:
+        try:
+            cmds.delete(unknowns)
+        except Exception:
+            pass
+
+    cmds.select([root_grp, m_s], replace=True, noExpand=True)
+    cmds.file(out_path, force=True, options="v=0;", type="mayaAscii", exportSelected=True)
+    cmds.select(clear=True)
+    return out_path

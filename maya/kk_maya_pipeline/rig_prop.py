@@ -21,7 +21,8 @@ def _make_circle_ctrl(name: str, radius: float = 1.0, normal: Tuple[float, float
 
 
 def _wrap_offset(node: str, suffix: str = "OFF") -> str:
-    off = cmds.group(empty=True, name=f"{node}_{suffix}")
+    short = node.split("|")[-1]
+    off = cmds.group(empty=True, name=f"{short}_{suffix}")
     pos = cmds.xform(node, q=True, ws=True, t=True)
     rot = cmds.xform(node, q=True, ws=True, ro=True)
     cmds.xform(off, ws=True, t=pos)
@@ -117,7 +118,12 @@ def build_spline_ik_fk_chain(
                 continue
             cl_handle = cmds.cluster(bcvs, name=f"{prefix}_{cname}_CL_{bname}")[1]
             cmds.setAttr(f"{cl_handle}.visibility", 0)
-            ctrl = _make_circle_ctrl(f"{prefix}_{cname}_IK_{bname}_CTRL", radius=1.6 * ctrl_scale, normal=(0, 1, 0), color_idx=17)
+            try:
+                from .rig_sizing import measure_chain_seg_length
+                seg_r = max(0.5, min(4.0, measure_chain_seg_length(joints) * 0.45)) * ctrl_scale
+            except Exception:
+                seg_r = 1.6 * ctrl_scale
+            ctrl = _make_circle_ctrl(f"{prefix}_{cname}_IK_{bname}_CTRL", radius=seg_r, normal=(0, 1, 0), color_idx=17)
             pos = cmds.xform(cl_handle, q=True, ws=True, rp=True)
             cmds.xform(ctrl, ws=True, t=pos)
             off = _wrap_offset(ctrl, "OFF")
@@ -130,20 +136,40 @@ def build_spline_ik_fk_chain(
     cmds.addAttr(sw_ctrl, longName="IKFK_Switch", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
     cmds.addAttr(sw_ctrl, longName="Stretch", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
 
-    # Stretch via curveInfo
+    # Stretch via curveInfo (scale-compensated by grp.worldMatrix[0])
+    cmds.setAttr(f"{crv}.inheritsTransform", 0)
     ci = cmds.shadingNode("curveInfo", asUtility=True, name=f"{prefix}_{cname}_CI")
     crv_shp = (cmds.listRelatives(crv, shapes=True, fullPath=True) or [crv])[0]
     cmds.connectAttr(f"{crv_shp}.worldSpace[0]", f"{ci}.inputCurve", force=True)
     rest_len = max(1e-4, float(cmds.getAttr(f"{ci}.arcLength")))
+
+    dm_grp = cmds.createNode("decomposeMatrix", name=f"{prefix}_{cname}_GrpDM")
+    cmds.connectAttr(f"{grp}.worldMatrix[0]", f"{dm_grp}.inputMatrix", force=True)
+    md_norm = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{prefix}_{cname}_LenNormMD")
+    cmds.setAttr(f"{md_norm}.operation", 2)
+    cmds.connectAttr(f"{ci}.arcLength", f"{md_norm}.input1X", force=True)
+    cmds.connectAttr(f"{dm_grp}.outputScaleX", f"{md_norm}.input2X", force=True)
+
     md_str = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{prefix}_{cname}_StretchMD")
     cmds.setAttr(f"{md_str}.operation", 2)
-    cmds.connectAttr(f"{ci}.arcLength", f"{md_str}.input1X", force=True)
+    cmds.connectAttr(f"{md_norm}.outputX", f"{md_str}.input1X", force=True)
     cmds.setAttr(f"{md_str}.input2X", rest_len)
 
     bl_str = cmds.shadingNode("blendColors", asUtility=True, name=f"{prefix}_{cname}_StretchBL")
     cmds.connectAttr(f"{sw_ctrl}.Stretch", f"{bl_str}.blender", force=True)
     cmds.connectAttr(f"{md_str}.outputX", f"{bl_str}.color1R", force=True)
     cmds.setAttr(f"{bl_str}.color2R", 1.0)
+
+    cmds.addAttr(sw_ctrl, longName="VolumePreserve", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+    md_vp = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{prefix}_{cname}_VolPowMD")
+    cmds.setAttr(f"{md_vp}.operation", 3)
+    cmds.connectAttr(f"{bl_str}.outputR", f"{md_vp}.input1X", force=True)
+    cmds.setAttr(f"{md_vp}.input2X", -0.5)
+    bl_vp = cmds.shadingNode("blendColors", asUtility=True, name=f"{prefix}_{cname}_VolBL")
+    cmds.connectAttr(f"{sw_ctrl}.VolumePreserve", f"{bl_vp}.blender", force=True)
+    cmds.connectAttr(f"{md_vp}.outputX", f"{bl_vp}.color1R", force=True)
+    cmds.setAttr(f"{bl_vp}.color2R", 1.0)
+
     for idx_j, ij in enumerate(ik_joints[1:]):
         rest_t = cmds.getAttr(f"{ij}.translate")[0]
         md_t = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{prefix}_{cname}_StrT_{idx_j}")
@@ -151,6 +177,42 @@ def build_spline_ik_fk_chain(
             cmds.connectAttr(f"{bl_str}.outputR", f"{md_t}.input1{ax}", force=True)
             cmds.setAttr(f"{md_t}.input2{ax}", rv)
         cmds.connectAttr(f"{md_t}.output", f"{ij}.translate", force=True)
+        cmds.connectAttr(f"{bl_vp}.outputR", f"{ij}.scaleX", force=True)
+        cmds.connectAttr(f"{bl_vp}.outputR", f"{ij}.scaleZ", force=True)
+
+    # End controller Space (Local:World:External) + ExternalTarget + alwaysDrawOnTop
+    if ik_ctrls:
+        end_c = ik_ctrls[-1]
+        try:
+            cmds.addAttr(end_c, longName="Space", attributeType="enum", enumName="Local:World:External", defaultValue=0, keyable=True)
+            end_par = (cmds.listRelatives(end_c, parent=True, fullPath=True) or [grp])[0]
+            m_end = cmds.xform(end_c, q=True, ws=True, matrix=True)
+            ext_t = cmds.group(empty=True, name=f"{prefix}_{cname}_End_ExternalTarget", parent=end_par)
+            cmds.xform(ext_t, ws=True, matrix=m_end)
+            spc_t = cmds.group(empty=True, name=f"{prefix}_{cname}_End_SpaceGRP", parent=end_par)
+            cmds.xform(spc_t, ws=True, matrix=m_end)
+            cmds.parent(end_c, spc_t)
+            w_loc = cmds.group(empty=True, name=f"{prefix}_{cname}_End_WorldRef")
+            cmds.xform(w_loc, ws=True, matrix=m_end)
+            pc_spc = cmds.parentConstraint(grp, w_loc, ext_t, spc_t, name=f"{prefix}_{cname}_EndSpacePC", maintainOffset=True)[0]
+            cmds.setAttr(f"{pc_spc}.interpType", 2)
+            wa_list = cmds.parentConstraint(pc_spc, q=True, weightAliasList=True) or []
+            for idx_s, wa in enumerate(wa_list):
+                cnd = cmds.createNode("condition", name=f"{prefix}_{cname}_EndSpcCnd{idx_s}")
+                cmds.setAttr(f"{cnd}.operation", 0)
+                cmds.setAttr(f"{cnd}.secondTerm", idx_s)
+                cmds.setAttr(f"{cnd}.colorIfTrueR", 1.0)
+                cmds.setAttr(f"{cnd}.colorIfFalseR", 0.0)
+                cmds.connectAttr(f"{end_c}.Space", f"{cnd}.firstTerm", force=True)
+                cmds.connectAttr(f"{cnd}.outColorR", f"{pc_spc}.{wa}", force=True)
+        except Exception:
+            pass
+    for c_all in ik_ctrls + fk_ctrls:
+        for shp in cmds.listRelatives(c_all, shapes=True, type="nurbsCurve", fullPath=True) or []:
+            try:
+                cmds.setAttr(f"{shp}.alwaysDrawOnTop", 1)
+            except Exception:
+                pass
 
     if len(ik_ctrls) >= 2:
         try:
@@ -278,6 +340,7 @@ def build_universal_prop_rig(
     sub = _make_circle_ctrl(f"{prefix}_Prop_Sub_CTRL", radius=4.5 * ctrl_scale, normal=(0, 1, 0), color_idx=18)
     cmds.parent(sub, master)
     cmds.parent(master, rig_grp)
+    _wrap_offset(master, "OFF")
 
     valid_joints = [cmds.ls(j, long=True)[0] for j in joint_nodes if cmds.objExists(j) and cmds.nodeType(j) == "joint"]
     joint_set = set(valid_joints)
