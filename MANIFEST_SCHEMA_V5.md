@@ -12,7 +12,7 @@
 | `format` | `string` | `"kk_maya_v2"`（角色）或 `"kk_maya_prop_v1"`（道具） |
 | `schemaVersion` | `string` | `"5.0.0"` |
 | `assetClass` | `string` | `"character"` \| `"prop"` |
-| `exporter` | `string` | `"KK_MayaExporter v5.0.1"` |
+| `exporter` | `string` | `"KK_MayaExporter v5.0.2"` |
 | `hasMainHair` | `bool` | 是否存在有效原生主发部件（`isMainHairSlot==true && vertexCount>0`） |
 | `sourceCard` | `object` | `{ cardPath, cardFileName, loadedVia("active_scene"\|"studio_change"\|"studio_add"\|"maker_reload"), batchId }` |
 | `spaceAndScale` | `object` | `{ unitScaleToMayaCm: 100.0, matrixConvention: "unity_col_vector_row_major_meters", characterRootWorldMatrix[16], characterLossyScale[3], abmxPresent, abmxModifiedBoneCount, abmxModifiers[], negativeScalePartIds[], negativeScaleBoneNames[] }` |

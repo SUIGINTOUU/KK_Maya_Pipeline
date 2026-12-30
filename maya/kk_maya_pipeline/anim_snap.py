@@ -6,6 +6,39 @@ from typing import Dict, List, Optional, Tuple
 import maya.api.OpenMaya as om2
 import maya.cmds as cmds
 
+_SPACE_ATTR_CANDIDATES: Tuple[str, ...] = (
+    "Space",
+    "AttachToHand",
+    "FollowAttach",
+    "FollowSpace",
+    "ParentSpace",
+)
+
+
+def detect_space_attr(ctrl: Optional[str] = None) -> Tuple[str, str, List[str]]:
+    """Return `(ctrl_fullpath, attr_name, enum_labels)` for a controller's space-switch enum."""
+    node = _first_selected_ctrl(ctrl)
+    for cand in _SPACE_ATTR_CANDIDATES:
+        if cmds.attributeQuery(cand, node=node, exists=True):
+            try:
+                if cmds.attributeQuery(cand, node=node, attributeType=True) == "enum":
+                    enum_raw = cmds.attributeQuery(cand, node=node, listEnum=True) or []
+                    labels = enum_raw[0].split(":") if enum_raw else []
+                    return node, cand, labels
+            except Exception:
+                return node, cand, []
+    for ua in cmds.listAttr(node, userDefined=True) or []:
+        low = ua.lower()
+        if any(k in low for k in ("space", "attach", "follow")):
+            try:
+                if cmds.attributeQuery(ua, node=node, attributeType=True) == "enum":
+                    enum_raw = cmds.attributeQuery(ua, node=node, listEnum=True) or []
+                    labels = enum_raw[0].split(":") if enum_raw else []
+                    return node, ua, labels
+            except Exception:
+                continue
+    return node, "", []
+
 
 def _first_selected_ctrl(ctrl: Optional[str]) -> str:
     if ctrl and cmds.objExists(ctrl):
@@ -51,14 +84,17 @@ def _key_tr(ctrl: str, t: float) -> None:
 
 def switch_space_seamless(
     ctrl: Optional[str] = None,
-    space_attr: str = "Space",
+    space_attr: str = "",
     new_value: int = 0,
     key_before_after: bool = True,
 ) -> bool:
-    """Switch a Space enum attribute seamlessly in place with zero world-pose pop."""
+    """Switch a Space/AttachToHand/FollowAttach enum attribute seamlessly in place with zero world-pose pop."""
     node = _first_selected_ctrl(ctrl)
-    if not cmds.attributeQuery(space_attr, node=node, exists=True):
-        raise RuntimeError(f"节点 {node.split('|')[-1]} 不存在属性 '{space_attr}'。")
+    resolved_attr = space_attr if (space_attr and cmds.attributeQuery(space_attr, node=node, exists=True)) else ""
+    if not resolved_attr:
+        _, resolved_attr, _ = detect_space_attr(node)
+    if not resolved_attr:
+        raise RuntimeError(f"节点 {node.split('|')[-1]} 不存在空间切换属性（如 Space / AttachToHand / FollowAttach）。")
 
     t_cur = float(cmds.currentTime(q=True))
     m_before = list(cmds.xform(node, q=True, ws=True, matrix=True))
@@ -67,14 +103,14 @@ def switch_space_seamless(
     try:
         if key_before_after:
             # Key previous frame so interpolation doesn't drift across space switch
-            cmds.setKeyframe(node, attribute=space_attr, time=t_cur - 1.0)
+            cmds.setKeyframe(node, attribute=resolved_attr, time=t_cur - 1.0)
             _key_tr(node, t_cur - 1.0)
 
-        cmds.setAttr(f"{node}.{space_attr}", int(new_value))
+        cmds.setAttr(f"{node}.{resolved_attr}", int(new_value))
         _set_world_matrix_unlocked(node, m_before)
 
         if key_before_after:
-            cmds.setKeyframe(node, attribute=space_attr, time=t_cur)
+            cmds.setKeyframe(node, attribute=resolved_attr, time=t_cur)
             _key_tr(node, t_cur)
         return True
     finally:
@@ -87,7 +123,7 @@ def _infer_prefix_from_sel() -> str:
         for seg in s.split("|"):
             if seg.endswith("_ROOT"):
                 return seg[:-5]
-    roots = cmds.ls("*_ROOT", type="transform") or []
+    roots = cmds.ls("*_ROOT", type="transform", recursive=True) or []
     if roots:
         return roots[0].split("|")[-1][:-5]
     return ""
@@ -310,6 +346,55 @@ def pin_ctrl_world_range(
         cmds.undoInfo(closeChunk=True)
 
 
+def _measure_rest_sole_height(prefix: str, side: str, j_a: str, ik_a: str, is_adv: bool, adv_ns: str) -> Optional[float]:
+    """Measure pose-invariant rest ankle-to-sole height (cm) from skinCluster bindPreMatrix or rig rest offset.
+
+    Immune to the current playhead frame being mid-air (jumping/kicking/lying down).
+    """
+    from .rig_adv_style import _find_char_joint
+
+    kk_ank = _find_char_joint(prefix, f"cf_j_leg03_{side}") or _find_char_joint(prefix, f"cm_j_leg03_{side}")
+    if kk_ank and cmds.objExists(kk_ank):
+        root_scale = 1.0
+        root_g = f"{prefix}_ROOT"
+        if cmds.objExists(root_g):
+            try:
+                tm_r = om2.MTransformationMatrix(om2.MMatrix(cmds.xform(root_g, q=True, ws=True, matrix=True)))
+                root_scale = max(0.05, float(tm_r.scale(om2.MSpace.kWorld)[1]))
+            except Exception:
+                root_scale = 1.0
+        for plug in cmds.listConnections(f"{kk_ank}.worldMatrix[0]", s=False, d=True, plugs=True, type="skinCluster") or []:
+            try:
+                sc_node, attr_part = plug.split(".", 1)
+                idx_s = attr_part.split("[")[-1].split("]")[0]
+                bpm = cmds.getAttr(f"{sc_node}.bindPreMatrix[{idx_s}]")
+                if bpm and len(bpm) == 16:
+                    m_bind = om2.MMatrix(bpm).inverse()
+                    bind_y = float(m_bind[13]) * root_scale
+                    if 1.0 <= bind_y <= 18.0:
+                        return bind_y
+            except Exception:
+                continue
+
+    root_y = 0.0
+    for r_cand in (f"{adv_ns}:Main" if is_adv else "", f"{prefix}_Main", f"{prefix}_ROOT"):
+        if r_cand and cmds.objExists(r_cand):
+            try:
+                root_y = float(cmds.xform(r_cand, q=True, ws=True, translation=True)[1])
+                break
+            except Exception:
+                pass
+    par_cands = cmds.listRelatives(ik_a, parent=True, fullPath=True) or []
+    for p_node in par_cands:
+        try:
+            py = float(cmds.xform(p_node, q=True, ws=True, translation=True)[1]) - root_y
+            if 1.0 <= py <= 18.0:
+                return py
+        except Exception:
+            pass
+    return None
+
+
 def bake_fk_legs_to_grounded_ik(
     prefix: str = "",
     start_frame: Optional[float] = None,
@@ -348,7 +433,7 @@ def bake_fk_legs_to_grounded_ik(
                 sw = f"{adv_ns}:FKIKLeg_{side}" if cmds.objExists(f"{adv_ns}:FKIKLeg_{side}") else None
                 if not (j_h and j_k and j_a and ik_a and sw):
                     continue
-                sole_h = max(0.0, float(_wpos(j_a)[1]) - float(floor_y))
+                rest_h = _measure_rest_sole_height(prefix, side, j_a, ik_a, is_adv=True, adv_ns=adv_ns)
                 q_rot_off, p_loc_off = _official_adv_ik_offset(adv_ns, side, is_arm=False)
             else:
                 j_h = _find_char_joint(prefix, f"cf_j_thigh00_{side}") or _find_char_joint(prefix, f"cm_j_thigh00_{side}")
@@ -364,7 +449,7 @@ def bake_fk_legs_to_grounded_ik(
                     if ch.split("|")[-1].endswith(f"_ankleDrv_{side}")
                 ]
                 ikhs = cmds.listRelatives(ik_a, allDescendents=True, type="ikHandle", fullPath=True) or []
-                sole_h = max(0.0, float(_wpos(j_a)[1]) - float(floor_y))
+                rest_h = _measure_rest_sole_height(prefix, side, j_a, ik_a, is_adv=False, adv_ns=adv_ns)
                 if ank_drvs:
                     tm_ik = om2.MTransformationMatrix(om2.MMatrix(cmds.xform(ik_a, q=True, ws=True, matrix=True)))
                     tm_ref = om2.MTransformationMatrix(om2.MMatrix(cmds.xform(ank_drvs[0], q=True, ws=True, matrix=True)))
@@ -377,7 +462,7 @@ def bake_fk_legs_to_grounded_ik(
             leg_data[side] = {
                 "j_h": j_h, "j_k": j_k, "j_a": j_a,
                 "ik_a": ik_a, "pole": pole, "sw": sw,
-                "q_rot_off": q_rot_off, "p_loc_off": p_loc_off, "sole_h": min(sole_h, 16.0),
+                "q_rot_off": q_rot_off, "p_loc_off": p_loc_off, "rest_h": rest_h,
                 "poses": [],
             }
 
@@ -396,9 +481,15 @@ def bake_fk_legs_to_grounded_ik(
                     list(cmds.xform(ld["j_a"], q=True, ws=True, matrix=True)),
                 ))
 
-        # Pass 2: drive IK foot (clamped above floor_y) + pole vector & key FKIKBlend
+        # Pass 2: drive IK foot (clamped above floor_y + pose-invariant sole_h) + pole vector & key FKIKBlend
         for side, ld in leg_data.items():
-            min_y_clamp = float(floor_y) + ld["sole_h"]
+            if ld["rest_h"] is not None:
+                sole_h = float(ld["rest_h"])
+            else:
+                min_sampled = min((pa[1] for _, _, _, pa, _ in ld["poses"]), default=float(floor_y) + 7.5)
+                est = max(0.0, float(min_sampled) - float(floor_y))
+                sole_h = est if est <= 14.0 else 7.5
+            min_y_clamp = float(floor_y) + sole_h
             blend_attr = "FKIKBlend" if cmds.attributeQuery("FKIKBlend", node=ld["sw"], exists=True) else "IKFKBlend"
             for t, ph, pk, pa, m_ja in ld["poses"]:
                 cmds.currentTime(t, edit=True)

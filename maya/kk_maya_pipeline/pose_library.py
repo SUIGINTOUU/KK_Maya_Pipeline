@@ -1448,7 +1448,7 @@ def apply_pose_entry(
 
 
 def _collect_reset_targets(rig: dict, eff_scope: str) -> List[Tuple[str, Tuple[str, ...]]]:
-    """Collect all FK, IK, Pole, FootRoll, and Finger Master pose targets (never IKFKBlend/Global/Follow/Heel)."""
+    """Collect all FK, IK, Pole, FootRoll, per-foot HeelOffset, and Finger Master pose targets (never IKFKBlend/Global/Follow/Main Heel)."""
     targets: List[Tuple[str, Tuple[str, ...]]] = []
     seen_nodes = set()
     ctrls = rig.get("ctrls") or {}
@@ -1473,7 +1473,7 @@ def _collect_reset_targets(rig: dict, eff_scope: str) -> List[Tuple[str, Tuple[s
             seen_nodes.add(ik_c)
             base_attrs: List[str] = ["tx", "ty", "tz", "rx", "ry", "rz"]
             if limb.startswith("Leg_"):
-                for fa in ("FootRoll", "ToeTap", "HeelPivot", "Bank", "Roll"):
+                for fa in ("FootRoll", "ToeTap", "HeelPivot", "Bank", "Roll", "HeelPitchOffset", "ToeCounterOffset"):
                     if cmds.attributeQuery(fa, node=ik_c, exists=True):
                         base_attrs.append(fa)
             targets.append((ik_c, tuple(base_attrs)))
@@ -1573,7 +1573,7 @@ def reset_character_to_tpose(
     mute_override_layers: bool = True,
     stats_out: Optional[dict] = None,
 ) -> int:
-    """Reset FK, IK, Pole, FootRoll, and Finger controls to T-Pose across all modes without touching IKFKBlend/Global/Heels."""
+    """Reset FK, IK, Pole, FootRoll, per-foot HeelOffset, and Finger controls to T-Pose across all modes without touching IKFKBlend/Global/Main Heels."""
     if cmds is None:
         return 0
     eff_scope = "full" if scope in ("auto", "", None) else scope

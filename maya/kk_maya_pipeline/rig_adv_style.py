@@ -81,24 +81,6 @@ def _make_box(name: str, sx: float, sy: float, sz: float, color: int) -> str:
     return crv
 
 
-def _make_cross_circle(name: str, radius: float, color: int) -> str:
-    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
-    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
-    ticks = [
-        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
-        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
-        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
-        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
-    ]
-    for idx_t, pts in enumerate(ticks):
-        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
-        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
-        cmds.parent(t_shp, crv, shape=True, relative=True)
-        cmds.delete(t_crv)
-    _set_color(crv, color)
-    return crv
-
-
 def _make_diamond(name: str, radius: float, color: int) -> str:
     r = radius
     pts = [
@@ -106,24 +88,6 @@ def _make_diamond(name: str, radius: float, color: int) -> str:
         (0, 0, r), (0, -r, 0), (0, 0, -r), (0, r, 0),
     ]
     crv = cmds.curve(degree=1, point=pts, name=name)
-    _set_color(crv, color)
-    return crv
-
-
-def _make_cross_circle(name: str, radius: float, color: int) -> str:
-    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
-    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
-    ticks = [
-        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
-        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
-        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
-        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
-    ]
-    for idx_t, pts in enumerate(ticks):
-        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
-        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
-        cmds.parent(t_shp, crv, shape=True, relative=True)
-        cmds.delete(t_crv)
     _set_color(crv, color)
     return crv
 
@@ -136,24 +100,6 @@ def _make_arrow_circle(name: str, radius: float, color: int) -> str:
     arr_shp = cmds.listRelatives(arr, shapes=True, fullPath=True)[0]
     cmds.parent(arr_shp, crv, shape=True, relative=True)
     cmds.delete(arr)
-    _set_color(crv, color)
-    return crv
-
-
-def _make_cross_circle(name: str, radius: float, color: int) -> str:
-    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
-    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
-    ticks = [
-        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
-        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
-        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
-        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
-    ]
-    for idx_t, pts in enumerate(ticks):
-        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
-        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
-        cmds.parent(t_shp, crv, shape=True, relative=True)
-        cmds.delete(t_crv)
     _set_color(crv, color)
     return crv
 
@@ -448,6 +394,7 @@ def build_adv_style_rig(
 
         cmds.addAttr(main_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
         cmds.addAttr(main_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
+        cmds.addAttr(main_ctrl, longName="HeelToeCounter", niceName="高跟脚趾回翘角", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
         cmds.connectAttr(f"{main_ctrl}.HeelHeightOffset", f"{heel_lift_grp}.translateY", force=True)
         cmds.addAttr(main_ctrl, longName="kkHeelLiftGroup", dataType="string", keyable=False)
         cmds.setAttr(f"{main_ctrl}.kkHeelLiftGroup", _strip_ns(heel_lift_grp), type="string")
@@ -966,6 +913,22 @@ def _build_leg_rig(
         _set_color(fk_toe_crv, color, line_width=1.8, on_top=True)
         _, fk_toe, _ = _wrap_ctrl(fk_toe_crv, _wpos(j_toes), toe_rot, parent=fk_ank)
         _lock_hide(fk_toe, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
+        fk_toe_parent = (cmds.listRelatives(fk_toe, parent=True, fullPath=True) or [None])[0]
+        if fk_toe_parent and cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True):
+            fk_toe_heel_grp = cmds.ls(
+                cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKToes_{side}_HeelToe"), parent=fk_toe_parent),
+                long=True,
+            )[0]
+            cmds.setAttr(f"{fk_toe_heel_grp}.translate", 0.0, 0.0, 0.0)
+            cmds.setAttr(f"{fk_toe_heel_grp}.rotate", 0.0, 0.0, 0.0)
+            fk_toe = cmds.ls(cmds.parent(fk_toe, fk_toe_heel_grp)[0], long=True)[0]
+            if side == "R":
+                md_fk_toe = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_fkToeHeelNeg_{side}"))
+                cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{md_fk_toe}.input1X", force=True)
+                cmds.setAttr(f"{md_fk_toe}.input2X", -1.0)
+                cmds.connectAttr(f"{md_fk_toe}.outputX", f"{fk_toe_heel_grp}.rotateX", force=True)
+            else:
+                cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{fk_toe_heel_grp}.rotateX", force=True)
 
     # IK Helper Joint Chain (tiny +0.35cm forward knee pre-bend; driven by rootx_ctrl so ZERO DG cycles!)
     ik_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKLegChain_{side}_GRP"), parent=mech_grp), long=True)[0]
@@ -996,6 +959,8 @@ def _build_leg_rig(
     cmds.addAttr(ik_leg_ctrl, longName="HeelPivot", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
     cmds.addAttr(ik_leg_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
     cmds.addAttr(ik_leg_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ik_leg_ctrl, longName="HeelPitchOffset", niceName="单脚高跟倾角偏移", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ik_leg_ctrl, longName="ToeCounterOffset", niceName="单脚脚趾回翘偏移", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
 
     # Reverse Foot Pivots: ik_leg_ctrl -> heel_piv -> toe_piv -> ball_piv -> heel_adapt -> ankle_drv
     heel_piv = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_heelPiv_{side}"), parent=ik_leg_ctrl), long=True)[0]
@@ -1018,9 +983,11 @@ def _build_leg_rig(
     cmds.connectAttr(f"{pma_hh}.output1D", f"{heel_adapt}.translateY", force=True)
 
     pma_hp = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelPitchSum_{side}"))
+    cmds.setAttr(f"{pma_hp}.operation", 1)
     cmds.connectAttr(f"{ik_leg_ctrl}.HeelPitch", f"{pma_hp}.input1D[0]", force=True)
     if cmds.attributeQuery("HeelPitch", node=main_ctrl, exists=True):
         cmds.connectAttr(f"{main_ctrl}.HeelPitch", f"{pma_hp}.input1D[1]", force=True)
+    cmds.connectAttr(f"{ik_leg_ctrl}.HeelPitchOffset", f"{pma_hp}.input1D[2]", force=True)
     cmds.connectAttr(f"{pma_hp}.output1D", f"{heel_adapt}.rotateX", force=True)
 
     toe_tap_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_toeTapDrv_{side}"), parent=toe_piv), long=True)[0]
@@ -1048,11 +1015,17 @@ def _build_leg_rig(
     cmds.connectAttr(f"{ik_leg_ctrl}.FootRoll", f"{sr_toe}.valueX", force=True)
     cmds.connectAttr(f"{sr_toe}.outValueX", f"{toe_piv}.rotateX", force=True)
 
-    # Wire ToeTap
+    # Wire ToeTap + Main.HeelToeCounter + IKLeg.ToeCounterOffset
     md_tap = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_toeTapNeg_{side}"))
     cmds.connectAttr(f"{ik_leg_ctrl}.ToeTap", f"{md_tap}.input1X", force=True)
     cmds.setAttr(f"{md_tap}.input2X", -1.0)
-    cmds.connectAttr(f"{md_tap}.outputX", f"{toe_tap_grp}.rotateX", force=True)
+    pma_ht = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelToeSum_{side}"))
+    cmds.setAttr(f"{pma_ht}.operation", 1)
+    cmds.connectAttr(f"{md_tap}.outputX", f"{pma_ht}.input1D[0]", force=True)
+    if cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True):
+        cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{pma_ht}.input1D[1]", force=True)
+    cmds.connectAttr(f"{ik_leg_ctrl}.ToeCounterOffset", f"{pma_ht}.input1D[2]", force=True)
+    cmds.connectAttr(f"{pma_ht}.output1D", f"{toe_tap_grp}.rotateX", force=True)
 
     # Knee Pole Vector (+Z in front of knees) with Global / Follow space switch (DEFAULT = Follow!)
     pole_pos = (p_knee[0], p_knee[1], p_knee[2] + 40.0)

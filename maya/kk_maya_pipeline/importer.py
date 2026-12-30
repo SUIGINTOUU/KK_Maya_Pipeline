@@ -55,7 +55,7 @@ from .rig_hik import build_humanik_rig
 class ImportOptions:
     scale: float = DEFAULT_SCALE
     shader_type: str = "animeToon"  # 'animeToon', 'standardSurface', or 'lambert'
-    rig_mode: str = "adv_official"  # 'adv_official', 'adv_style', 'hik', or 'none'
+    rig_mode: str = "adv_style"  # 'adv_style', 'adv_official', 'hik', or 'none'
     build_hik: bool = False         # Legacy flag kept for backwards compatibility
     hik_control_rig: bool = True
     build_outfit_ctrl: bool = True
@@ -114,7 +114,7 @@ def _create_skeleton(
     unit_scale: Optional[float] = None,
     out_ledger: Optional[List[dict]] = None,
 ) -> Tuple[Dict[int, str], Dict[str, str]]:
-    """Build Maya joint hierarchy from skeleton.json (v5.0.1 worldMatrix + v4.7 wpos/wrot fallback)."""
+    """Build Maya joint hierarchy from skeleton.json (v5.0 worldMatrix + v4.7 wpos/wrot fallback)."""
     bones = skeleton_data.get("bones", [])
     bone_id_to_node: Dict[int, str] = {}
     bone_name_to_node: Dict[str, str] = {}
@@ -188,7 +188,7 @@ def _create_skeleton(
 
 
 def _tag_part_v5_attrs(mesh_tr: str, part_meta: dict) -> None:
-    """Tag v5.0.1 part metadata (assetClass, isMainHairSlot, negativeScale) onto Maya mesh transform."""
+    """Tag v5.0 part metadata (assetClass, isMainHairSlot, negativeScale) onto Maya mesh transform."""
     if not mesh_tr or not cmds.objExists(mesh_tr):
         return
     try:
@@ -637,7 +637,7 @@ def _import_single_part(
         attach_bid = int(part_meta.get("attachBoneId", 0))
         attach_jnt = bone_id_to_node.get(attach_bid)
 
-        # Commercial Head/Teeth Rigid-Attach Safety Fallback:
+        # Head/Teeth Rigid-Attach Safety Fallback:
         # Custom/separate teeth, canines, tongue, or head parts exported unskinned (or with stale attachBoneId)
         # MUST follow cf_J_MouthCavity / cf_j_head so they never float detached when head or jaw moves!
         cat = str(part_meta.get("category", ""))
@@ -896,13 +896,13 @@ def import_character(
             pass
         skel_grp = _mk_group(f"{prefix}_Skeleton_GRP", root_grp)
         geo_grp = _mk_group(f"{prefix}_Geo_GRP", root_grp)
-        # Commercial rigging standard: prevent skinned geometry from double-transforming if ROOT is moved
+        # Rigging standard: prevent skinned geometry from double-transforming if ROOT is moved
         cmds.setAttr(f"{geo_grp}.inheritsTransform", 0)
         base_grp = _mk_group(f"{prefix}_Base_GRP", geo_grp)
         outfits_grp = _mk_group(f"{prefix}_Outfits_GRP", geo_grp)
         res.root_group = root_grp
 
-        # Create Commercial Display Layers
+        # Create Display Layers
         def _mk_layer(lname: str, display_type: int = 0, visible: bool = True) -> str:
             name_clean = sanitize_maya_name(lname)
             if cmds.objExists(name_clean):
@@ -1325,10 +1325,10 @@ def import_character(
 
         slot_index_to_selector = {int(om.get("slotIndex", i)): i for i, om in enumerate(outfits_to_import)}
 
-        # 5. Commercial Outfit Switcher, 3D Viewport Face GUI Board & Lower-Body Intimate/Nipple Driver
+        # 5. Outfit Switcher, 3D Viewport Face GUI Board & Lower-Body Intimate/Nipple Driver
         _timings["outfits_geo"] = round(_time.perf_counter() - _t0, 3)
         _t0 = _time.perf_counter()
-        log("5/7 构建商用服装穿脱控制器、3D 视口表情板与私处/防穿模驱动...")
+        log("5/7 构建服装穿脱控制器、3D 视口表情板与私处/防穿模驱动...")
         if opts.build_outfit_ctrl and outfits_to_import:
             try:
                 res.outfit_ctrl = build_outfit_controller(
@@ -1423,11 +1423,11 @@ def import_character(
 
         _timings["face_intimate"] = round(_time.perf_counter() - _t0, 3)
         _t0 = _time.perf_counter()
-        # 6. Commercial Secondary FK Chains (Hair/Clothes/Acc/Bust/Butt) + Optional Local-Toggle Physics (Clothes & Acc ONLY!)
+        # 6. Secondary FK Chains (Hair/Clothes/Acc/Bust/Butt) + Optional Local-Toggle Physics (Clothes & Acc ONLY!)
         do_sec_fk = opts.build_secondary_fk or opts.build_physics
         if do_sec_fk:
             do_dyn = opts.enable_clothes_acc_physics and (opts.physics_mode != "fk_only")
-            mode_desc = "商用 FK 链 + 服装/饰品局部可控无损物理层 (默认关闭)" if do_dyn else "纯商用 FK 控制链"
+            mode_desc = "次级 FK 链 + 服装/饰品局部可控无损物理层 (默认关闭)" if do_dyn else "纯次级 FK 控制链"
             log(f"6/7 构建头发/飘带/裙摆/饰品次级控制 ({mode_desc})...")
             phys_path = os.path.join(base_dir, manifest.get("physics", "physics.json"))
             phys_data = _load_json(phys_path)
@@ -1546,7 +1546,7 @@ def import_character(
             if hits:
                 res.physics_ctrl = hits[0]
 
-        # 8. Commercial Overhead Pinyin Master Controller (`*_Touding_Zongkong`) above Head
+        # 8. Overhead Pinyin Master Controller (`*_Touding_Zongkong`) above Head
         _timings["trunk_rig"] = round(_time.perf_counter() - _t0, 3)
         _t0 = _time.perf_counter()
         face_board_off = on_face_info.get("board_off") if isinstance(on_face_info.get("board_off"), str) else None
@@ -1634,7 +1634,7 @@ def import_character(
                     break
             if getattr(opts, "auto_fix_high_heels", True):
                 h_res = apply_high_heel_grounding(
-                    prefix, enable=True, heel_meta=slot_heel_meta, bone_name_to_node=bone_name_to_node
+                    prefix, enable=True, heel_meta=slot_heel_meta, bone_name_to_node=bone_name_to_node, record_baseline=True
                 )
                 res.extra["heelMeta"] = h_res
                 if h_res.get("isHighHeel"):

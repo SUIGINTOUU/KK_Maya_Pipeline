@@ -337,14 +337,16 @@ def main():
         cam_info = create_handheld_cinema_camera(name="Smoke_Cam", sway_amp=1.0, sway_rate=1.0, enable_dof=True, prefix=prefix)
         state["cam_info"] = cam_info
         cam = cam_info["camera"]
+        sway_node = cam_info.get("sway_group") or cam
+        assert not (cmds.listConnections(f"{cam}.ty", s=True, d=False) or []), "camera.ty must stay free for artist keying"
         build_fps = float(cam_info["fps_at_build"])
         cmds.currentTime(0, edit=True)
-        ty0 = float(cmds.getAttr(f"{cam}.ty"))
+        ty0 = float(cmds.getAttr(f"{sway_node}.ty"))
         # Advance 1 full real second (build_fps frames) -> must return to initial phase!
         cmds.currentTime(build_fps, edit=True)
-        ty1 = float(cmds.getAttr(f"{cam}.ty"))
+        ty1 = float(cmds.getAttr(f"{sway_node}.ty"))
         cmds.currentTime(build_fps * 0.25, edit=True)
-        ty_q = float(cmds.getAttr(f"{cam}.ty"))
+        ty_q = float(cmds.getAttr(f"{sway_node}.ty"))
         assert abs(ty1 - ty0) < 0.05, f"cam sway period drift @ {build_fps}fps: ty0={ty0:.4f}, ty1={ty1:.4f}"
         assert abs(ty_q - ty0) > 0.2, f"cam sway flat @ quarter period: ty0={ty0:.4f}, ty_q={ty_q:.4f}"
 
@@ -353,10 +355,11 @@ def main():
             cmds.currentUnit(time=unit)
             ci = create_handheld_cinema_camera(name=f"Smoke_Cam_{int(expected_fps)}", sway_amp=1.0, sway_rate=1.0, enable_dof=True, prefix=prefix)
             assert abs(ci["fps_at_build"] - expected_fps) < 0.01, f"expected {expected_fps}, got {ci['fps_at_build']}"
+            sn = ci.get("sway_group") or ci["camera"]
             cmds.currentTime(0, edit=True)
-            a0 = float(cmds.getAttr(f"{ci['camera']}.ty"))
+            a0 = float(cmds.getAttr(f"{sn}.ty"))
             cmds.currentTime(expected_fps, edit=True)
-            a1 = float(cmds.getAttr(f"{ci['camera']}.ty"))
+            a1 = float(cmds.getAttr(f"{sn}.ty"))
             assert abs(a1 - a0) < 0.05, f"{unit} ({expected_fps}fps) sway drift: {a0:.4f} vs {a1:.4f}"
 
         # Verify BreathPulse DG graph responds when enabled at 24fps & 30fps

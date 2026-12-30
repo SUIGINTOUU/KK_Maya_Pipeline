@@ -14,6 +14,23 @@ try:
 except ImportError:
     from PySide2 import QtCore, QtWidgets
 
+_SPACE_LABEL_CN = {
+    "body": "跟随身体 (Body)",
+    "bone": "跟随部位骨骼 (Bone)",
+    "waist": "跟随腰部 (Waist)",
+    "hand_l": "跟随左手 (Hand_L)",
+    "hand_r": "跟随右手 (Hand_R)",
+    "world": "留在世界原地 (World)",
+    "followattach": "跟随原挂点 (FollowAttach)",
+    "head": "跟随头部 (Head)",
+}
+
+
+def _pretty_space_label(raw: str, idx: int) -> str:
+    clean = str(raw or "").split("=")[0].strip()
+    mapped = _SPACE_LABEL_CN.get(clean.lower())
+    return f"{idx}: {mapped}" if mapped else f"{idx}: {clean or f'选项 {idx}'}"
+
 
 def _build_shot_sculpt_group(dlg, lay):
     sc_box = QtWidgets.QGroupBox("一键捏穿模 / 镜头修型 (ShotSculpt · 蒙皮后修正 BlendShape)")
@@ -43,12 +60,12 @@ def _build_shot_sculpt_group(dlg, lay):
     sr2 = QtWidgets.QHBoxLayout()
     dlg.btn_sculpt_begin = QtWidgets.QPushButton("开始修型 (当前选中网格)")
     dlg.btn_sculpt_begin.setMinimumHeight(32)
-    dlg.btn_sculpt_begin.setToolTip("在选中网格的 skinCluster 之后挂载/复用 ShotSculpt_BS 并进入软选择顶点模式")
+    dlg.btn_sculpt_begin.setToolTip("在选中网格的 skinCluster 之后挂载/复用 ShotSculpt_BS、自动解锁参考层并进入软选择顶点模式")
     dlg.btn_sculpt_begin.clicked.connect(lambda: on_begin_shot_sculpt(dlg))
     dlg.btn_sculpt_finish = QtWidgets.QPushButton("完成并 K 帧烘焙")
     dlg.btn_sculpt_finish.setMinimumHeight(32)
     dlg.btn_sculpt_finish.setEnabled(False)
-    dlg.btn_sculpt_finish.setToolTip("将顶点位移烘焙为独立 BlendShape 目标并自动 K 出 0→1→0 平滑曲线")
+    dlg.btn_sculpt_finish.setToolTip("将顶点位移烘焙为独立 BlendShape 目标并自动 K 出 0→1→0 平滑曲线，随后还原锁定层")
     dlg.btn_sculpt_finish.clicked.connect(lambda: on_finish_shot_sculpt(dlg))
     sr2.addWidget(dlg.btn_sculpt_begin)
     sr2.addWidget(dlg.btn_sculpt_finish)
@@ -157,12 +174,12 @@ def _build_undress_group(dlg, lay):
     un_box = QtWidgets.QGroupBox("互动脱衣与衣物变形 (cloth_undress · 先选服装网格/顶点)")
     un_v = QtWidgets.QVBoxLayout(un_box)
     ur_p = QtWidgets.QHBoxLayout()
-    ur_p.addWidget(QtWidgets.QLabel("图钉半径 (创建时):"))
+    ur_p.addWidget(QtWidgets.QLabel("拉环/斥衣球半径:"))
     dlg.dsb_pin_radius = QtWidgets.QDoubleSpinBox()
     dlg.dsb_pin_radius.setRange(0.5, 40.0)
     dlg.dsb_pin_radius.setSingleStep(0.5)
     dlg.dsb_pin_radius.setValue(6.0)
-    dlg.dsb_pin_radius.setToolTip("radius_cm 为创建时参数，创建后如需修改范围请删除重建（控制器已去除无连接假 Radius 属性）")
+    dlg.dsb_pin_radius.setToolTip("贴皮拉环或斥衣球创建时的作用半径 (cm，radius_cm 为创建时参数，拉环创建后如需修改范围请删除重建)")
     ur_p.addWidget(dlg.dsb_pin_radius)
     ur_p.addWidget(QtWidgets.QLabel("贴肤偏移:"))
     dlg.dsb_pin_offset = QtWidgets.QDoubleSpinBox()
@@ -179,15 +196,15 @@ def _build_undress_group(dlg, lay):
     ur_p.addWidget(dlg.cmb_patch_side)
     un_v.addLayout(ur_p)
 
-    lbl_pin_note = QtWidgets.QLabel("提示：贴皮滑动拉环 radius_cm 为创建时参数，创建后如需修改范围请删除重建。")
+    lbl_pin_note = QtWidgets.QLabel("提示：贴皮拉环半径为创建时参数；创建斥衣球时先选服装、再加选目标手/腿可直接挂载。")
     un_v.addWidget(lbl_pin_note)
 
     ug = QtWidgets.QGridLayout()
     btns = (
-        ("创建贴滑拉衣图钉", "基于选中服装顶点或网格创建 60fps 贴滑拉衣图钉（radius_cm 为创建时参数，创建后如需修改范围请删除重建）", lambda: _on_undress_pin(dlg)),
-        ("切开居中拉链 (保权重)", "沿 X=0 切开选中服装并生成 ZipperOpen 控制器 (cut_garment_center_zipper)", lambda: _on_undress_zip(dlg)),
-        ("创建斥衣球", "为选中服装创建 60fps 推开布料球形变形器 (create_cloth_repel_ball)", lambda: _on_undress_repel(dlg)),
-        ("下装转 nCloth 脱下", "将选中裙/内裤转为低摩擦 nCloth 下落模拟 (setup_ncloth_undress_lower)", lambda: _on_undress_ncloth(dlg)),
+        ("创建贴滑拉衣图钉", "基于选中服装顶点或网格创建 60fps 贴滑拉衣图钉（使用本区『拉环/斥衣球半径』）", lambda: _on_undress_pin(dlg)),
+        ("切开居中拉链 (保权重)", "沿正前方中线剪开选中上衣（后背完整保留）并生成 ZipperOpen 控制器与左右拉环", lambda: _on_undress_zip(dlg)),
+        ("创建斥衣球", "为选中服装创建 60fps 推开布料球（使用本区半径；同时选第 2 个物体可直接挂到该手/腿上）", lambda: _on_undress_repel(dlg)),
+        ("下装转 nCloth 脱下", "将选中裙/内裤转为跟随身体的低摩擦 nCloth 下落模拟（脱衣前 100% 跟随动作）", lambda: _on_undress_ncloth(dlg)),
         ("烘焙 nCloth 缓存", "将当前脱衣 nCloth 烘焙为 nCache 恢复 60fps (bake_undress_ncloth_to_cache)", lambda: _on_undress_bake(dlg)),
         ("复制为手持衣物", "按当前姿态复制服装为可抓取的手持布料 (duplicate_garment_as_handheld_cloth)", lambda: _on_undress_handheld(dlg)),
         ("创建可揭贴片", "创建无物理卷边可揭胸贴/绷带贴片 (setup_peelable_patch)", lambda: _on_undress_patch(dlg)),
@@ -244,17 +261,22 @@ def _build_overlap_and_snap_groups(dlg, lay):
     an_box = QtWidgets.QGroupBox("无缝空间 / IK-FK 切换 / 钉帧与饰品拆分")
     an_v = QtWidgets.QVBoxLayout(an_box)
     ar_sp = QtWidgets.QHBoxLayout()
-    ar_sp.addWidget(QtWidgets.QLabel("Space 目标索引:"))
-    dlg.spn_space_val = QtWidgets.QSpinBox()
-    dlg.spn_space_val.setRange(0, 10)
-    dlg.spn_space_val.setValue(0)
-    dlg.spn_space_val.setToolTip("无缝切换选中控制器 Space 属性时的目标枚举索引 (new_value)")
-    ar_sp.addWidget(dlg.spn_space_val)
-    btn_sp_sw = QtWidgets.QPushButton("无缝切换 Space")
-    btn_sp_sw.setToolTip("保持当前世界姿态不跳变并切换 Space 属性 (switch_space_seamless)")
+    ar_sp.addWidget(QtWidgets.QLabel("目标跟随:"))
+    dlg.cmb_space_val = QtWidgets.QComboBox()
+    dlg.cmb_space_val.setToolTip("选择要无缝切换到的目标跟随空间（点『读取选中』可自动加载当前控制器的真实中文选项，支持 Space / AttachToHand / FollowAttach）")
+    for idx_d, raw_d in enumerate(("Body", "Hand_L", "Hand_R", "World")):
+        dlg.cmb_space_val.addItem(_pretty_space_label(raw_d, idx_d), idx_d)
+    ar_sp.addWidget(dlg.cmb_space_val, 1)
+    btn_sp_read = QtWidgets.QPushButton("读取选中")
+    btn_sp_read.setToolTip("自动检测视口选中控制器的 Space / AttachToHand / FollowAttach 属性并刷新下拉菜单")
+    btn_sp_read.clicked.connect(lambda: _on_refresh_space_options(dlg))
+    ar_sp.addWidget(btn_sp_read)
+    btn_sp_sw = QtWidgets.QPushButton("无缝切换空间")
+    btn_sp_sw.setToolTip("保持当前世界姿态原地不动并切换跟随空间（自动兼容贴皮拉环、饰品、软肉球与可撕乳贴）")
     btn_sp_sw.clicked.connect(lambda: _on_anim_switch_space(dlg))
     ar_sp.addWidget(btn_sp_sw)
     an_v.addLayout(ar_sp)
+    dlg._detected_space_attr = ""
 
     ar_ik = QtWidgets.QHBoxLayout()
     ar_ik.addWidget(QtWidgets.QLabel("肢体:"))
@@ -282,8 +304,8 @@ def _build_overlap_and_snap_groups(dlg, lay):
     dlg.dsb_floor_y.setToolTip("FK 腿部烘焙到防滑 IK 时的地面高度 clamp (floor_y)")
     ar_fl.addWidget(dlg.dsb_floor_y)
     for lbl, tip, cb in (
-        ("世界钉帧", "将选中 IK 手/脚控制器在当前帧至结束帧钉死在世界空间 (pin_ctrl_world_range)", lambda: _on_anim_pin_world(dlg)),
-        ("FK腿烘焙贴地IK", "将当前角色 FK 双腿烘焙为贴地防滑 IK (bake_fk_legs_to_grounded_ik)", lambda: _on_anim_bake_legs_ik(dlg)),
+        ("钉死手脚 (原地/贴物体)", "选 1 个控制器=钉死在当前世界原地；先选控制器再加选床/道具/另一角色部位=钉死在第 2 个物体上 (当前帧→结束帧)", lambda: _on_anim_pin_world(dlg)),
+        ("FK腿烘焙贴地IK", "将当前角色 FK 双腿烘焙为贴地防滑 IK（按绑定站姿脚踝高度贴地，中途悬空帧点也不漂浮）", lambda: _on_anim_bake_legs_ik(dlg)),
     ):
         b = QtWidgets.QPushButton(lbl)
         b.setToolTip(tip)
@@ -337,33 +359,42 @@ def _build_camera_playblast_group(dlg, lay):
     dlg.dsb_cam_fstop.setToolTip("电影相机景深光圈值 fStop")
     r2.addWidget(dlg.dsb_cam_fstop)
     dlg.btn_create_cinema_cam = QtWidgets.QPushButton("新建电影晃动相机")
-    dlg.btn_create_cinema_cam.setToolTip("创建带对焦定位器景深 DOF 与纯 DG 按真实时间换算呼吸微晃的电影摄影机")
+    dlg.btn_create_cinema_cam.setToolTip("创建带外层晃动组的电影摄影机（可直接 Alt 自由转视角构图与打帧，微晃自动叠加）")
     dlg.btn_create_cinema_cam.clicked.connect(lambda: _on_create_cinema_camera(dlg))
     r2.addWidget(dlg.btn_create_cinema_cam, 1)
     cv.addLayout(r2)
 
     r3 = QtWidgets.QHBoxLayout()
-    dlg.chk_pb_depth = QtWidgets.QCheckBox("输出 ComfyUI 深度图 (Z-Depth PNG)")
+    r3.addWidget(QtWidgets.QLabel("分辨率:"))
+    dlg.cmb_pb_res = QtWidgets.QComboBox()
+    dlg.cmb_pb_res.setToolTip("选择纯净高清拍屏与深度图的输出分辨率（默认 1080p）")
+    for res_lbl, res_wh in (("1920×1080 (1080p)", (1920, 1080)), ("1280×720 (720p)", (1280, 720)), ("2560×1440 (2K)", (2560, 1440))):
+        dlg.cmb_pb_res.addItem(res_lbl, res_wh)
+    r3.addWidget(dlg.cmb_pb_res)
+    dlg.chk_pb_depth = QtWidgets.QCheckBox("同时输出 ComfyUI 深度图")
     dlg.chk_pb_depth.setChecked(False)
-    dlg.chk_pb_depth.setToolTip("勾选后在同一镜头同步导出近白远黑 Z-Depth 灰度序列供 ComfyUI ControlNet 精修，拍后自动恢复原材质与轻量视口")
+    dlg.chk_pb_depth.setToolTip("勾选后同步导出近白远黑 Z-Depth 灰度序列（自动跳过眼线/眉毛/鼻线/泪滴片防成实心砖）")
     r3.addWidget(dlg.chk_pb_depth)
-    r3.addWidget(QtWidgets.QLabel("近距:"))
+    cv.addLayout(r3)
+
+    r4 = QtWidgets.QHBoxLayout()
+    r4.addWidget(QtWidgets.QLabel("深度近距 (cm):"))
     dlg.dsb_pb_near = QtWidgets.QDoubleSpinBox()
     dlg.dsb_pb_near.setRange(1.0, 2000.0)
     dlg.dsb_pb_near.setValue(40.0)
     dlg.dsb_pb_near.setToolTip("Z-Depth 映射为纯白 (1.0) 的最近相机距离 (cm)")
-    r3.addWidget(dlg.dsb_pb_near)
-    r3.addWidget(QtWidgets.QLabel("远距:"))
+    r4.addWidget(dlg.dsb_pb_near)
+    r4.addWidget(QtWidgets.QLabel("深度远距 (cm):"))
     dlg.dsb_pb_far = QtWidgets.QDoubleSpinBox()
     dlg.dsb_pb_far.setRange(10.0, 10000.0)
     dlg.dsb_pb_far.setValue(500.0)
     dlg.dsb_pb_far.setToolTip("Z-Depth 映射为纯黑 (0.0) 的最远相机距离 (cm)")
-    r3.addWidget(dlg.dsb_pb_far)
-    cv.addLayout(r3)
+    r4.addWidget(dlg.dsb_pb_far)
+    cv.addLayout(r4)
 
     dlg.btn_tab8_hq_playblast = QtWidgets.QPushButton("高清拍屏 (VP2 AO/8xMSAA · 拍完自动还原流畅视口)")
     dlg.btn_tab8_hq_playblast.setMinimumHeight(32)
-    dlg.btn_tab8_hq_playblast.setToolTip("调用 configure_vp2_hq_playblast 拍屏（可选同步导出 ComfyUI 深度图），结束自动调用 restore_vp2_state 还原轻量视口")
+    dlg.btn_tab8_hq_playblast.setToolTip("调用 configure_vp2_hq_playblast 拍屏（可选同步导出纯净 ComfyUI 深度图），结束自动调用 restore_vp2_state 还原轻量视口")
     dlg.btn_tab8_hq_playblast.clicked.connect(lambda: on_run_clean_playblast(dlg))
     cv.addWidget(dlg.btn_tab8_hq_playblast)
     lay.addWidget(cam_box)
@@ -472,7 +503,7 @@ def _on_create_contact_squish(dlg):
 def refresh_squish_list(dlg, select_ctrl: Optional[str] = None):
     if not hasattr(dlg, "lst_squish_ctrls"):
         return
-    ctrls = sorted(cmds.ls("*_Squish_*_CTRL", type="transform", long=True) or [])
+    ctrls = sorted(cmds.ls("*_Squish_*_CTRL", type="transform", long=True, recursive=True) or [])
     dlg._squish_ctrls = list(ctrls)
     dlg.lst_squish_ctrls.blockSignals(True)
     try:
@@ -558,7 +589,7 @@ def _on_undress_pin(dlg):
     from .cloth_undress import create_surface_slide_pin
     try:
         res = create_surface_slide_pin(None, float(dlg.dsb_pin_radius.value()), float(dlg.dsb_pin_offset.value()), dlg._active_char_prefix() or "")
-        dlg._append_log(f"[拉衣图钉] 已创建: {res.get('ctrl', '')} (服装: {res.get('garment', '')}；radius_cm 为创建时参数)")
+        dlg._append_log(f"[拉衣图钉] 已创建: {res.get('ctrl', '')} (服装: {res.get('garment', '')}；半径 {res.get('radius_cm', 0):.1f}cm)")
     except Exception as exc:
         dlg._append_log(f"[拉衣图钉] 失败: {exc}")
 
@@ -575,8 +606,13 @@ def _on_undress_zip(dlg):
 def _on_undress_repel(dlg):
     from .cloth_undress import create_cloth_repel_ball
     try:
-        res = create_cloth_repel_ball(None, None, float(dlg.dsb_squish_radius.value()), dlg._active_char_prefix() or "")
-        dlg._append_log(f"[斥衣球] 已创建: {res.get('ctrl', '')} (服装: {res.get('garment', '')})")
+        sel = cmds.ls(selection=True, type="transform", long=True) or []
+        garment = sel[0] if len(sel) >= 1 else None
+        attach_to = sel[1] if len(sel) >= 2 else None
+        rad = float(dlg.dsb_pin_radius.value())
+        res = create_cloth_repel_ball(garment, attach_to, rad, dlg._active_char_prefix() or "")
+        ext = f"，已挂载到 {attach_to.split('|')[-1]}" if attach_to else ""
+        dlg._append_log(f"[斥衣球] 已创建: {res.get('ctrl', '')} (服装: {res.get('garment', '')}，半径 {rad:.1f}cm{ext})")
     except Exception as exc:
         dlg._append_log(f"[斥衣球] 失败: {exc}")
 
@@ -585,7 +621,7 @@ def _on_undress_ncloth(dlg):
     from .cloth_undress import setup_ncloth_undress_lower
     try:
         res = setup_ncloth_undress_lower(None, dlg._active_char_prefix() or "")
-        dlg._append_log(f"[nCloth脱衣] 已建立: {res.get('undress_ctrl', '')} / {res.get('ncloth', '')}")
+        dlg._append_log(f"[nCloth脱衣] 已建立: {res.get('undress_ctrl', '')} / {res.get('ncloth', '')}（已联动实时蒙皮服装）")
     except Exception as exc:
         dlg._append_log(f"[nCloth脱衣] 失败: {exc}")
 
@@ -640,11 +676,43 @@ def _on_overlap_clear(dlg):
     dlg._append_log("[惯性烘焙] 已删除 KK_Overlap_Layer。" if clear_overlap_layer("KK_Overlap_Layer") else "[惯性烘焙] 当前场景无 KK_Overlap_Layer。")
 
 
-def _on_anim_switch_space(dlg):
-    from .anim_snap import switch_space_seamless
+def _on_refresh_space_options(dlg):
+    from .anim_snap import detect_space_attr
     try:
-        ok = switch_space_seamless(None, "Space", int(dlg.spn_space_val.value()), True)
-        dlg._append_log(f"[空间切换] {'已无缝切换 Space=' + str(dlg.spn_space_val.value()) if ok else '切换未生效'}")
+        node, attr_name, labels = detect_space_attr(None)
+        if not attr_name or not labels:
+            dlg._detected_space_attr = ""
+            dlg._append_log(f"[空间切换] {node.split('|')[-1]} 未检测到 Space / AttachToHand / FollowAttach 枚举属性。")
+            return
+        dlg._detected_space_attr = attr_name
+        cur_val = int(cmds.getAttr(f"{node}.{attr_name}"))
+        dlg.cmb_space_val.blockSignals(True)
+        try:
+            dlg.cmb_space_val.clear()
+            for idx_e, raw_e in enumerate(labels):
+                dlg.cmb_space_val.addItem(_pretty_space_label(raw_e, idx_e), idx_e)
+            if 0 <= cur_val < dlg.cmb_space_val.count():
+                dlg.cmb_space_val.setCurrentIndex(cur_val)
+        finally:
+            dlg.cmb_space_val.blockSignals(False)
+        dlg._append_log(f"[空间切换] 已读取 {node.split('|')[-1]}.{attr_name}（当前={cur_val}，共 {len(labels)} 项）。")
+    except Exception as exc:
+        dlg._append_log(f"[空间切换] 读取失败: {exc}")
+
+
+def _on_anim_switch_space(dlg):
+    from .anim_snap import detect_space_attr, switch_space_seamless
+    try:
+        node, attr_name, labels = detect_space_attr(None)
+        if not attr_name:
+            raise RuntimeError(f"节点 {node.split('|')[-1]} 不存在空间切换属性（Space / AttachToHand / FollowAttach）。")
+        raw_idx = dlg.cmb_space_val.currentData()
+        target_idx = int(raw_idx) if raw_idx is not None else int(dlg.cmb_space_val.currentIndex())
+        if labels and target_idx >= len(labels):
+            target_idx = len(labels) - 1
+        ok = switch_space_seamless(node, attr_name, target_idx, True)
+        lbl_txt = _pretty_space_label(labels[target_idx], target_idx) if (labels and 0 <= target_idx < len(labels)) else str(target_idx)
+        dlg._append_log(f"[空间切换] {'已无缝切换 ' + node.split('|')[-1] + '.' + attr_name + ' -> ' + lbl_txt if ok else '切换未生效'}")
     except Exception as exc:
         dlg._append_log(f"[空间切换] 失败: {exc}")
 
@@ -662,10 +730,13 @@ def _on_anim_match_ik_fk(dlg, to_ik: bool):
 def _on_anim_pin_world(dlg):
     from .anim_snap import pin_ctrl_world_range
     try:
-        res = pin_ctrl_world_range(None, None, None, None)
-        dlg._append_log(f"[世界钉帧] 已钉死 {res.get('ctrl')} 帧范围 {res.get('range')} -> {res.get('target')}")
+        sel = cmds.ls(selection=True, type="transform", long=True) or []
+        ctrl = sel[0] if len(sel) >= 1 else None
+        target = sel[1] if len(sel) >= 2 else None
+        res = pin_ctrl_world_range(ctrl, None, None, target)
+        dlg._append_log(f"[钉死手脚] 已钉死 {res.get('ctrl')} 帧范围 {res.get('range')} -> {res.get('target')}")
     except Exception as exc:
-        dlg._append_log(f"[世界钉帧] 失败: {exc}")
+        dlg._append_log(f"[钉死手脚] 失败: {exc}")
 
 
 def _on_anim_bake_legs_ik(dlg):
@@ -699,8 +770,8 @@ def _on_create_cinema_camera(dlg):
             prefix=dlg._active_char_prefix() or None,
         )
         dlg._append_log(
-            f"[电影相机] 已创建 {res.get('camera')}（对焦器 {res.get('focus_locator')}，DOF={res.get('dof_enabled')}，"
-            f"微晃节点={res.get('oscillator')} @ {res.get('fps_at_build'):g}fps）。"
+            f"[电影相机] 已创建 {res.get('camera')}（晃动父组 {res.get('sway_group')}，对焦器 {res.get('focus_locator')}，"
+            f"DOF={res.get('dof_enabled')}，微晃节点={res.get('oscillator')} @ {res.get('fps_at_build'):g}fps；相机本体可自由推拉旋转）。"
         )
     except Exception as exc:
         dlg._append_log(f"[电影相机] 创建失败: {exc}")
@@ -711,8 +782,12 @@ def on_run_clean_playblast(dlg):
     export_depth = bool(dlg.chk_pb_depth.isChecked()) if hasattr(dlg, "chk_pb_depth") else False
     near_cm = float(dlg.dsb_pb_near.value()) if hasattr(dlg, "dsb_pb_near") else 40.0
     far_cm = float(dlg.dsb_pb_far.value()) if hasattr(dlg, "dsb_pb_far") else 500.0
+    res_wh = dlg.cmb_pb_res.currentData() if hasattr(dlg, "cmb_pb_res") else (1920, 1080)
+    w, h = res_wh if (isinstance(res_wh, (tuple, list)) and len(res_wh) == 2) else (1920, 1080)
     try:
         res = run_clean_hd_playblast(
+            width=int(w),
+            height=int(h),
             export_depth_pass=export_depth,
             depth_near_cm=near_cm,
             depth_far_cm=far_cm,
@@ -720,9 +795,10 @@ def on_run_clean_playblast(dlg):
         )
         vp = res.get("vp2_info") or {}
         dlg._append_log(
-            f"[高清拍屏] VP2={vp.get('transparency')}/{vp.get('aa_samples')}xMSAA, "
+            f"[高清拍屏] {w}x{h} | VP2={vp.get('transparency')}/{vp.get('aa_samples')}xMSAA, "
             f"Beauty={res.get('beauty_path') or '(batch)'}, "
-            f"Depth={res.get('depth_path') or ('未勾选' if not export_depth else '(batch)')}, "
+            f"Depth={res.get('depth_path') or ('未勾选' if not export_depth else '(batch)')} "
+            f"(已自动跳过 {res.get('skipped_depth_cards', 0)} 个透明面片), "
             f"已还原视口={res.get('restored_vp2')}。"
         )
     except Exception as exc:

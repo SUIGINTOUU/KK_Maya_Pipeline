@@ -45,7 +45,16 @@ def _resolve_mesh_pair(mesh_tr: Optional[str] = None) -> Tuple[str, str]:
         if not pars:
             raise ValueError(f"网格形状无父变换节点: {node}")
         tr = pars[0]
-        shp = node
+        if cmds.getAttr(f"{node}.intermediateObject"):
+            shps = [
+                s for s in (cmds.listRelatives(tr, shapes=True, type="mesh", fullPath=True) or [])
+                if not cmds.getAttr(f"{s}.intermediateObject")
+            ]
+            if not shps:
+                raise ValueError(f"对象不包含可见多边形网格形状: {tr}")
+            shp = shps[0]
+        else:
+            shp = node
     else:
         tr = node
         shps = [
@@ -243,6 +252,9 @@ def begin_shot_sculpt(mesh_tr: Optional[str] = None, soft_radius: float = 3.5) -
 
     try:
         bs_node = _ensure_shot_sculpt_bs(tr, shp)
+        # Re-resolve live visible shape after blendShape insertion: on a mesh's very first deformer,
+        # Maya converts the original shape into an intermediateObject and spawns a new visible output shape.
+        tr, shp = _resolve_mesh_pair(tr)
         frame = float(cmds.currentTime(q=True))
         tgt_idx = _next_target_index(bs_node)
         tgt_name = _unique_target_name(bs_node, frame)
@@ -281,6 +293,7 @@ def begin_shot_sculpt(mesh_tr: Optional[str] = None, soft_radius: float = 3.5) -
     return {
         "ok": True,
         "mesh_tr": tr,
+        "mesh_shape": shp,
         "bs_node": bs_node,
         "frame": frame,
         "target_index": tgt_idx,
@@ -322,6 +335,8 @@ def finish_shot_sculpt(fade_in: int = 6, fade_out: int = 6) -> Dict[str, Any]:
     restored_layers: List[str] = []
 
     try:
+        if cmds.objExists(tr) and (not cmds.objExists(shp) or cmds.getAttr(f"{shp}.intermediateObject")):
+            tr, shp = _resolve_mesh_pair(tr)
         if not cmds.objExists(shp) or not cmds.objExists(bs_node):
             raise RuntimeError("修型目标网格或 BlendShape 节点已不存在，会话已重置。")
 

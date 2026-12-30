@@ -1,9 +1,9 @@
-"""Commercial 5-Tab PySide6 / PySide2 Maya Picker & Importer GUI (v3.3).
+"""8-Tab PySide6 / PySide2 Maya Picker & Importer GUI (v5.0.2+).
 
 Tabs:
-1. 导入与绑定 (Import & Rig): Official ADV / ADV-Style / HIK, Secondary FK + Clothes/Acc-Only Local Physics, animeToon Shader
+1. 导入与绑定 (Import & Rig): Built-in ADV-Style (Mainline) + Frozen Official ADV / HIK, Secondary FK + Clothes/Acc-Only Local Physics, animeToon Shader
 2. 服装切换与穿脱 (Outfit & Intimate): OutfitSlot, 9 garments Off/Half/On, Accessories, Auto BodyAlphaMask, AutoFlattenNipple, Intimate Driver
-3. 商用表情 Picker (Face): Quick Mood Presets, Sliders (synced with Side Board + On-Face Pinyin Controls), FX toggles
+3. 表情 Picker (Face): Quick Mood Presets, Sliders (synced with Side Board + On-Face Pinyin Controls), FX toggles
 4. 飘带FK与局部物理 (Secondary FK & Local Physics): Global + Category + Per-Chain Local Dyn_* Off switches & Select-Entire-Chain tools
 5. 头顶总控开关 (Touding_Zongkong): Individual Pinyin visibility toggles for every controller/panel/FK/model lock!
 """
@@ -40,10 +40,10 @@ def list_scene_character_prefixes() -> List[Dict[str, object]]:
     seen = set()
     items: List[Dict[str, object]] = []
     for pat, suf in (
-        (("*_Skeleton_GRP", "*:*_Skeleton_GRP", "*:*:*_Skeleton_GRP"), "_Skeleton_GRP"),
-        (("*_Main", "*:*_Main", "*:*:*_Main"), "_Main"),
+        ("*_Skeleton_GRP", "_Skeleton_GRP"),
+        ("*_Main", "_Main"),
     ):
-        for grp in sorted(cmds.ls(*pat, type="transform") or []):
+        for grp in sorted(cmds.ls(pat, type="transform", recursive=True) or []):
             short = grp.split("|")[-1]
             if not short.endswith(suf) or short.endswith("_ADV:Main"):
                 continue
@@ -64,7 +64,7 @@ def list_scene_character_prefixes() -> List[Dict[str, object]]:
     items.sort(key=lambda d: str(d["prefix"]))
     return items
 
-# Commercial Quick Mood Presets -> {control_id: value_or_tuple}
+# Quick Mood Presets -> {control_id: value_or_tuple}
 # Supports: JOY_*=(nx, ny) in [-1..1], _SLD_*=0..1, or CTRL_Face attrs
 MOOD_PRESETS: List[tuple] = [
     ("默认", {}),
@@ -240,15 +240,16 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         row_rig = QtWidgets.QHBoxLayout()
         row_rig.addWidget(QtWidgets.QLabel("身体主绑定:"))
         self.cmb_rig_mode = QtWidgets.QComboBox()
+        self.cmb_rig_mode.setToolTip("选择身体主绑定模式：内置 ADV-Style 为唯一维护主线；官方 ADV 与 HumanIK 已冻结仅作兼容保留")
         adv_found = find_adv_install_dir()
-        if adv_found:
-            self.cmb_rig_mode.addItem("官方 AdvancedSkeleton 自动拟合驱动 + 扭转骨 (已检测到本机 ADV，推荐)", "adv_official")
-            self.cmb_rig_mode.addItem("ADV 风格内置控制绑定 (免插件备用)", "adv_style")
-        else:
-            self.cmb_rig_mode.addItem("ADV 风格内置控制绑定 (IK/FK/脚部滚转/手指/视线，免插件推荐)", "adv_style")
-            self.cmb_rig_mode.addItem("官方 AdvancedSkeleton 自动拟合驱动 (未检测到 ADV，将自动回退内置)", "adv_official")
-        self.cmb_rig_mode.addItem("Maya HumanIK (HIK 全身骨骼 + Control Rig)", "hik")
+        self.cmb_rig_mode.addItem("ADV 风格内置控制绑定 (主线默认 · IK/FK/高跟/手指/视线)", "adv_style")
         self.cmb_rig_mode.addItem("仅保留原蒙皮骨骼 (无额外控制器)", "none")
+        if adv_found:
+            self.cmb_rig_mode.addItem("官方 AdvancedSkeleton 自动拟合驱动 (已冻结/兼容保留 · 已检测到本机 ADV)", "adv_official")
+        else:
+            self.cmb_rig_mode.addItem("官方 AdvancedSkeleton 自动拟合驱动 (已冻结/兼容保留 · 未检测到 ADV 将回退内置)", "adv_official")
+        self.cmb_rig_mode.addItem("Maya HumanIK 全身骨骼 + Control Rig (已冻结/兼容保留)", "hik")
+        self.cmb_rig_mode.setCurrentIndex(0)
         row_rig.addWidget(self.cmb_rig_mode, 1)
 
         self.chk_outfit_ctrl = QtWidgets.QCheckBox("创建服装槽位与穿/半/脱控制器 (CTRL_Outfit)")
@@ -311,6 +312,17 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         heel_row.addWidget(btn_heel_on)
         heel_row.addWidget(btn_heel_off)
         lay.addLayout(heel_row)
+
+        heel_quick_row = QtWidgets.QHBoxLayout()
+        btn_heel_restore = QtWidgets.QPushButton("按基准还原高跟")
+        btn_heel_restore.setToolTip("将选中角色（支持 Reference 命名空间）的 Main 高跟属性恢复为导入原始基准，并将左右脚 HeelPitchOffset / ToeCounterOffset 归零")
+        btn_heel_restore.clicked.connect(self._on_restore_heel_baseline)
+        btn_heel_flat = QtWidgets.QPushButton("一键归零平脚")
+        btn_heel_flat.setToolTip("将选中角色（支持 Reference 命名空间）的 Main 高跟高度/角度及左右脚单脚 Offset 全部置 0（方便脱鞋与平脚站姿）")
+        btn_heel_flat.clicked.connect(self._on_flatten_heel)
+        heel_quick_row.addWidget(btn_heel_restore)
+        heel_quick_row.addWidget(btn_heel_flat)
+        lay.addLayout(heel_quick_row)
 
         arn_box = QtWidgets.QGroupBox("渲染风格与预设切换 (切换自动清旧，零残留)")
         arn_lay = QtWidgets.QVBoxLayout(arn_box)
@@ -627,7 +639,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self.tabs.addTab(tab, "2. 服装与私处驱动")
 
     # =========================================================================
-    # Tab 3: Commercial Facial Picker
+    # Tab 3: Facial Picker
     # =========================================================================
     def _build_face_tab(self):
         tab = QtWidgets.QWidget()
@@ -646,7 +658,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         f_top.addWidget(btn_fref)
         lay.addLayout(f_top)
 
-        # Quick Commercial Mood Preset Grid (4x3)
+        # Quick Mood Preset Grid (4x3)
         mood_box = QtWidgets.QGroupBox("一键快捷表情预设 (同步驱动视口 3D 滑块)")
         m_grid = QtWidgets.QGridLayout(mood_box)
         for i, (mlbl, mvals) in enumerate(MOOD_PRESETS):
@@ -1090,11 +1102,11 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     ):
         self._updating_ui = True
         try:
-            outfit_ctrls = cmds.ls("*_CTRL_Outfit", type="transform") or []
-            face_ctrls = cmds.ls("*_CTRL_Face", type="transform") or []
-            phys_ctrls = cmds.ls("*_CTRL_Physics", type="transform") or []
-            intimate_ctrls = cmds.ls("*_CTRL_Intimate", type="transform") or []
-            overhead_ctrls = cmds.ls("*_Touding_Zongkong", type="transform") or []
+            outfit_ctrls = cmds.ls("*_CTRL_Outfit", type="transform", recursive=True) or []
+            face_ctrls = cmds.ls("*_CTRL_Face", type="transform", recursive=True) or []
+            phys_ctrls = cmds.ls("*_CTRL_Physics", type="transform", recursive=True) or []
+            intimate_ctrls = cmds.ls("*_CTRL_Intimate", type="transform", recursive=True) or []
+            overhead_ctrls = cmds.ls("*_Touding_Zongkong", type="transform", recursive=True) or []
             from .rig_sizing import get_char_display_name
             for cmb, items, target in (
                 (self.cmb_outfit_ctrl, outfit_ctrls, select_outfit),
@@ -1103,12 +1115,15 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
                 (self.cmb_intimate_ctrl, intimate_ctrls, None),
                 (self.cmb_overhead_ctrl, overhead_ctrls, select_overhead),
             ):
+                prev_sel = target or cmb.currentData()
                 cmb.clear()
                 for n in sorted(items):
                     disp = get_char_display_name(n)
                     cmb.addItem(f"{disp} ({n})" if disp else n, n)
-                if target:
-                    idx = cmb.findData(target)
+                if prev_sel:
+                    idx = cmb.findData(prev_sel)
+                    if idx < 0:
+                        idx = next((i for i in range(cmb.count()) if str(cmb.itemData(i)).split("|")[-1] == str(prev_sel).split("|")[-1]), -1)
                     if idx >= 0:
                         cmb.setCurrentIndex(idx)
         finally:
@@ -1259,10 +1274,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             self._updating_ui = False
 
     def _on_select_chufa_loc(self):
-        ctrl = self._combo_node(self.cmb_intimate_ctrl)
-        pref = ctrl[:-len("_CTRL_Intimate")] if ctrl.endswith("_CTRL_Intimate") else ""
+        c_short = self._combo_node(self.cmb_intimate_ctrl).split("|")[-1]
+        pref = c_short[:-len("_CTRL_Intimate")] if c_short.endswith("_CTRL_Intimate") else ""
         cand = f"{pref}_Tongdao_Chufa_LOC" if pref else "*_Tongdao_Chufa_LOC"
-        hits = cmds.ls(cand, type="transform", long=True) or []
+        hits = cmds.ls(cand, type="transform", long=True, recursive=True) or []
         if hits:
             cmds.select(hits[0], replace=True)
 
@@ -1287,19 +1302,19 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
 
     # --- Face handlers ---
     def _face_prefix(self) -> str:
-        ctrl = self._combo_node(self.cmb_face_ctrl)
-        return ctrl[:-len("_CTRL_Face")] if ctrl.endswith("_CTRL_Face") else ""
+        c_short = self._combo_node(self.cmb_face_ctrl).split("|")[-1]
+        return c_short[:-len("_CTRL_Face")] if c_short.endswith("_CTRL_Face") else ""
 
     def _find_3d_slider(self, sid: str) -> Optional[str]:
         pref = self._face_prefix()
         cand = f"{pref}_SLD_{sid}" if pref else f"*_SLD_{sid}"
-        hits = cmds.ls(cand, type="transform") or []
+        hits = cmds.ls(cand, type="transform", recursive=True) or []
         return hits[0] if hits else None
 
     def _find_joy_ctrl(self, jid: str) -> Optional[str]:
         pref = self._face_prefix()
         cand = f"{pref}_{jid}" if pref else f"*_{jid}"
-        hits = cmds.ls(cand, type="transform") or []
+        hits = cmds.ls(cand, type="transform", recursive=True) or []
         return hits[0] if hits else None
 
     def _sync_face_ui_from_scene(self):
@@ -1396,7 +1411,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     def _zero_all_3d_sliders(self):
         pref = self._face_prefix()
         pat = f"{pref}_SLD_*" if pref else "*_SLD_*"
-        for n in cmds.ls(pat, type="transform") or []:
+        for n in cmds.ls(pat, type="transform", recursive=True) or []:
             if not n.endswith("_GRP") and not n.endswith("_rail") and not n.endswith("_lbl"):
                 try:
                     cmds.setAttr(f"{n}.translateY", 0.0)
@@ -1419,7 +1434,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             "Xiaba_CTRL", "Shetou_CTRL",
         ):
             c_pat = f"{pref}_{sfx}" if pref else f"*_{sfx}"
-            for cn in cmds.ls(c_pat, type="transform") or []:
+            for cn in cmds.ls(c_pat, type="transform", recursive=True) or []:
                 for a in ("tx", "ty", "tz"):
                     try:
                         if not cmds.getAttr(f"{cn}.{a}", lock=True):
@@ -1472,7 +1487,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             j = self._find_joy_ctrl(jid)
             if j:
                 cmds.setKeyframe(j, attribute=["translateX", "translateY"])
-        for n in cmds.ls(f"{pref}_SLD_*" if pref else "*_SLD_*", type="transform") or []:
+        for n in cmds.ls(f"{pref}_SLD_*" if pref else "*_SLD_*", type="transform", recursive=True) or []:
             if not n.endswith("_GRP") and not n.endswith("_rail") and not n.endswith("_lbl"):
                 try:
                     cmds.setKeyframe(n, attribute="translateY")
@@ -1485,7 +1500,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             "Zuiba_CTRL", "Zuijiao_L_CTRL", "Zuijiao_R_CTRL",
             "Xiaba_CTRL", "Shetou_CTRL",
         ):
-            for cn in cmds.ls(f"{pref}_{sfx}" if pref else f"*_{sfx}", type="transform") or []:
+            for cn in cmds.ls(f"{pref}_{sfx}" if pref else f"*_{sfx}", type="transform", recursive=True) or []:
                 for a in ("tx", "ty"):
                     try:
                         if not cmds.getAttr(f"{cn}.{a}", lock=True):
@@ -1560,10 +1575,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             self._updating_ui = False
 
     def _select_fk_category(self, cat: str):
-        ctrl = self._combo_node(self.cmb_phys_ctrl)
-        pref = ctrl[:-len("_CTRL_Physics")] if ctrl.endswith("_CTRL_Physics") else ""
+        c_short = self._combo_node(self.cmb_phys_ctrl).split("|")[-1]
+        pref = c_short[:-len("_CTRL_Physics")] if c_short.endswith("_CTRL_Physics") else ""
         grp_name = f"{pref}_FK_{cat}_GRP" if pref else f"*_FK_{cat}_GRP"
-        grps = cmds.ls(grp_name, long=True) or []
+        grps = cmds.ls(grp_name, long=True, recursive=True) or []
         if not grps:
             return
         descs = cmds.listRelatives(grps[0], allDescendents=True, type="nurbsCurve", fullPath=True) or []
@@ -1575,10 +1590,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             cmds.select(ctrls, replace=True)
 
     def _reset_all_secondary_fk(self):
-        ctrl = self._combo_node(self.cmb_phys_ctrl)
-        pref = ctrl[:-len("_CTRL_Physics")] if ctrl.endswith("_CTRL_Physics") else ""
+        c_short = self._combo_node(self.cmb_phys_ctrl).split("|")[-1]
+        pref = c_short[:-len("_CTRL_Physics")] if c_short.endswith("_CTRL_Physics") else ""
         grp_name = f"{pref}_SecondaryFK_GRP" if pref else "*_SecondaryFK_GRP"
-        grps = cmds.ls(grp_name, long=True) or []
+        grps = cmds.ls(grp_name, long=True, recursive=True) or []
         if not grps:
             return
         descs = cmds.listRelatives(grps[0], allDescendents=True, type="nurbsCurve", fullPath=True) or []
@@ -1655,10 +1670,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         })
 
     def _select_on_face_controls(self):
-        ctrl = self._combo_node(self.cmb_overhead_ctrl)
-        pref = ctrl[:-len("_Touding_Zongkong")] if ctrl.endswith("_Touding_Zongkong") else ""
+        c_short = self._combo_node(self.cmb_overhead_ctrl).split("|")[-1]
+        pref = c_short[:-len("_Touding_Zongkong")] if c_short.endswith("_Touding_Zongkong") else ""
         grp = f"{pref}_Lianbu_Kongzhiqi_GRP" if pref else "*_Lianbu_Kongzhiqi_GRP"
-        hits = cmds.ls(grp, type="transform", long=True) or []
+        hits = cmds.ls(grp, type="transform", long=True, recursive=True) or []
         if not hits:
             return
         ctrls = [n for n in (cmds.listRelatives(hits[0], allDescendents=True, type="transform", fullPath=True) or []) if n.endswith("_CTRL")]
@@ -1948,7 +1963,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self._append_log(f"[物理烘焙] 已将 {n} 个次级 FK 控制器烘焙至第 {int(st)}-{int(et)} 帧，并自动关闭物理。")
 
     def _on_snap_fk_ik(self):
-        ctrl = self._combo_node(self.cmb_overhead_ctrl) or self._combo_node(self.cmb_outfit_ctrl)
+        ctrl = (self._combo_node(self.cmb_overhead_ctrl) or self._combo_node(self.cmb_outfit_ctrl)).split("|")[-1]
         pref = ctrl.split("_Touding_")[0].split("_CTRL_")[0] if ctrl else ""
         if not pref:
             return
@@ -1994,7 +2009,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
 
     def _on_publish_asset(self):
         from .ctrl_master import publish_character_asset
-        ctrl = self._combo_node(self.cmb_overhead_ctrl) or self._combo_node(self.cmb_outfit_ctrl)
+        ctrl = (self._combo_node(self.cmb_overhead_ctrl) or self._combo_node(self.cmb_outfit_ctrl)).split("|")[-1]
         pref = ctrl.split("_Touding_")[0].split("_CTRL_")[0] if ctrl else "KK_Char"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "发布标准动画资产 (.ma)", f"{pref}_rig.ma", "Maya ASCII (*.ma)")
         if path:
@@ -2102,7 +2117,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             if not cmds.objExists(target_node):
                 self._append_log(f"[道具装卸] 找不到目标节点: {target_node}")
                 return
-            pc_name = f"KK_PropAttachPC_{prop_ctrl.split('|')[-1]}"
+            pc_name = f"KK_PropAttachPC_{prop_ctrl.split('|')[-1].replace(':', '_')}"
             pc = cmds.parentConstraint(target_node, drive_node, name=pc_name, maintainOffset=True)[0]
             cmds.setAttr(f"{pc}.interpType", 2)
             self._append_log(f"[道具装卸] 已将 {prop_ctrl} 挂载到 {target_node}（保持位置）。")
@@ -2116,7 +2131,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self._clear_layout(self.acc_bay_lay)
 
         # 1. Studio Props (*_Prop_Master_CTRL)
-        prop_ctrls = sorted(cmds.ls("*_Prop_Master_CTRL", type="transform", long=True) or [])
+        prop_ctrls = sorted(cmds.ls("*_Prop_Master_CTRL", type="transform", long=True, recursive=True) or [])
         if not prop_ctrls:
             self.prop_bay_lay.addWidget(QtWidgets.QLabel("（当前场景暂无导入的 Studio 道具，可在第 1 页通过 Live Bridge 拉取）"))
         for pc in prop_ctrls:
@@ -2192,8 +2207,8 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             "tail_wing_back": "尾/翼/披风",
             "accessory": "饰品",
         }
-        acc_ctrls = sorted(cmds.ls("*_Acc_*_CTRL", type="transform", long=True) or [])
-        outfit_ctrls = sorted(cmds.ls("*_CTRL_Outfit", type="transform", long=True) or [])
+        acc_ctrls = sorted(cmds.ls("*_Acc_*_CTRL", type="transform", long=True, recursive=True) or [])
+        outfit_ctrls = sorted(cmds.ls("*_CTRL_Outfit", type="transform", long=True, recursive=True) or [])
         shipin_rows = 0
         for oc in outfit_ctrls:
             o_short = oc.split("|")[-1]
@@ -2205,7 +2220,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
                 idx_tag = ua[7:]
                 nn = cmds.attributeQuery(ua, node=oc, niceName=True) or ua
                 sem_tag = ""
-                for a_grp in cmds.ls(f"{o_pref}_s*_Acc{idx_tag}_*", type="transform", long=True) or []:
+                for a_grp in cmds.ls(f"{o_pref}_s*_Acc{idx_tag}_*", type="transform", long=True, recursive=True) or []:
                     if cmds.attributeQuery("kkSemanticType", node=a_grp, exists=True):
                         try:
                             st = str(cmds.getAttr(f"{a_grp}.kkSemanticType") or "")
@@ -2747,13 +2762,31 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         else:
             self._append_log(f"[LiveBridge] 同步舞台布局失败: {res.get('error', 'unknown')}")
 
+    def _resolve_heel_target_prefix(self) -> Optional[str]:
+        chars = list_scene_character_prefixes()
+        known = sorted([str(c["prefix"]) for c in chars], key=len, reverse=True)
+        sel = cmds.ls(selection=True, long=True) or []
+        for path in sel:
+            segs = [s for s in str(path).split("|") if s]
+            for seg in reversed(segs):
+                ns, bare_seg = seg.rsplit(":", 1) if ":" in seg else ("", seg)
+                for pref in known:
+                    c_ns, c_bare = pref.rsplit(":", 1) if ":" in pref else ("", pref)
+                    if ns == c_ns and (bare_seg == c_bare or bare_seg.startswith(c_bare + "_")):
+                        return pref
+                if ns:
+                    ns_matches = [p for p in known if (":" in p and p.rsplit(":", 1)[0] == ns)]
+                    if len(ns_matches) == 1:
+                        return ns_matches[0]
+        if hasattr(self, "cmb_pose_char"):
+            d = self.cmb_pose_char.currentData()
+            if d and (not known or str(d) in known):
+                return str(d)
+        return self._active_char_prefix() or (known[-1] if known else None)
+
     def _on_apply_heel_fix(self, enable: bool):
         from .heel_fix import apply_high_heel_grounding
-        pref = self.cmb_pose_char.currentData() if hasattr(self, "cmb_pose_char") else None
-        if not pref:
-            chars = list_scene_character_prefixes()
-            if chars:
-                pref = chars[0]["prefix"]
+        pref = self._resolve_heel_target_prefix()
         if not pref:
             self._report_tab7_error("高跟校正", "当前场景未检测到 KK 角色（含 Reference 命名空间）。")
             return
@@ -2771,6 +2804,37 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
                 self.lbl_pose_status.setText(f"状态: {msg[:100]}")
         except Exception as exc:
             self._report_tab7_error("高跟校正失败", f"对 {pref} 执行高跟校正失败", exc)
+
+    def _on_restore_heel_baseline(self):
+        from .heel_fix import restore_high_heel_baseline
+        pref = self._resolve_heel_target_prefix()
+        if not pref:
+            self._report_tab7_error("按基准还原高跟", "当前场景未检测到 KK 角色（含 Reference 命名空间）。")
+            return
+        try:
+            res = restore_high_heel_baseline(pref)
+            src = "导入基准" if res.get("source") == "baseline" else "自动检测兜底"
+            msg = f"{pref}: 已按{src}还原高跟 (HeelPitch={res.get('heelPitchDeg', 0):+.1f}°, HeelToeCounter={res.get('toeCounterDeg', 0):+.1f}°, 抬升={res.get('floorLiftCm', 0):+.2f}cm)，单脚 Offset 已归零"
+            self._append_log(f"[高跟校正] {msg}")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: {msg[:100]}")
+        except Exception as exc:
+            self._report_tab7_error("按基准还原高跟失败", f"对 {pref} 还原高跟基准失败", exc)
+
+    def _on_flatten_heel(self):
+        from .heel_fix import flatten_high_heel
+        pref = self._resolve_heel_target_prefix()
+        if not pref:
+            self._report_tab7_error("一键归零平脚", "当前场景未检测到 KK 角色（含 Reference 命名空间）。")
+            return
+        try:
+            flatten_high_heel(pref)
+            msg = f"{pref}: 已一键归零平脚（Main 高跟与左右脚 Offset 均已置 0）。"
+            self._append_log(f"[高跟校正] {msg}")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: {msg[:100]}")
+        except Exception as exc:
+            self._report_tab7_error("一键归零平脚失败", f"对 {pref} 执行一键归零平脚失败", exc)
 
     def _on_browse_import_local_json(self):
         from .pose_library import import_local_json_config
@@ -2805,7 +2869,7 @@ _DIALOG_INSTANCE = None
 
 
 def show_ui():
-    """Open (or raise) the KK -> Maya Commercial Pipeline GUI window."""
+    """Open (or raise) the KK -> Maya ADV-Style Pipeline GUI window."""
     global _DIALOG_INSTANCE
     if cmds.window(WINDOW_OBJECT_NAME, exists=True):
         cmds.deleteUI(WINDOW_OBJECT_NAME)

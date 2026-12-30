@@ -30,11 +30,11 @@ _ZONE_ALIASES: Dict[str, str] = {
 _ZONE_BONES: Dict[str, Tuple[str, ...]] = {
     "chest_l": ("cf_j_bust02_L", "cf_j_bust01_L", "cf_d_bnip01_L", "cf_j_spine03", "cm_j_spine03"),
     "chest_r": ("cf_j_bust02_R", "cf_j_bust01_R", "cf_d_bnip01_R", "cf_j_spine03", "cm_j_spine03"),
-    "butt_l": ("cf_s_siri_L", "cf_j_siri_L", "cf_j_thigh00_L", "cf_j_hips", "cm_j_hips"),
-    "butt_r": ("cf_s_siri_R", "cf_j_siri_R", "cf_j_thigh00_R", "cf_j_hips", "cm_j_hips"),
-    "thigh_l": ("cf_j_thigh01_L", "cf_s_thigh01_L", "cf_j_thigh00_L", "cm_j_thigh01_L"),
-    "thigh_r": ("cf_j_thigh01_R", "cf_s_thigh01_R", "cf_j_thigh00_R", "cm_j_thigh01_R"),
-    "belly": ("cf_s_waist01", "cf_j_waist01", "cf_j_spine01", "cm_j_waist01"),
+    "butt_l": ("cf_j_siri_L", "cf_j_thigh00_L", "cf_j_hips", "cm_j_hips", "cf_s_siri_L"),
+    "butt_r": ("cf_j_siri_R", "cf_j_thigh00_R", "cf_j_hips", "cm_j_hips", "cf_s_siri_R"),
+    "thigh_l": ("cf_j_thigh01_L", "cf_j_thigh00_L", "cm_j_thigh01_L", "cf_s_thigh01_L"),
+    "thigh_r": ("cf_j_thigh01_R", "cf_j_thigh00_R", "cm_j_thigh01_R", "cf_s_thigh01_R"),
+    "belly": ("cf_j_waist01", "cf_j_spine01", "cm_j_waist01", "cf_s_waist01"),
 }
 _ZONE_DEFAULT_NORMAL: Dict[str, Tuple[float, float, float]] = {
     "chest_l": (0.18, -0.08, 0.98), "chest_r": (-0.18, -0.08, 0.98),
@@ -55,14 +55,28 @@ def _norm_vec(v: Tuple[float, float, float]) -> Tuple[float, float, float]:
 
 def _infer_prefix(prefix: str, target_mesh: Optional[str]) -> str:
     if prefix:
-        return _safe_name(prefix)
+        return prefix
     if target_mesh:
         full = (cmds.ls(target_mesh, long=True) or [target_mesh])[0]
         for seg in full.split("|"):
             if seg.endswith("_ROOT"):
                 return seg[:-5]
-    roots = cmds.ls("*_ROOT", type="transform") or []
+    roots = cmds.ls("*_ROOT", type="transform", recursive=True) or []
     return roots[0].split("|")[-1][:-5] if roots else "KK"
+
+
+def _find_char_scale_node(prefix: str, fallback: str) -> str:
+    """Return the character's uniform global rig scaler (never a non-uniform cf_s_* body-shape bone)."""
+    for cand in (
+        f"{prefix}_ADV:Main",
+        f"{prefix}_Main",
+        f"{prefix}_Master_CTRL",
+        f"{prefix}_ROOT",
+    ):
+        hits = cmds.ls(cand, type="transform", long=True, recursive=True) or []
+        if hits:
+            return hits[0]
+    return fallback
 
 
 def _resolve_target_mesh(target_mesh: Optional[str], prefix: str) -> Tuple[str, str]:
@@ -102,7 +116,7 @@ def _resolve_target_mesh(target_mesh: Optional[str], prefix: str) -> Tuple[str, 
 def _find_zone_bone(zone: str, prefix: str) -> Optional[str]:
     root_tag = f"|{prefix}_ROOT|" if prefix and cmds.objExists(f"{prefix}_ROOT") else ""
     for bn in _ZONE_BONES.get(zone, ()):
-        hits = cmds.ls(f"*|{bn}", type="joint", long=True) or cmds.ls(bn, type="joint", long=True) or []
+        hits = cmds.ls(f"*|{bn}", type="joint", long=True, recursive=True) or cmds.ls(bn, type="joint", long=True, recursive=True) or []
         hits = [h for h in hits if h.startswith(root_tag)] if root_tag else hits
         if hits:
             return hits[0]
@@ -178,9 +192,16 @@ def _make_wire_sphere_ctrl(name: str, radius: float) -> Tuple[str, str]:
     return ctrl, vis_grp
 
 
-def _ensure_squish_sys_grp(prefix: str) -> Tuple[str, str, str]:
-    root = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else None
-    sys_name, ref_name, spc_name = f"{prefix}_ContactSquish_GRP", f"{prefix}_ContactSquish_Refs_GRP", f"{prefix}_ContactSquish_Space_GRP"
+def _ensure_squish_sys_grp(raw_prefix: str, safe_prefix: str) -> Tuple[str, str, str]:
+    root_cand = f"{raw_prefix}_ROOT"
+    root = None
+    if cmds.objExists(root_cand):
+        try:
+            if not cmds.referenceQuery(root_cand, isNodeReferenced=True):
+                root = root_cand
+        except Exception:
+            root = root_cand
+    sys_name, ref_name, spc_name = f"{safe_prefix}_ContactSquish_GRP", f"{safe_prefix}_ContactSquish_Refs_GRP", f"{safe_prefix}_ContactSquish_Space_GRP"
     sys_hits = cmds.ls(f"{root}|{sys_name}" if root else f"|{sys_name}", long=True) or []
     sys_grp = sys_hits[0] if sys_hits else (
         cmds.group(empty=True, name=sys_name, parent=root) if root else cmds.group(empty=True, name=sys_name)
@@ -198,7 +219,7 @@ def _ensure_squish_sys_grp(prefix: str) -> Tuple[str, str, str]:
     else:
         spc_grp = cmds.group(empty=True, name=spc_name, parent=sys_grp)
         cmds.setAttr(f"{spc_grp}.inheritsTransform", 0)
-    _tag_node(sys_grp, prefix, "sys"); _tag_node(ref_grp, prefix, "refs"); _tag_node(spc_grp, prefix, "space")
+    _tag_node(sys_grp, safe_prefix, "sys"); _tag_node(ref_grp, safe_prefix, "refs"); _tag_node(spc_grp, safe_prefix, "space")
     return sys_grp, ref_grp, spc_grp
 
 
@@ -212,7 +233,7 @@ def _next_squish_tag(pref: str, z_key: str) -> str:
 
 
 def _wire_squish_dg(
-    tag: str, ctrl: str, anchor: str, sdef: str, s_hdl: str, eff_rad_plug: str, char_scale_plug: str
+    tag: str, ctrl: str, anchor: str, sdef: str, s_hdl: str, eff_rad_plug: str, mesh_scale_plug: str
 ) -> List[str]:
     """Wire pure-DG live penetration projection, lateral fade, and world-normal push vector."""
     dm_ball = cmds.createNode("decomposeMatrix", name=f"{tag}_BallDM")
@@ -270,11 +291,11 @@ def _wire_squish_dg(
     md_lat = cmds.createNode("multiplyDivide", name=f"{tag}_LatMulMD")
     cmds.connectAttr(f"{md_str}.outputX", f"{md_lat}.input1X", force=True)
     cmds.connectAttr(f"{sr_lat}.outValueX", f"{md_lat}.input2X", force=True)
-    # Divide by char_scale because softMod(relative=True) applies handle delta in mesh local space (which ROOT scales)
+    # Divide by mesh_scale because softMod(relative=True) applies handle delta in mesh local space
     md_unsc = cmds.createNode("multiplyDivide", name=f"{tag}_LocalDispMD")
     cmds.setAttr(f"{md_unsc}.operation", 2)
     cmds.connectAttr(f"{md_lat}.outputX", f"{md_unsc}.input1X", force=True)
-    cmds.connectAttr(char_scale_plug, f"{md_unsc}.input2X", force=True)
+    cmds.connectAttr(mesh_scale_plug, f"{md_unsc}.input2X", force=True)
     md_neg = cmds.createNode("multiplyDivide", name=f"{tag}_NegZMD")
     cmds.connectAttr(f"{md_unsc}.outputX", f"{md_neg}.input1X", force=True)
     cmds.setAttr(f"{md_neg}.input2X", -1.0)
@@ -298,15 +319,16 @@ def create_contact_squish(
     prefix: str = "",
 ) -> str:
     """Create a real-time 60fps skin squish/bulge ball deformer AFTER `skinCluster` and return its controller."""
-    pref = _infer_prefix(prefix, target_mesh)
-    tr, shp = _resolve_target_mesh(target_mesh, pref)
+    raw_pref = _infer_prefix(prefix, target_mesh)
+    pref = _safe_name(raw_pref)
+    tr, shp = _resolve_target_mesh(target_mesh, raw_pref)
     z_key = _ZONE_ALIASES.get(str(zone or "chest").strip().lower(), "custom")
     rad = max(0.5, min(40.0, float(radius_cm)))
 
-    sys_grp, ref_grp, spc_grp = _ensure_squish_sys_grp(pref)
+    sys_grp, ref_grp, spc_grp = _ensure_squish_sys_grp(raw_pref, pref)
     tag = _next_squish_tag(pref, z_key)
 
-    zone_bone = _find_zone_bone(z_key, pref) if z_key != "custom" else None
+    zone_bone = _find_zone_bone(z_key, raw_pref) if z_key != "custom" else None
     pref_dir = _ZONE_DEFAULT_NORMAL.get(z_key, (0.0, 0.0, 1.0))
     if attach_to and cmds.objExists(attach_to) and z_key == "custom":
         ref_pos = tuple(float(v) for v in cmds.xform(attach_to, q=True, ws=True, t=True))
@@ -364,14 +386,20 @@ def create_contact_squish(
         cmds.connectAttr(f"{cnd}.outColorR", f"{pc_spc}.{wa}", force=True)
         spc_nodes.append(cnd)
 
-    # Scale-consistent effective radius = SquishRadius * char_scale (keeps visual sphere == softMod falloffRadius)
+    # Read uniform character global scale from Main / ROOT (NEVER non-uniform cf_s_* body-shape bones!)
+    scale_src = _find_char_scale_node(raw_pref, sys_grp)
     dm_sc = cmds.createNode("decomposeMatrix", name=f"{tag}_CharScaleDM")
-    cmds.connectAttr(f"{follow_drv}.worldMatrix[0]", f"{dm_sc}.inputMatrix", force=True)
+    cmds.connectAttr(f"{scale_src}.worldMatrix[0]", f"{dm_sc}.inputMatrix", force=True)
     md_er = cmds.createNode("multiplyDivide", name=f"{tag}_EffRadMD")
     cmds.connectAttr(f"{ctrl}.SquishRadius", f"{md_er}.input1X", force=True)
     cmds.connectAttr(f"{dm_sc}.outputScaleX", f"{md_er}.input2X", force=True)
     eff_rad_plug = f"{md_er}.outputX"
-    # Keep idle standoff distance scaled with character so ROOT scaling causes zero false penetration
+
+    # Separate mesh local-space scale for softMod handle delta compensation
+    dm_mesh_sc = cmds.createNode("decomposeMatrix", name=f"{tag}_MeshScaleDM")
+    cmds.connectAttr(f"{tr}.worldMatrix[0]", f"{dm_mesh_sc}.inputMatrix", force=True)
+
+    # Keep idle standoff distance scaled with character so global scaling causes zero false penetration
     pma_ro = cmds.createNode("plusMinusAverage", name=f"{tag}_RestOffPMA")
     cmds.connectAttr(eff_rad_plug, f"{pma_ro}.input1D[0]", force=True)
     md_pad = cmds.createNode("multiplyDivide", name=f"{tag}_RestPadMD")
@@ -396,8 +424,8 @@ def create_contact_squish(
     cmds.connectAttr(f"{ctrl}.SquishEnable", f"{sdef}.envelope", force=True)
     cmds.connectAttr(eff_rad_plug, f"{sdef}.falloffRadius", force=True)
 
-    dg_nodes = _wire_squish_dg(tag, ctrl, anchor, sdef, s_hdl, eff_rad_plug, f"{dm_sc}.outputScaleX")
-    extra_nodes = [w_ref, rest_off, dm_sc, md_er, pma_ro, md_pad] + spc_nodes
+    dg_nodes = _wire_squish_dg(tag, ctrl, anchor, sdef, s_hdl, eff_rad_plug, f"{dm_mesh_sc}.outputScaleX")
+    extra_nodes = [w_ref, rest_off, dm_sc, dm_mesh_sc, md_er, pma_ro, md_pad] + spc_nodes
     for nd in [anchor, off, ctrl, vis_grp, sdef, s_hdl] + extra_nodes + dg_nodes:
         _tag_node(nd, pref, tag)
     if attach_to and cmds.objExists(attach_to):

@@ -11,6 +11,15 @@ from typing import Dict, List, Optional, Tuple
 
 import maya.cmds as cmds
 
+_DEFAULT_DEPTH_SKIP_KEYWORDS: Tuple[str, ...] = (
+    "eyeline",
+    "mayuge",
+    "noseline",
+    "namida",
+    "eyelash",
+    "kage",
+)
+
 
 def _get_scene_fps() -> float:
     """Return active Maya scene FPS, accurately mapping standard and custom `<N>fps` time units."""
@@ -119,10 +128,12 @@ def create_handheld_cinema_camera(
     """Create a handheld cinema camera with Focus Locator DOF & pure-DG real-time breathing sway."""
     cam_base = _unique_name(name)
     rig_grp = cmds.group(empty=True, name=_unique_name(f"{cam_base}_RIG"))
+    sway_grp = cmds.group(empty=True, name=_unique_name(f"{cam_base}_SwayGRP"), parent=rig_grp)
+    sway_grp = cmds.ls(sway_grp, long=True)[0]
     focus_loc = cmds.spaceLocator(name=_unique_name(f"{cam_base}_FocusLOC"))[0]
     cam_tr, cam_shp = cmds.camera(focalLength=max(10.0, float(focal_length)))
     cam_tr = cmds.rename(cam_tr, cam_base)
-    cam_tr = cmds.parent(cam_tr, rig_grp)[0]
+    cam_tr = cmds.parent(cam_tr, sway_grp)[0]
     cam_tr = cmds.ls(cam_tr, long=True)[0]
     cam_shps = cmds.listRelatives(cam_tr, shapes=True, type="camera", fullPath=True) or [cam_shp]
     cam_shp = cam_shps[0]
@@ -132,6 +143,10 @@ def create_handheld_cinema_camera(
     cmds.xform(focus_loc, ws=True, translation=tgt_pos)
     cmds.xform(rig_grp, ws=True, translation=(tgt_pos[0], tgt_pos[1] - 4.0, tgt_pos[2] + 185.0))
     cmds.setAttr(f"{rig_grp}.rotate", 0.0, 0.0, 0.0, type="double3")
+    cmds.setAttr(f"{sway_grp}.translate", 0.0, 0.0, 0.0, type="double3")
+    cmds.setAttr(f"{sway_grp}.rotate", 0.0, 0.0, 0.0, type="double3")
+    cmds.setAttr(f"{cam_tr}.translate", 0.0, 0.0, 0.0, type="double3")
+    cmds.setAttr(f"{cam_tr}.rotate", 0.0, 0.0, 0.0, type="double3")
     for a, v in (("localScaleX", 6.0), ("localScaleY", 6.0), ("localScaleZ", 6.0)):
         loc_shp = (cmds.listRelatives(focus_loc, shapes=True, fullPath=True) or [None])[0]
         if loc_shp and cmds.attributeQuery(a, node=loc_shp, exists=True):
@@ -195,13 +210,15 @@ def create_handheld_cinema_camera(
         md_out = cmds.createNode("multiplyDivide", name=f"{cam_base}_{attr}_outMD")
         cmds.connectAttr(f"{md_gain}.outputX", f"{md_out}.input1X", force=True)
         cmds.connectAttr(gate_plug, f"{md_out}.input2X", force=True)
-        cmds.connectAttr(f"{md_out}.outputX", f"{cam_tr}.{attr}", force=True)
+        # Connect to sway_grp instead of cam_tr so artist viewport tumbling & keying stay 100% free!
+        cmds.connectAttr(f"{md_out}.outputX", f"{sway_grp}.{attr}", force=True)
         sway_nodes.extend(c_nodes)
         sway_nodes.extend([md_gain, md_out])
 
     return {
         "ok": True,
         "rig_group": rig_grp,
+        "sway_group": sway_grp,
         "camera": cam_tr,
         "shape": cam_shp,
         "focus_locator": focus_loc,
@@ -246,12 +263,22 @@ def _create_zdepth_override(near_cm: float, far_cm: float) -> Tuple[str, List[st
     return sg, [sg, surf, samp, md_neg, sr]
 
 
-def _snapshot_mesh_shading_groups() -> List[Tuple[str, List[str]]]:
-    """Snapshot `(shadingEngine, assigned_members)` for visible non-intermediate polygon meshes."""
-    vis_shapes = set(
-        s for s in (cmds.ls(type="mesh", long=True) or [])
-        if not cmds.getAttr(f"{s}.intermediateObject")
-    )
+def _is_depth_skip_mesh(shape_path: str, skip_keywords: Tuple[str, ...]) -> bool:
+    """Return True for transparent facial overlay cards (eyeline/mayuge/noseline/namida/kage)."""
+    if not skip_keywords:
+        return False
+    low_shp = shape_path.split("|")[-1].lower()
+    pars = cmds.listRelatives(shape_path, parent=True, fullPath=True) or []
+    low_par = pars[0].split("|")[-1].lower() if pars else ""
+    for kw in skip_keywords:
+        k = str(kw).strip().lower()
+        if k and (k in low_shp or k in low_par):
+            return True
+    return False
+
+
+def _snapshot_mesh_shading_groups(target_shapes: set) -> List[Tuple[str, List[str]]]:
+    """Snapshot `(shadingEngine, assigned_members)` for meshes in `target_shapes`."""
     snap: List[Tuple[str, List[str]]] = []
     for sg in cmds.ls(type="shadingEngine") or []:
         members = cmds.sets(sg, q=True) or []
@@ -264,11 +291,11 @@ def _snapshot_mesh_shading_groups() -> List[Tuple[str, List[str]]]:
             if not l_hits:
                 continue
             lp = l_hits[0]
-            if lp in vis_shapes:
+            if lp in target_shapes:
                 matched.append(m)
             elif cmds.nodeType(lp) == "transform":
                 shps = cmds.listRelatives(lp, shapes=True, type="mesh", fullPath=True) or []
-                if any(s in vis_shapes for s in shps):
+                if any(s in target_shapes for s in shps):
                     matched.append(m)
         if matched:
             snap.append((sg, matched))
@@ -277,14 +304,15 @@ def _snapshot_mesh_shading_groups() -> List[Tuple[str, List[str]]]:
 
 def run_clean_hd_playblast(
     output_dir: Optional[str] = None,
-    width: int = 1280,
-    height: int = 720,
+    width: int = 1920,
+    height: int = 1080,
     start_frame: Optional[float] = None,
     end_frame: Optional[float] = None,
     export_depth_pass: bool = False,
     depth_near_cm: float = 40.0,
     depth_far_cm: float = 500.0,
     viewer: bool = True,
+    depth_skip_keywords: Tuple[str, ...] = _DEFAULT_DEPTH_SKIP_KEYWORDS,
 ) -> dict:
     """Run clean VP2 HD playblast (+ optional ComfyUI Z-Depth PNG sequence) and auto-restore VP2 state."""
     from .render_arnold import configure_vp2_hq_playblast, restore_vp2_state
@@ -294,6 +322,7 @@ def run_clean_hd_playblast(
     batch_mode = bool(cmds.about(batch=True))
     beauty_path = ""
     depth_path = ""
+    skipped_depth_cards: List[str] = []
     restored = False
     panel = _active_model_panel() if not batch_mode else ""
     hide_flags = ("nurbsCurves", "locators", "joints", "grid", "handles", "ikHandles", "cameras", "lights", "hud")
@@ -327,15 +356,31 @@ def run_clean_hd_playblast(
             beauty_path = str(cmds.playblast(**pb_kwargs) or "")
 
             if export_depth_pass:
-                sg_snap = _snapshot_mesh_shading_groups()
-                z_sg, tmp_nodes = _create_zdepth_override(depth_near_cm, depth_far_cm)
                 all_vis_meshes = [
                     s for s in (cmds.ls(type="mesh", long=True) or [])
                     if not cmds.getAttr(f"{s}.intermediateObject")
                 ]
+                depth_meshes: List[str] = []
+                hidden_cards: List[Tuple[str, bool]] = []
+                for s in all_vis_meshes:
+                    if _is_depth_skip_mesh(s, depth_skip_keywords):
+                        skipped_depth_cards.append(s)
+                        try:
+                            if not cmds.getAttr(f"{s}.visibility", lock=True) and not (cmds.listConnections(f"{s}.visibility", s=True, d=False) or []):
+                                old_v = bool(cmds.getAttr(f"{s}.visibility"))
+                                if old_v:
+                                    cmds.setAttr(f"{s}.visibility", False)
+                                    hidden_cards.append((s, old_v))
+                        except Exception:
+                            pass
+                    else:
+                        depth_meshes.append(s)
+
+                sg_snap = _snapshot_mesh_shading_groups(set(depth_meshes))
+                z_sg, tmp_nodes = _create_zdepth_override(depth_near_cm, depth_far_cm)
                 try:
-                    if all_vis_meshes:
-                        cmds.sets(all_vis_meshes, edit=True, forceElement=z_sg)
+                    if depth_meshes:
+                        cmds.sets(depth_meshes, edit=True, forceElement=z_sg)
                     d_kwargs = {
                         "filename": os.path.join(out_root, f"kk_depth_{stamp}"),
                         "format": "image",
@@ -359,6 +404,12 @@ def run_clean_hd_playblast(
                                 cmds.sets(members, edit=True, forceElement=orig_sg)
                             except Exception:
                                 pass
+                    for s_node, old_v in hidden_cards:
+                        if cmds.objExists(s_node):
+                            try:
+                                cmds.setAttr(f"{s_node}.visibility", old_v)
+                            except Exception:
+                                pass
                     for n in tmp_nodes:
                         if cmds.objExists(n):
                             try:
@@ -378,6 +429,8 @@ def run_clean_hd_playblast(
         "vp2_info": vp_info,
         "beauty_path": beauty_path,
         "depth_path": depth_path,
+        "skipped_depth_cards": len(skipped_depth_cards),
+        "resolution": [int(width), int(height)],
         "restored_vp2": restored,
         "batch_mode": batch_mode,
         "panel": panel,

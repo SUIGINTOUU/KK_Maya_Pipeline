@@ -290,17 +290,37 @@ def _ensure_heel_toe_counter_wired(prefix: str, main_ctrl: str) -> None:
 
     ns, bare = _split_ns_prefix(prefix)
     for sd in ("L", "R"):
+        ik_leg = _find_node(prefix, f"IKLeg_{sd}")
+        if ik_leg and not cmds.referenceQuery(ik_leg, isNodeReferenced=True):
+            for ln, nn in (("HeelPitchOffset", "单脚高跟倾角偏移"), ("ToeCounterOffset", "单脚脚趾回翘偏移")):
+                if not cmds.attributeQuery(ln, node=ik_leg, exists=True):
+                    cmds.addAttr(
+                        ik_leg, longName=ln, niceName=nn,
+                        attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True,
+                    )
+            hp_sum = _node_name(prefix, f"heelPitchSum_{sd}")
+            if cmds.objExists(hp_sum) and not cmds.referenceQuery(hp_sum, isNodeReferenced=True):
+                if not (cmds.listConnections(f"{hp_sum}.input1D[2]", s=True, d=False) or []):
+                    cmds.connectAttr(f"{ik_leg}.HeelPitchOffset", f"{hp_sum}.input1D[2]", force=True)
+
         # 1. IK toeTapDrv_{side}
         toe_drv = _find_node(prefix, f"toeTapDrv_{sd}")
         if toe_drv and not cmds.referenceQuery(toe_drv, isNodeReferenced=True):
             sum_name = f"{bare}_heelToeSum_{sd}" if bare else f"heelToeSum_{sd}"
-            if not cmds.objExists(_node_name(prefix, f"heelToeSum_{sd}")):
+            sum_node = _node_name(prefix, f"heelToeSum_{sd}")
+            if not cmds.objExists(sum_node):
                 src_plugs = cmds.listConnections(f"{toe_drv}.rotateX", s=True, d=False, plugs=True) or []
                 pma = cmds.createNode("plusMinusAverage", name=sum_name)
+                cmds.setAttr(f"{pma}.operation", 1)
                 if src_plugs:
                     cmds.connectAttr(src_plugs[0], f"{pma}.input1D[0]", force=True)
                 cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{pma}.input1D[1]", force=True)
+                if ik_leg and cmds.attributeQuery("ToeCounterOffset", node=ik_leg, exists=True):
+                    cmds.connectAttr(f"{ik_leg}.ToeCounterOffset", f"{pma}.input1D[2]", force=True)
                 cmds.connectAttr(f"{pma}.output1D", f"{toe_drv}.rotateX", force=True)
+            elif ik_leg and cmds.attributeQuery("ToeCounterOffset", node=ik_leg, exists=True) and not cmds.referenceQuery(sum_node, isNodeReferenced=True):
+                if not (cmds.listConnections(f"{sum_node}.input1D[2]", s=True, d=False) or []):
+                    cmds.connectAttr(f"{ik_leg}.ToeCounterOffset", f"{sum_node}.input1D[2]", force=True)
 
         # 2. FKToes_{side} reversible offset group
         fk_toe = _find_node(prefix, f"FKToes_{sd}")
@@ -402,11 +422,69 @@ def read_root_heel_state(prefix: str) -> dict:
     }
 
 
+def _zero_per_foot_heel_offsets(prefix: str) -> List[str]:
+    """Zero IKLeg_L/R.HeelPitchOffset and ToeCounterOffset (supports Referenced namespaces)."""
+    zeroed: List[str] = []
+    for sd in ("L", "R"):
+        ik_leg = _find_node(prefix, f"IKLeg_{sd}")
+        if not ik_leg or not cmds.objExists(ik_leg):
+            continue
+        for attr in ("HeelPitchOffset", "ToeCounterOffset"):
+            if cmds.attributeQuery(attr, node=ik_leg, exists=True) and not cmds.getAttr(f"{ik_leg}.{attr}", lock=True):
+                cmds.setAttr(f"{ik_leg}.{attr}", 0.0)
+                zeroed.append(f"{ik_leg}.{attr}")
+    return zeroed
+
+
+def write_root_heel_baseline(prefix: str, meta: dict, force: bool = False) -> None:
+    """Record original import-time high-heel baseline on {prefix}_ROOT (never overwritten by flatten/disable)."""
+    root = _find_node(prefix, "ROOT")
+    if not root or cmds.referenceQuery(root, isNodeReferenced=True):
+        return
+    if (not force) and cmds.attributeQuery("kkHeelBaseRecorded", node=root, exists=True):
+        if bool(cmds.getAttr(f"{root}.kkHeelBaseRecorded")):
+            return
+    for ln, at, dv in (
+        ("kkHeelBaseRecorded", "bool", False),
+        ("kkHeelBaseIsHighHeel", "bool", False),
+        ("kkHeelBasePitchDeg", "double", 0.0),
+        ("kkHeelBaseToeCounterDeg", "double", 0.0),
+        ("kkHeelBaseLiftCm", "double", 0.0),
+    ):
+        if not cmds.attributeQuery(ln, node=root, exists=True):
+            cmds.addAttr(root, longName=ln, attributeType=at, defaultValue=dv, keyable=False)
+    is_hh = bool(meta.get("isHighHeel", False))
+    cmds.setAttr(f"{root}.kkHeelBaseRecorded", True)
+    cmds.setAttr(f"{root}.kkHeelBaseIsHighHeel", is_hh)
+    cmds.setAttr(f"{root}.kkHeelBasePitchDeg", float(meta.get("heelPitchDeg", 0.0)) if is_hh else 0.0)
+    cmds.setAttr(f"{root}.kkHeelBaseToeCounterDeg", float(meta.get("toeCounterDeg", 0.0)) if is_hh else 0.0)
+    cmds.setAttr(f"{root}.kkHeelBaseLiftCm", float(meta.get("floorLiftCm", 0.0)) if is_hh else 0.0)
+
+
+def read_root_heel_baseline(prefix: str) -> dict:
+    """Read recorded import-time high-heel baseline from {prefix}_ROOT (works on Referenced rigs)."""
+    root = _find_node(prefix, "ROOT")
+    if not root:
+        return {"recorded": False, "is_high_heel": False, "pitch_deg": 0.0, "toe_counter_deg": 0.0, "lift_cm": 0.0}
+
+    def _g(a, d):
+        return cmds.getAttr(f"{root}.{a}") if cmds.attributeQuery(a, node=root, exists=True) else d
+
+    return {
+        "recorded": bool(_g("kkHeelBaseRecorded", False)),
+        "is_high_heel": bool(_g("kkHeelBaseIsHighHeel", False)),
+        "pitch_deg": float(_g("kkHeelBasePitchDeg", 0.0)),
+        "toe_counter_deg": float(_g("kkHeelBaseToeCounterDeg", 0.0)),
+        "lift_cm": float(_g("kkHeelBaseLiftCm", 0.0)),
+    }
+
+
 def apply_high_heel_grounding(
     prefix: str,
     enable: bool = True,
     heel_meta: Optional[dict] = None,
     bone_name_to_node: Optional[Dict[str, str]] = None,
+    record_baseline: bool = False,
 ) -> dict:
     """Apply or revert non-destructive high-heel ankle pitch, toe counter, and Main_HeelLift_GRP lift.
 
@@ -430,6 +508,8 @@ def apply_high_heel_grounding(
         meta = detect_heel_meta_from_scene(prefix, heel_meta)
         if not meta.get("isHighHeel"):
             write_root_heel_state(prefix, meta, enabled=False)
+            if record_baseline:
+                write_root_heel_baseline(prefix, meta, force=True)
             guide_info = cleanup_heel_purple_guides(prefix)
             return {"ok": True, "enabled": False, **meta, **guide_info}
 
@@ -481,7 +561,81 @@ def apply_high_heel_grounding(
         meta["postHeelMinY"] = round(post_h, 3) if post_h is not None else 0.0
         meta["postToeMinY"] = round(post_t, 3) if post_t is not None else 0.0
         write_root_heel_state(prefix, meta, enabled=True)
+        write_root_heel_baseline(prefix, meta, force=bool(record_baseline))
         guide_info = cleanup_heel_purple_guides(prefix)
         return {"ok": True, "enabled": True, **meta, **guide_info}
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
+def flatten_high_heel(prefix: str) -> dict:
+    """Zero Main high-heel height/angles and both IKLeg_L/R per-foot offsets in one undo chunk."""
+    main_ctrl = _find_node(prefix, "Main")
+    cmds.undoInfo(openChunk=True, chunkName="KK_FlattenHighHeel")
+    try:
+        if main_ctrl:
+            for a in ("HeelHeightOffset", "HeelPitch", "HeelToeCounter"):
+                if cmds.attributeQuery(a, node=main_ctrl, exists=True) and not cmds.getAttr(f"{main_ctrl}.{a}", lock=True):
+                    cmds.setAttr(f"{main_ctrl}.{a}", 0.0)
+        zeroed = _zero_per_foot_heel_offsets(prefix)
+        root = _find_node(prefix, "ROOT")
+        if root and not cmds.referenceQuery(root, isNodeReferenced=True):
+            if cmds.attributeQuery("kkHeelAutoFix", node=root, exists=True):
+                cmds.setAttr(f"{root}.kkHeelAutoFix", False)
+        guide_info = cleanup_heel_purple_guides(prefix)
+        return {
+            "ok": True, "enabled": False,
+            "heelPitchDeg": 0.0, "toeCounterDeg": 0.0, "floorLiftCm": 0.0,
+            "zeroedOffsets": zeroed, **guide_info,
+        }
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
+def restore_high_heel_baseline(prefix: str) -> dict:
+    """Restore Main high-heel attributes to import baseline (or safe fallback) and zero per-foot offsets."""
+    cmds.undoInfo(openChunk=True, chunkName="KK_RestoreHighHeelBaseline")
+    try:
+        zeroed = _zero_per_foot_heel_offsets(prefix)
+        base = read_root_heel_baseline(prefix)
+        if base.get("recorded"):
+            is_hh = bool(base.get("is_high_heel", False))
+            pitch = float(base.get("pitch_deg", 0.0)) if is_hh else 0.0
+            toe = float(base.get("toe_counter_deg", 0.0)) if is_hh else 0.0
+            lift = float(base.get("lift_cm", 0.0)) if is_hh else 0.0
+
+            main_ctrl = _find_node(prefix, "Main")
+            if main_ctrl and cmds.attributeQuery("HeelPitch", node=main_ctrl, exists=True):
+                _ensure_heel_toe_counter_wired(prefix, main_ctrl)
+                if not cmds.getAttr(f"{main_ctrl}.HeelPitch", lock=True):
+                    cmds.setAttr(f"{main_ctrl}.HeelPitch", pitch)
+                if cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True) and not cmds.getAttr(f"{main_ctrl}.HeelToeCounter", lock=True):
+                    cmds.setAttr(f"{main_ctrl}.HeelToeCounter", toe)
+                if cmds.attributeQuery("HeelHeightOffset", node=main_ctrl, exists=True) and not cmds.getAttr(f"{main_ctrl}.HeelHeightOffset", lock=True):
+                    if lift > 15.0 and not cmds.referenceQuery(main_ctrl, isNodeReferenced=True):
+                        try:
+                            cmds.addAttr(f"{main_ctrl}.HeelHeightOffset", edit=True, maxValue=lift + 5.0)
+                        except Exception:
+                            lift = 15.0
+                    cmds.setAttr(f"{main_ctrl}.HeelHeightOffset", lift)
+
+            root = _find_node(prefix, "ROOT")
+            if root and not cmds.referenceQuery(root, isNodeReferenced=True):
+                if cmds.attributeQuery("kkHeelAutoFix", node=root, exists=True):
+                    cmds.setAttr(f"{root}.kkHeelAutoFix", is_hh)
+
+            post_min, post_h, post_t = measure_active_shoes_sole_y(prefix)
+            guide_info = cleanup_heel_purple_guides(prefix)
+            return {
+                "ok": True, "enabled": is_hh, "isHighHeel": is_hh, "source": "baseline",
+                "heelPitchDeg": round(pitch, 2), "toeCounterDeg": round(toe, 2), "floorLiftCm": round(lift, 3),
+                "postFloorMinY": round(post_min, 3) if post_min is not None else 0.0,
+                "postHeelMinY": round(post_h, 3) if post_h is not None else 0.0,
+                "postToeMinY": round(post_t, 3) if post_t is not None else 0.0,
+                "zeroedOffsets": zeroed, **guide_info,
+            }
+
+        res = apply_high_heel_grounding(prefix, enable=True)
+        return {**res, "source": "fallback", "zeroedOffsets": zeroed}
     finally:
         cmds.undoInfo(closeChunk=True)

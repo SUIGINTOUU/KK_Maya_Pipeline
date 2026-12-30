@@ -63,16 +63,22 @@ def _infer_prefix(prefix: str = "", node: Optional[str] = None) -> str:
         for seg in fp.split("|"):
             if seg.endswith("_ROOT"):
                 return seg[:-5]
-    roots = cmds.ls("*_ROOT", type="transform") or []
+    roots = cmds.ls("*_ROOT", type="transform", recursive=True) or []
     return roots[0].split("|")[-1][:-5] if roots else "KK"
 
 
 def _ensure_fx_grp(prefix: str) -> str:
-    root_grp = sanitize_maya_name(f"{prefix}_ROOT")
+    root_grp = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
     fx_name = sanitize_maya_name(f"{prefix}_UndressFX_GRP")
     if cmds.objExists(fx_name):
         return (cmds.ls(fx_name, long=True) or [fx_name])[0]
+    can_parent = False
     if cmds.objExists(root_grp):
+        try:
+            can_parent = not bool(cmds.referenceQuery(root_grp, isNodeReferenced=True))
+        except Exception:
+            can_parent = True
+    if can_parent:
         grp = cmds.group(empty=True, name=fx_name, parent=root_grp)
     else:
         grp = cmds.group(empty=True, name=fx_name)
@@ -82,7 +88,7 @@ def _ensure_fx_grp(prefix: str) -> str:
 
 
 def _find_outfit_ctrl(prefix: str) -> Optional[str]:
-    hits = cmds.ls(f"*|{prefix}_CTRL_Outfit", f"{prefix}_CTRL_Outfit", type="transform", long=True) or []
+    hits = cmds.ls(f"*|{prefix}_CTRL_Outfit", f"{prefix}_CTRL_Outfit", type="transform", long=True, recursive=True) or []
     return hits[0] if hits else None
 
 
@@ -115,7 +121,7 @@ def _restore_body_masks_after_cleanup(prefix: str, fx_grp: str) -> None:
 
 
 def _find_body_mesh(prefix: str) -> Optional[str]:
-    root = sanitize_maya_name(f"{prefix}_ROOT")
+    root = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
     cands = cmds.listRelatives(root, allDescendents=True, type="transform", fullPath=True) if cmds.objExists(root) else (cmds.ls(type="transform", long=True) or [])
     for tr in cands or []:
         if "o_body" in tr.split("|")[-1].lower() and not tr.split("|")[-1].startswith("__"):
@@ -146,7 +152,7 @@ def _resolve_garment_mesh(mesh_tr: Optional[str], prefix: str, kw_prefs: Tuple[s
             base = (cmds.listRelatives(base, parent=True, fullPath=True) or [base])[0]
         if _get_vis_shape(base) and "o_body" not in base.lower():
             return base
-    root = sanitize_maya_name(f"{prefix}_ROOT")
+    root = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
     if cmds.objExists(root) and kw_prefs:
         for kw in kw_prefs:
             for tr in cmds.listRelatives(root, allDescendents=True, type="transform", fullPath=True) or []:
@@ -158,9 +164,9 @@ def _resolve_garment_mesh(mesh_tr: Optional[str], prefix: str, kw_prefs: Tuple[s
 
 
 def _find_char_bone(prefix: str, *names: str) -> Optional[str]:
-    skel = sanitize_maya_name(f"{prefix}_Skeleton_GRP")
+    skel = f"{prefix}_Skeleton_GRP" if cmds.objExists(f"{prefix}_Skeleton_GRP") else sanitize_maya_name(f"{prefix}_Skeleton_GRP")
     cands = cmds.listRelatives(skel, allDescendents=True, type="joint", fullPath=True) if cmds.objExists(skel) else (cmds.ls(type="joint", long=True) or [])
-    by_short = {j.split("|")[-1]: j for j in (cands or [])}
+    by_short = {j.split("|")[-1].split(":")[-1]: j for j in (cands or [])}
     for n in names:
         if n in by_short:
             return by_short[n]
@@ -756,9 +762,32 @@ def setup_ncloth_undress_lower(garment_mesh: Optional[str] = None, prefix: str =
                 _tag_owned(r_shp, tag)
             _tag_owned(rn, tag)
 
-        # Convert working duplicate of garment to nCloth (hides original for 100% lossless cleanup!)
+        # 2. Live-following working duplicate of garment converted to nCloth
+        # Wire garment.worldMesh[0] -> sim_mesh.inMesh (inheritsTransform=False, identity TRS) so
+        # inputMeshAttract tracks 100% of live skinned body motion before UndressRelease is animated!
+        g_shp = _get_vis_shape(garment)
         sim_mesh = cmds.duplicate(garment, name=sanitize_maya_name(f"{prefix}_{g_short}_SimCloth"))[0]
         sim_mesh = _safe_parent(sim_mesh, fx_grp)
+        cmds.delete(sim_mesh, constructionHistory=True)
+        for a in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "inheritsTransform"):
+            try:
+                cmds.setAttr(f"{sim_mesh}.{a}", lock=False)
+            except Exception:
+                pass
+        cmds.setAttr(f"{sim_mesh}.inheritsTransform", False)
+        cmds.setAttr(f"{sim_mesh}.translate", 0.0, 0.0, 0.0)
+        cmds.setAttr(f"{sim_mesh}.rotate", 0.0, 0.0, 0.0)
+        cmds.setAttr(f"{sim_mesh}.scale", 1.0, 1.0, 1.0)
+        sim_in_shp = _get_vis_shape(sim_mesh)
+        if g_shp and sim_in_shp:
+            for extra_s in cmds.listRelatives(sim_mesh, shapes=True, type="mesh", fullPath=True) or []:
+                if extra_s != sim_in_shp:
+                    try:
+                        cmds.delete(extra_s)
+                    except Exception:
+                        pass
+            cmds.connectAttr(f"{g_shp}.worldMesh[0]", f"{sim_in_shp}.inMesh", force=True)
+
         cmds.setAttr(f"{garment}.visibility", False)
         if not cmds.attributeQuery("kkSimOrigHidden", node=garment, exists=True):
             cmds.addAttr(garment, longName="kkSimOrigHidden", attributeType="bool", defaultValue=True, keyable=False)
@@ -779,6 +808,32 @@ def setup_ncloth_undress_lower(garment_mesh: Optional[str] = None, prefix: str =
         if not nc_shp:
             raise RuntimeError("createNCloth 未返回有效 nCloth 节点。")
         _tag_owned(nc_shp, tag)
+
+        # Guarantee live upstream garment mesh drives nCloth.inputMesh (even if createNCloth spawned a fresh Orig shape)
+        if g_shp:
+            in_plugs = cmds.listConnections(f"{nc_shp}.inputMesh", s=True, d=False, plugs=True) or []
+            live_wired = False
+            if in_plugs:
+                in_node = (cmds.ls(in_plugs[0].split(".", 1)[0], long=True) or [in_plugs[0].split(".", 1)[0]])[0]
+                if in_node == g_shp:
+                    live_wired = True
+                elif cmds.attributeQuery("inMesh", node=in_node, exists=True):
+                    up = cmds.listConnections(f"{in_node}.inMesh", s=True, d=False, plugs=True) or []
+                    up_node = (cmds.ls(up[0].split(".", 1)[0], long=True) or [""])[0] if up else ""
+                    if up_node == g_shp:
+                        live_wired = True
+                    else:
+                        try:
+                            cmds.connectAttr(f"{g_shp}.worldMesh[0]", f"{in_node}.inMesh", force=True)
+                            live_wired = True
+                        except Exception:
+                            pass
+            if not live_wired:
+                try:
+                    cmds.connectAttr(f"{g_shp}.worldMesh[0]", f"{nc_shp}.inputMesh", force=True)
+                except Exception:
+                    pass
+
         cmds.setAttr(f"{nc_shp}.friction", 0.08)
         cmds.setAttr(f"{nc_shp}.selfCollide", True)
         cmds.setAttr(f"{nc_shp}.thickness", 0.15)
@@ -829,7 +884,7 @@ def setup_ncloth_undress_lower(garment_mesh: Optional[str] = None, prefix: str =
             _tag_owned(pc_u, tag)
 
         cmds.select(u_ctrl, replace=True)
-        return {"ok": True, "undress_ctrl": u_ctrl, "ncloth": nc_shp, "sim_mesh": sim_mesh, "collider": col_mesh, "waist_handles": handles, "tag": tag}
+        return {"ok": True, "undress_ctrl": u_ctrl, "ncloth": nc_shp, "sim_mesh": sim_mesh, "collider": col_mesh, "waist_handles": handles, "live_garment_linked": True, "tag": tag}
     finally:
         cmds.undoInfo(closeChunk=True)
 
