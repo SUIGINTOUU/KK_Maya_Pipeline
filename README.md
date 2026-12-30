@@ -1,4 +1,4 @@
-# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.0.2)
+# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.1.0)
 
 一个面向 **个人学习与技术交流** 的工具集，用来把 **恋活 (Koikatsu)** 里的角色、衣服、饰品、贴图、表情和动作，方便干净地导进 **Autodesk Maya 2027**（兼容 Maya 2022–2027），并自动搭好一套可直接 K 帧做动画的控制系统。
 
@@ -15,13 +15,28 @@
    - 内置 **Live Bridge** 本地回环服务（默认端口 `17890`）：游戏开着时，Maya 可以直接连上来查看场景、抓姿势/手势、导出动作片段、同步机位和舞台布局。
    - 支持 `BatchCardQueue` 批量队列读卡导出与统一的 8 字段 `fallback_ledger` 降级台账（老 Mod 缺字段时自动记录并跳过，不崩流程）。
 
-2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.0.2）**
+2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.1.0）**
    - **身体控制绑定（ADV-Style 主线）**：脚底三层同心大圈 `Main` / `Main_Mid` / `Main_Inner`、真盆骨重心 `RootX_M`、躯干/脊柱/头 FK、双臂双腿 IK/FK 自由切换、脚部滚动（`FootRoll` / `ToeTap` / `HeelPivot`）、极向量 `Follow` 跟随开关、头部与大臂 `Global` 全局空间切换、以及手指握拳/张开总控。
    - **高跟鞋自动贴地**：优先吃游戏导出的 `KK_Stiletto` 真实角度（老包自动回退鞋底几何估算）；通过隐藏组 `Main_HeelLift_GRP` 整体抬升角色和双脚 IK，三层地圈始终稳贴 `Y=0`，脚趾可逆回翘，并自动隐藏残留的紫色辅助线。
    - **衣服穿脱与饰品联动**：`CTRL_Outfit` 支持整套服装切换与 9 类部位的「穿 / 半脱 / 脱下」，穿衣自动启用防穿模遮罩与乳头收平，半脱/脱下自动恢复；若导出包带 `accessoryStates`，自动用轻量原生节点联动隐藏配套饰品。
    - **表情与私密细节控制**：3D 视口表情板 + Tab 3 Picker，左右眉/眼/嘴角完全独立不串扰；`CTRL_Intimate` 提供局部微调与呼吸蠕动控制（支持纯 DG 实时播放）。
    - **材质与渲染**：VP2 二次元清爽肤色（修复发黑/透明异常）、Arnold `aiToon` 自动材质分档与 RTX 4060 预设（低显存自动回退 CPU）、以及一键高清拍屏（含可选 Z-Depth 深度图输出，结束后自动还原轻量视口）。
    - **姿势/动作库与实用动画工具**：Tab 7 内置手势预设和常用全身 Pose（支持左右镜像、权重、中文显示、独立 Override 动画层、淡入淡出、抽稀与欧拉滤波）；Tab 8 集成一键捏穿模（ShotSculpt）、软肉压陷球（ContactSquish）、脱衣变形（cloth_undress）、惯性甩动烘焙（overlap_baker）、无缝空间/IK-FK 切换（anim_snap）与电影呼吸微晃相机（cam_playblast）。
+
+---
+
+## v5.1.0 更新内容（Maya 端；导出器 DLL 保持 v5.0.2.0 无需重编）
+
+- **单脚高跟微调与快捷操作**：左右脚 `IKLeg_L/R` 支持独立 `HeelPitchOffset` / `ToeCounterOffset` 微调；导入面板新增「按基准还原高跟」与「一键归零平脚」按钮，并支持 Reference 角色自动识别与无损 `Reset T-Pose`。
+- **合入 v4.8.2 六项实用修复**：
+  - `shot_sculpt.py`：修复首次捏穿模后烘焙误报「未检测到顶点位移」；
+  - `cam_playblast.py`：呼吸微晃改绑外层 `SwayGRP`（相机本体可自由推拉 K 帧），Z-Depth 深度图自动隐藏 `eyeline`/`mayuge` 等透明贴片，默认分辨率升至 1080p；
+  - `cloth_undress.py`：下装 nCloth 将原蒙皮 `worldMesh[0]` 实时连入输入端，脱衣前完整跟随动作；
+  - `anim_snap.py`：补齐 `detect_space_attr`（兼容可撕乳贴 `AttachToHand` 等空间切换），并用 `bindPreMatrix` 读取站姿脚踝高度防悬空；
+  - `contact_squish.py`：改从 `Main`/`ROOT` 读取统一缩放并优先选 `cf_j_*` 骨骼，避免丰满体型 `cf_s_*` 非均匀缩放干扰；
+  - `ui_animator_tools.py`：修复「创建斥衣球」误读半径框问题，补齐双选挂载、空间切换中文下拉与 720p/1080p/2K 分辨率切换。
+- **绑定下拉框与多角色 Reference 修复**：无论本机是否装有官方 AdvancedSkeleton，绑定模式下拉框首位与默认均固定为内置 `ADV-Style`（已冻结的官方 ADV 与 HumanIK 移至末尾标明兼容保留）；Tab 2~7 全面支持无命名空间、单层及多层 Reference 命名空间（如 `CharA:`）扫描与操作。
+- **文档与日志清理**：统一去掉过时版本示例与不当措辞，补全目录说明。
 
 ---
 

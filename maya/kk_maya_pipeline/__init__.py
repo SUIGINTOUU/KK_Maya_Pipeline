@@ -1,4 +1,4 @@
-"""KK -> Maya 2025/2027 Pipeline Package (v5.0.2).
+"""KK -> Maya 2025/2027 Pipeline Package (v5.1.0).
 
 Provides:
 - Binary .kmesh reader & Unity->Maya coordinate conversion
@@ -26,4 +26,4 @@ def import_prop(*args, **kwargs):
 
 
 __all__ = ["show_ui", "import_character", "import_prop"]
-__version__ = "5.0.2"
+__version__ = "5.1.0"
