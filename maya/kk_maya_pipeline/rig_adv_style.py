@@ -20,10 +20,12 @@ from .materials import sanitize_maya_name
 
 
 # Maya overrideColor indices matching ADV convention
-COL_CENTER = 17  # Yellow
-COL_LEFT = 6     # Blue
-COL_RIGHT = 13   # Red
-COL_SWITCH = 18  # Cyan
+COL_CENTER = 17      # Yellow
+COL_MAIN_MID = 21    # Warm orange-yellow
+COL_MAIN_INNER = 22  # Light yellow-gold
+COL_LEFT = 6         # Blue
+COL_RIGHT = 13       # Red
+COL_SWITCH = 18      # Cyan
 
 
 def _set_color(node: str, color_idx: int, line_width: float = 2.0, on_top: bool = False) -> None:
@@ -47,6 +49,24 @@ def _make_circle(name: str, radius: float, normal: Tuple[float, float, float], c
     return crv
 
 
+def _make_cross_circle(name: str, radius: float, color: int) -> str:
+    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
+    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
+    ticks = [
+        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
+        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
+        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
+        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
+    ]
+    for idx_t, pts in enumerate(ticks):
+        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
+        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
+        cmds.parent(t_shp, crv, shape=True, relative=True)
+        cmds.delete(t_crv)
+    _set_color(crv, color)
+    return crv
+
+
 def _make_box(name: str, sx: float, sy: float, sz: float, color: int) -> str:
     hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
     pts = [
@@ -61,6 +81,24 @@ def _make_box(name: str, sx: float, sy: float, sz: float, color: int) -> str:
     return crv
 
 
+def _make_cross_circle(name: str, radius: float, color: int) -> str:
+    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
+    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
+    ticks = [
+        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
+        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
+        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
+        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
+    ]
+    for idx_t, pts in enumerate(ticks):
+        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
+        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
+        cmds.parent(t_shp, crv, shape=True, relative=True)
+        cmds.delete(t_crv)
+    _set_color(crv, color)
+    return crv
+
+
 def _make_diamond(name: str, radius: float, color: int) -> str:
     r = radius
     pts = [
@@ -68,6 +106,24 @@ def _make_diamond(name: str, radius: float, color: int) -> str:
         (0, 0, r), (0, -r, 0), (0, 0, -r), (0, r, 0),
     ]
     crv = cmds.curve(degree=1, point=pts, name=name)
+    _set_color(crv, color)
+    return crv
+
+
+def _make_cross_circle(name: str, radius: float, color: int) -> str:
+    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
+    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
+    ticks = [
+        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
+        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
+        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
+        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
+    ]
+    for idx_t, pts in enumerate(ticks):
+        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
+        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
+        cmds.parent(t_shp, crv, shape=True, relative=True)
+        cmds.delete(t_crv)
     _set_color(crv, color)
     return crv
 
@@ -84,13 +140,34 @@ def _make_arrow_circle(name: str, radius: float, color: int) -> str:
     return crv
 
 
+def _make_cross_circle(name: str, radius: float, color: int) -> str:
+    """Create a circle with 4-way radial cross ticks for the middle concentric Main ring."""
+    crv = cmds.circle(name=name, radius=radius, normal=(0, 1, 0), ch=False)[0]
+    ticks = [
+        [(radius * 0.86, 0, 0), (radius * 1.12, 0, 0)],
+        [(-radius * 0.86, 0, 0), (-radius * 1.12, 0, 0)],
+        [(0, 0, radius * 0.86), (0, 0, radius * 1.12)],
+        [(0, 0, -radius * 0.86), (0, 0, -radius * 1.12)],
+    ]
+    for idx_t, pts in enumerate(ticks):
+        t_crv = cmds.curve(degree=1, point=pts, name=f"{name}_tk{idx_t}")
+        t_shp = cmds.listRelatives(t_crv, shapes=True, fullPath=True)[0]
+        cmds.parent(t_shp, crv, shape=True, relative=True)
+        cmds.delete(t_crv)
+    _set_color(crv, color)
+    return crv
+
+
+def _strip_ns(node_path: str) -> str:
+    return (node_path or "").split("|")[-1].split(":")[-1]
+
+
 def _wrap_ctrl(ctrl: str, pos: Tuple[float, float, float], rot: Tuple[float, float, float] = (0, 0, 0), parent: Optional[str] = None, with_sdk: bool = False) -> Tuple[str, str, Optional[str]]:
     """Wrap ctrl in OFF (-> optional SDK) -> CTRL matched to world pos/rot so ctrl channels start at 0."""
-    short = ctrl.split("|")[-1]
-    off = cmds.group(empty=True, name=f"{short}_OFF")
-    sdk = None
+    local_short = _strip_ns(ctrl)
+    off = cmds.group(empty=True, name=f"{local_short}_OFF")
     if with_sdk:
-        sdk = cmds.group(empty=True, name=f"{short}_SDK", parent=off)
+        sdk = cmds.group(empty=True, name=f"{local_short}_SDK", parent=off)
         cmds.parent(ctrl, sdk)
     else:
         cmds.parent(ctrl, off)
@@ -101,12 +178,13 @@ def _wrap_ctrl(ctrl: str, pos: Tuple[float, float, float], rot: Tuple[float, flo
     else:
         off = cmds.ls(off, long=True)[0]
 
+    kids_off = cmds.listRelatives(off, children=True, type="transform", fullPath=True) or []
     if with_sdk:
-        sdk = f"{off}|{short}_SDK"
-        ctrl_full = f"{sdk}|{short}"
-    else:
-        ctrl_full = f"{off}|{short}"
-    return off, ctrl_full, sdk
+        sdk_full = kids_off[0]
+        ctrl_full = (cmds.listRelatives(sdk_full, children=True, type="transform", fullPath=True) or [])[0]
+        return off, ctrl_full, sdk_full
+    ctrl_full = kids_off[0]
+    return off, ctrl_full, None
 
 
 def _lock_hide(node: str, attrs: Tuple[str, ...]) -> None:
@@ -165,7 +243,7 @@ def _constrain_parent(src: str, dst: str) -> str:
 
 def _make_drv_socket(ctrl: str, kk_jnt: str) -> str:
     """Create a child _Drv socket under a mirrored _R controller matched to kk_jnt's exact world rot (0-deg offset)."""
-    drv = cmds.ls(cmds.group(empty=True, name=f"{ctrl.split('|')[-1]}_Drv", parent=ctrl), long=True)[0]
+    drv = cmds.ls(cmds.group(empty=True, name=f"{_strip_ns(ctrl)}_Drv", parent=ctrl), long=True)[0]
     cmds.xform(drv, ws=True, translation=_wpos(kk_jnt))
     cmds.xform(drv, ws=True, rotation=_wrot(kk_jnt))
     return drv
@@ -178,7 +256,7 @@ def _add_global_space_switch(
     ctrl_off: str,
     local_parent: str,
     global_ref: str,
-) -> None:
+) -> str:
     """Add commercial `Global (0..10)` orientation space switch onto FKHead_M / FKShoulder_L / FKShoulder_R.
 
     0 = follow local parent (Neck / Scapula), 10 = stay aligned with Main/World!
@@ -187,14 +265,20 @@ def _add_global_space_switch(
         cmds.addAttr(ctrl, longName="Global", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
 
     # Create a space-switch group between ctrl_off and ctrl so ctrl's own channels stay 100% free!
-    short = ctrl.split("|")[-1]
-    glb_grp = cmds.group(empty=True, name=f"{short}_GlobalSpace", parent=ctrl_off)
-    glb_full = f"{ctrl_off}|{glb_grp.split('|')[-1]}"
+    local_short = _strip_ns(ctrl)
+    glb_full = cmds.ls(cmds.group(empty=True, name=f"{local_short}_GlobalSpace", parent=ctrl_off), long=True)[0]
     cmds.setAttr(f"{glb_full}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{glb_full}.rotate", 0.0, 0.0, 0.0)
     ctrl_new = cmds.ls(cmds.parent(ctrl, glb_full)[0], long=True)[0]
 
-    oc = cmds.orientConstraint(local_parent, global_ref, glb_full, name=sanitize_maya_name(f"{prefix}_{tag}_glbOC"), maintainOffset=False)[0]
+    # Align both Local and Global reference sockets to glb_full's exact rest world orientation (0-deg offset, no R-arm 180 flip!)
+    m_rest = cmds.xform(glb_full, q=True, ws=True, matrix=True)
+    loc_ref = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_{tag}_LocalSpaceRef"), parent=local_parent), long=True)[0]
+    cmds.xform(loc_ref, ws=True, matrix=m_rest)
+    glb_ref = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_{tag}_GlobalSpaceRef"), parent=global_ref), long=True)[0]
+    cmds.xform(glb_ref, ws=True, matrix=m_rest)
+
+    oc = cmds.orientConstraint(loc_ref, glb_ref, glb_full, name=sanitize_maya_name(f"{prefix}_{tag}_glbOC"), maintainOffset=False)[0]
     cmds.setAttr(f"{oc}.interpType", 2)
     w_attrs = cmds.orientConstraint(oc, q=True, weightAliasList=True)
 
@@ -206,6 +290,7 @@ def _add_global_space_switch(
     cmds.connectAttr(f"{uc}.output", f"{rev}.inputX", force=True)
     cmds.connectAttr(f"{rev}.outputX", f"{oc}.{w_attrs[0]}", force=True)
     cmds.connectAttr(f"{uc}.output", f"{oc}.{w_attrs[1]}", force=True)
+    return ctrl_new
 
 
 def _sample_geo_points(geo_group: Optional[str]) -> List[Tuple[float, float, float]]:
@@ -298,6 +383,8 @@ def build_adv_style_rig(
     skel_group: str,
     extra_ctrls_to_parent: Optional[List[str]] = None,
     geo_group: Optional[str] = None,
+    out_ledger: Optional[List[dict]] = None,
+    out_timings: Optional[Dict[str, float]] = None,
 ) -> Optional[str]:
     """Build a complete ADV-style FK/IK/FootRoll/Fingers/EyeAim animation rig on top of KK skeleton.
 
@@ -313,134 +400,214 @@ def build_adv_style_rig(
 
     if not j_hips or not j_sp1 or not j_head:
         cmds.warning("[KK_Maya] Missing core spine/hips/head bones; skipping ADV-Style rig.")
+        if out_ledger is not None:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(
+                "RIG_TRUNK_CORE_BONES_MISSING",
+                prefix,
+                "缺少核心躯干骨骼 (hips/spine01/head)，跳过内置绑定并保留干净可 K 帧变形骨",
+                "keep_clean_deform_joints",
+                severity="warn",
+                recoverable=True,
+            ))
         return None
 
     rig_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ADVStyle_Rig_GRP"), parent=root_group), long=True)[0]
+    try:
+        import time as _time
+        _tr_t0 = _time.perf_counter()
+        from .rig_sizing import (
+            clamp_ctrl_radius,
+            measure_character_metrics,
+            normalize_secondary_fk_ctrl_radii,
+            sample_body_mesh_points,
+            sample_clothed_surface_points,
+        )
+        metrics = measure_character_metrics(bone_name_to_node, geo_group)
+        hs = float(metrics.get("h_scale", 1.0))
 
-    from .rig_sizing import measure_character_metrics, sample_body_mesh_points
-    metrics = measure_character_metrics(bone_name_to_node, geo_group)
-    hs = float(metrics.get("h_scale", 1.0))
+        # 1. 3-Tier Concentric Ground Master Rings + Hidden HeelLift Group (all at Y=0)
+        main_raw = _make_arrow_circle(sanitize_maya_name(f"{prefix}_Main"), radius=40.0 * hs, color=COL_CENTER)
+        _set_color(main_raw, COL_CENTER, line_width=2.4)
+        main_ctrl = cmds.ls(cmds.parent(main_raw, rig_grp)[0], long=True)[0]
+        cmds.addAttr(main_ctrl, longName="ShowSkeleton", attributeType="bool", defaultValue=False, keyable=True)
+        cmds.connectAttr(f"{main_ctrl}.ShowSkeleton", f"{skel_group}.visibility", force=True)
 
-    # 1. Main Master Controller (Ground Circle — height-adaptive proportions)
-    main_raw = _make_arrow_circle(sanitize_maya_name(f"{prefix}_Main"), radius=35.0 * hs, color=COL_CENTER)
-    main_ctrl = cmds.ls(cmds.parent(main_raw, rig_grp)[0], long=True)[0]
-    cmds.addAttr(main_ctrl, longName="ShowSkeleton", attributeType="bool", defaultValue=False, keyable=True)
-    cmds.connectAttr(f"{main_ctrl}.ShowSkeleton", f"{skel_group}.visibility", force=True)
+        main_mid_raw = _make_cross_circle(sanitize_maya_name(f"{prefix}_Main_Mid"), radius=32.0 * hs, color=COL_MAIN_MID)
+        _set_color(main_mid_raw, COL_MAIN_MID, line_width=2.0)
+        main_mid_ctrl = cmds.ls(cmds.parent(main_mid_raw, main_ctrl)[0], long=True)[0]
+        _lock_hide(main_mid_ctrl, ("sx", "sy", "sz", "v"))
 
-    mech_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_RigMech_GRP"), parent=main_ctrl), long=True)[0]
-    cmds.setAttr(f"{mech_grp}.visibility", 0)
+        main_inner_raw = _make_circle(sanitize_maya_name(f"{prefix}_Main_Inner"), radius=24.0 * hs, normal=(0, 1, 0), color=COL_MAIN_INNER)
+        _set_color(main_inner_raw, COL_MAIN_INNER, line_width=1.5)
+        main_inner_ctrl = cmds.ls(cmds.parent(main_inner_raw, main_mid_ctrl)[0], long=True)[0]
+        _lock_hide(main_inner_ctrl, ("sx", "sy", "sz", "v"))
 
-    # Dedicated BodyCtrls_GRP under Main so Overhead Master `Shenti_Kongzhiqi` toggles body controls cleanly
-    # WITHOUT hiding Main, CTRL_Outfit, CTRL_Physics, EyeAim, Face Controls, or Touding_Zongkong!
-    body_ctrls_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_BodyCtrls_GRP"), parent=main_ctrl), long=True)[0]
+        heel_lift_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_Main_HeelLift_GRP"), parent=main_inner_ctrl), long=True)[0]
+        _lock_hide(heel_lift_grp, ("tx", "tz", "rx", "ry", "rz", "sx", "sy", "sz"))
 
-    # Scale skeleton uniformly with Main controller
-    cmds.scaleConstraint(main_ctrl, skel_group, maintainOffset=True)
+        cmds.addAttr(main_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
+        cmds.addAttr(main_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
+        cmds.connectAttr(f"{main_ctrl}.HeelHeightOffset", f"{heel_lift_grp}.translateY", force=True)
+        cmds.addAttr(main_ctrl, longName="kkHeelLiftGroup", dataType="string", keyable=False)
+        cmds.setAttr(f"{main_ctrl}.kkHeelLiftGroup", _strip_ns(heel_lift_grp), type="string")
 
-    # Parent auxiliary CTRL_Outfit / CTRL_Physics under Main (skip Face, Intimate, Overhead which follow head/hips!)
-    for aux in extra_ctrls_to_parent or []:
-        if aux and cmds.objExists(aux):
-            if any(k in aux for k in ("CTRL_Face", "FaceGUI", "CTRL_Intimate", "Lianbu_Kongzhiqi", "Touding_Zongkong")):
+        mech_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_RigMech_GRP"), parent=heel_lift_grp), long=True)[0]
+        cmds.setAttr(f"{mech_grp}.visibility", 0)
+
+        # Dedicated BodyCtrls_GRP under Main_HeelLift_GRP so Overhead Master `Shenti_Kongzhiqi` toggles body controls cleanly
+        body_ctrls_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_BodyCtrls_GRP"), parent=heel_lift_grp), long=True)[0]
+
+        # Scale skeleton uniformly with Main controller
+        cmds.scaleConstraint(main_ctrl, skel_group, maintainOffset=True)
+
+        # Parent auxiliary CTRL_Outfit / CTRL_Physics under Main_Inner (skip Face, Intimate, Overhead which follow head/hips!)
+        for aux in extra_ctrls_to_parent or []:
+            if aux and cmds.objExists(aux):
+                if any(k in aux for k in ("CTRL_Face", "FaceGUI", "CTRL_Intimate", "Lianbu_Kongzhiqi", "Touding_Zongkong")):
+                    continue
+                try:
+                    cmds.parent(aux, main_inner_ctrl)
+                except Exception:
+                    pass
+
+        # 2. RootX_M (COG at true pelvis!) + HipSwinger_M + Spine FK Chain
+        geo_pts = sample_body_mesh_points(geo_group) if geo_group and cmds.objExists(geo_group) else _sample_geo_points(geo_group)
+        clothed_pts = sample_clothed_surface_points(geo_group) if geo_group and cmds.objExists(geo_group) else geo_pts
+        j_waist02 = _find_bone(bone_name_to_node, "cf_j_waist02", "cm_j_waist02")
+        j_thigh_l = _find_bone(bone_name_to_node, "cf_j_thigh00_L", "cm_j_thigh00_L")
+        hips_pos = _wpos(j_hips)
+        if j_waist02:
+            w2p = _wpos(j_waist02)
+            pelvis_pos = (0.0, w2p[1] + 2.2 * hs, w2p[2])
+        elif j_thigh_l:
+            tp = _wpos(j_thigh_l)
+            pelvis_pos = (0.0, tp[1] + 4.5 * hs, hips_pos[2])
+        else:
+            pelvis_pos = hips_pos
+
+        r_hips = clamp_ctrl_radius("torso_root", _local_torso_radius(clothed_pts, pelvis_pos[1], 17.5 * hs, margin=3.2 * hs, max_r=24.5 * hs), hs)
+        rootx_raw = _make_box(sanitize_maya_name(f"{prefix}_RootX_M"), r_hips * 2.0, 4.5, r_hips * 1.5, COL_CENTER)
+        _set_color(rootx_raw, COL_CENTER, line_width=2.0, on_top=True)
+        _, rootx_ctrl, _ = _wrap_ctrl(rootx_raw, pelvis_pos, (0, 0, 0), parent=body_ctrls_grp)
+        _lock_hide(rootx_ctrl, ("sx", "sy", "sz", "v"))
+        _constrain_parent(rootx_ctrl, j_hips)
+
+        hip_swinger = None
+        if j_waist02:
+            w2p = _wpos(j_waist02)
+            r_sw = clamp_ctrl_radius("torso_hip", _local_torso_radius(clothed_pts, w2p[1], 16.0 * hs, margin=2.8 * hs, max_r=22.0 * hs), hs)
+            sw_raw = _make_circle(sanitize_maya_name(f"{prefix}_HipSwinger_M"), r_sw, (0, 1, 0), COL_SWITCH)
+            _set_color(sw_raw, COL_SWITCH, line_width=1.8, on_top=True)
+            _, hip_swinger, _ = _wrap_ctrl(sw_raw, w2p, _wrot(j_waist02), parent=rootx_ctrl)
+            _lock_hide(hip_swinger, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
+            _constrain_orient(hip_swinger, j_waist02)
+
+        # Spine chain: Spine1 -> Spine2 -> Chest (Spine3) -> Neck -> Head (Head gets Global 0..10!)
+        spine_specs = [
+            (j_sp1, "FKSpine1_M", "torso_spine1", 16.0 * hs, (0, 1, 0), 3.0 * hs, 22.0 * hs),
+            (j_sp2, "FKSpine2_M", "torso_spine2", 15.5 * hs, (0, 1, 0), 3.0 * hs, 21.5 * hs),
+            (j_sp3, "FKChest_M",  "torso_chest",  18.0 * hs, (0, 1, 0), 3.5 * hs, 24.5 * hs),
+            (j_neck, "FKNeck_M",  "torso_neck",    8.0 * hs, (0, 1, 0), 2.2 * hs, 11.5 * hs),
+            (j_head, "FKHead_M",  "torso_head",   14.5 * hs, (0, 1, 0), 3.0 * hs, 19.0 * hs),
+        ]
+        prev_parent = rootx_ctrl
+        ctrl_chest = rootx_ctrl
+        ctrl_head = rootx_ctrl
+        for jnt, label, clamp_cat, min_rad, nrm, margin, max_r in spine_specs:
+            if not jnt:
                 continue
+            jp = _wpos(jnt)
+            if label == "FKHead_M":
+                rad = clamp_ctrl_radius(clamp_cat, _local_torso_radius(geo_pts, jp[1] + 9.0, min_rad, margin=margin, band=8.0, max_x=16.0, max_r=max_r), hs)
+            else:
+                rad = clamp_ctrl_radius(clamp_cat, _local_torso_radius(clothed_pts, jp[1], min_rad, margin=margin, max_r=max_r), hs)
+            crv = _make_circle(sanitize_maya_name(f"{prefix}_{label}"), rad, nrm, COL_CENTER)
+            _set_color(crv, COL_CENTER, line_width=2.0, on_top=(label in ("FKHead_M", "FKNeck_M", "FKChest_M", "FKSpine1_M", "FKSpine2_M")))
+            if label == "FKHead_M":
+                cmds.move(0.0, 10.0, 0.0, f"{crv}.cv[*]", r=True)
+            off, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_parent)
+            _lock_hide(ctrl, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
+            if label == "FKHead_M":
+                ctrl = _add_global_space_switch(prefix, "head", ctrl, off, prev_parent, main_inner_ctrl)
+            _constrain_orient(ctrl, jnt)
+            prev_parent = ctrl
+            if label == "FKChest_M":
+                ctrl_chest = ctrl
+            elif label == "FKHead_M":
+                ctrl_head = ctrl
+
+        # 3. Arms (Dual IK/FK + Scapula + AutoClavicle + Global on Upper Arm + Pole Vector + Fingers)
+        if not cmds.attributeQuery("AutoClavicle", node=main_ctrl, exists=True):
+            cmds.addAttr(main_ctrl, longName="AutoClavicle", niceName="抬臂自动带肩", attributeType="double", min=0.0, max=1.0, defaultValue=0.35, keyable=True)
+        for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
+            _build_arm_rig(prefix, side, col, sign_x, bone_name_to_node, ctrl_chest, main_ctrl, main_inner_ctrl, body_ctrls_grp, mech_grp, clothed_pts, hs=hs)
+
+        # 4. Legs (Dual IK/FK + Pole Vector + Reverse Foot Roll + HeelHeightOffset)
+        foot_floor_y = float(metrics.get("foot_floor_y", 0.0))
+        leg_parent = hip_swinger if hip_swinger else rootx_ctrl
+        for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
+            _build_leg_rig(prefix, side, col, sign_x, bone_name_to_node, leg_parent, main_ctrl, body_ctrls_grp, mech_grp, geo_pts, foot_floor_y=foot_floor_y, hs=hs, space_ref=heel_lift_grp)
+
+        # 5. Eye Aim Look-At Controller (independent under Main_Inner + follows Head -> toggleable separately via Shixian_Kongzhiqi!)
+        _build_eye_aim_rig(prefix, bone_name_to_node, ctrl_head, main_inner_ctrl, geo_group=geo_group)
+        if out_timings is not None:
+            out_timings["adv_ctrls"] = round(_time.perf_counter() - _tr_t0, 3)
+
+        _tr_t1 = _time.perf_counter()
+        _wire_limb_twist_drivers(prefix, bone_name_to_node)
+        if out_timings is not None:
+            out_timings["limb_twist"] = round(_time.perf_counter() - _tr_t1, 3)
+
+        _tr_t2 = _time.perf_counter()
+        wire_pose_corrective_drivers(prefix, bone_name_to_node, main_ctrl)
+        if out_timings is not None:
+            out_timings["rig_craft"] = round(_time.perf_counter() - _tr_t2, 3)
+
+        _tr_t3 = _time.perf_counter()
+        _add_external_targets(prefix, rig_grp=rig_grp, main_space_ref=heel_lift_grp)
+        if out_timings is not None:
+            out_timings["ext_targets"] = round(_time.perf_counter() - _tr_t3, 3)
+
+        _tr_t4 = _time.perf_counter()
+        normalize_secondary_fk_ctrl_radii(root_group, hs)
+        if out_timings is not None:
+            out_timings["ctrl_sizing"] = round(_time.perf_counter() - _tr_t4, 3)
+
+        if geo_group and cmds.objExists(geo_group):
             try:
-                cmds.parent(aux, main_ctrl)
+                from .auto_skin import upgrade_character_skin_deformation
+                skin_stats = upgrade_character_skin_deformation(geo_group, bone_name_to_node, prefix=prefix, main_ctrl=main_ctrl, add_joint_smooth=True)
+                if out_timings is not None and isinstance(skin_stats, dict) and isinstance(skin_stats.get("timings"), dict):
+                    out_timings.update(skin_stats["timings"])
             except Exception:
                 pass
-
-    # 2. RootX_M (COG at true pelvis!) + HipSwinger_M + Spine FK Chain
-    geo_pts = sample_body_mesh_points(geo_group) if geo_group and cmds.objExists(geo_group) else _sample_geo_points(geo_group)
-    j_waist02 = _find_bone(bone_name_to_node, "cf_j_waist02", "cm_j_waist02")
-    j_thigh_l = _find_bone(bone_name_to_node, "cf_j_thigh00_L", "cm_j_thigh00_L")
-    hips_pos = _wpos(j_hips)
-    if j_waist02:
-        w2p = _wpos(j_waist02)
-        pelvis_pos = (0.0, w2p[1] + 2.2 * hs, w2p[2])
-    elif j_thigh_l:
-        tp = _wpos(j_thigh_l)
-        pelvis_pos = (0.0, tp[1] + 4.5 * hs, hips_pos[2])
-    else:
-        pelvis_pos = hips_pos
-
-    r_hips = _local_torso_radius(geo_pts, pelvis_pos[1], 12.5, margin=2.8, max_r=16.0)
-    rootx_raw = _make_box(sanitize_maya_name(f"{prefix}_RootX_M"), r_hips * 2.0, 4.5, r_hips * 1.5, COL_CENTER)
-    _set_color(rootx_raw, COL_CENTER, line_width=2.0, on_top=True)
-    _, rootx_ctrl, _ = _wrap_ctrl(rootx_raw, pelvis_pos, (0, 0, 0), parent=body_ctrls_grp)
-    _lock_hide(rootx_ctrl, ("sx", "sy", "sz", "v"))
-    _constrain_parent(rootx_ctrl, j_hips)
-
-    hip_swinger = None
-    if j_waist02:
-        w2p = _wpos(j_waist02)
-        r_sw = _local_torso_radius(geo_pts, w2p[1], 11.5, margin=2.2, max_r=14.8)
-        sw_raw = _make_circle(sanitize_maya_name(f"{prefix}_HipSwinger_M"), r_sw, (0, 1, 0), COL_SWITCH)
-        _set_color(sw_raw, COL_SWITCH, line_width=1.8, on_top=True)
-        _, hip_swinger, _ = _wrap_ctrl(sw_raw, w2p, _wrot(j_waist02), parent=rootx_ctrl)
-        _lock_hide(hip_swinger, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
-        _constrain_orient(hip_swinger, j_waist02)
-
-    # Spine chain: Spine1 -> Spine2 -> Chest (Spine3) -> Neck -> Head (Head gets Global 0..10!)
-    spine_specs = [
-        (j_sp1, "FKSpine1_M", 12.5, (0, 1, 0), 2.5, 15.5),
-        (j_sp2, "FKSpine2_M", 11.5, (0, 1, 0), 2.5, 14.5),
-        (j_sp3, "FKChest_M",  13.5, (0, 1, 0), 2.8, 16.5),
-        (j_neck, "FKNeck_M",   6.5, (0, 1, 0), 2.0,  8.5),
-        (j_head, "FKHead_M",  13.5, (0, 1, 0), 3.0, 16.0),
-    ]
-    prev_parent = rootx_ctrl
-    ctrl_chest = rootx_ctrl
-    ctrl_head = rootx_ctrl
-    for jnt, label, min_rad, nrm, margin, max_r in spine_specs:
-        if not jnt:
-            continue
-        jp = _wpos(jnt)
-        if label == "FKHead_M":
-            rad = _local_torso_radius(geo_pts, jp[1] + 9.0, min_rad, margin=margin, band=8.0, max_x=16.0, max_r=max_r)
-        else:
-            rad = _local_torso_radius(geo_pts, jp[1], min_rad, margin=margin, max_r=max_r)
-        crv = _make_circle(sanitize_maya_name(f"{prefix}_{label}"), rad, nrm, COL_CENTER)
-        _set_color(crv, COL_CENTER, line_width=2.0, on_top=(label in ("FKHead_M", "FKNeck_M", "FKChest_M", "FKSpine1_M", "FKSpine2_M")))
-        if label == "FKHead_M":
-            cmds.move(0.0, 10.0, 0.0, f"{crv}.cv[*]", r=True)
-        off, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_parent)
-        _lock_hide(ctrl, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
-        if label == "FKHead_M":
-            _add_global_space_switch(prefix, "head", ctrl, off, prev_parent, main_ctrl)
-            ctrl = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_{label}')}", long=True)[0]
-        _constrain_orient(ctrl, jnt)
-        prev_parent = ctrl
-        if label == "FKChest_M":
-            ctrl_chest = ctrl
-        elif label == "FKHead_M":
-            ctrl_head = ctrl
-
-    # 3. Arms (Dual IK/FK + Scapula + AutoClavicle + Global on Upper Arm + Pole Vector + Fingers)
-    if not cmds.attributeQuery("AutoClavicle", node=main_ctrl, exists=True):
-        cmds.addAttr(main_ctrl, longName="AutoClavicle", niceName="抬臂自动带肩", attributeType="double", min=0.0, max=1.0, defaultValue=0.35, keyable=True)
-    for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
-        _build_arm_rig(prefix, side, col, sign_x, bone_name_to_node, ctrl_chest, main_ctrl, body_ctrls_grp, mech_grp, geo_pts)
-
-    # 4. Legs (Dual IK/FK + Pole Vector + Reverse Foot Roll + HeelHeightOffset)
-    foot_floor_y = float(metrics.get("foot_floor_y", 0.0))
-    if not cmds.attributeQuery("HeelHeightOffset", node=main_ctrl, exists=True):
-        cmds.addAttr(main_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
-    if not cmds.attributeQuery("HeelPitch", node=main_ctrl, exists=True):
-        cmds.addAttr(main_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
-    leg_parent = hip_swinger if hip_swinger else rootx_ctrl
-    for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
-        _build_leg_rig(prefix, side, col, sign_x, bone_name_to_node, leg_parent, main_ctrl, body_ctrls_grp, mech_grp, geo_pts, foot_floor_y=foot_floor_y)
-
-    # 5. Eye Aim Look-At Controller (independent under Main + follows Head -> toggleable separately via Shixian_Kongzhiqi!)
-    _build_eye_aim_rig(prefix, bone_name_to_node, ctrl_head, main_ctrl, geo_group=geo_group)
-    _wire_limb_twist_drivers(prefix, bone_name_to_node)
-    wire_pose_corrective_drivers(prefix, bone_name_to_node, main_ctrl)
-    _add_external_targets(prefix)
-    if geo_group and cmds.objExists(geo_group):
-        try:
-            from .auto_skin import upgrade_character_skin_deformation
-            upgrade_character_skin_deformation(geo_group, bone_name_to_node, prefix=prefix, main_ctrl=main_ctrl)
-        except Exception:
-            pass
-    return main_ctrl
+        return main_ctrl
+    except Exception as exc:
+        for aux in extra_ctrls_to_parent or []:
+            if aux and cmds.objExists(aux):
+                try:
+                    pars = cmds.listRelatives(aux, parent=True, fullPath=True) or []
+                    if pars and rig_grp in pars[0]:
+                        cmds.parent(aux, root_group)
+                except Exception:
+                    pass
+        if cmds.objExists(rig_grp):
+            try:
+                cmds.delete(rig_grp)
+            except Exception:
+                pass
+        if out_ledger is not None:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(
+                "RIG_ADV_STYLE_BUILD_FAILED",
+                prefix,
+                f"内置 ADV-Style 躯干绑定异常已回滚：{exc}",
+                "rollback_adv_style_keep_deform_joints",
+                severity="error",
+                recoverable=True,
+            ))
+        return None
 
 
 def _build_arm_rig(
@@ -451,9 +618,11 @@ def _build_arm_rig(
     bmap: Dict[str, str],
     ctrl_chest: str,
     main_ctrl: str,
+    global_ref: str,
     body_ctrls_grp: str,
     mech_grp: str,
     geo_pts: List[Tuple[float, float, float]],
+    hs: float = 1.0,
 ) -> None:
     j_clav = _find_bone(bmap, f"cf_j_shoulder_{side}", f"cm_j_shoulder_{side}")
     j_arm = _find_bone(bmap, f"cf_j_arm00_{side}", f"cm_j_arm00_{side}")
@@ -512,11 +681,12 @@ def _build_arm_rig(
     fk_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKArm_{side}_GRP"), parent=arm_parent), long=True)[0]
     cmds.connectAttr(f"{rev}.outputX", f"{fk_grp}.visibility", force=True)
 
+    from .rig_sizing import clamp_ctrl_radius
     p_fore = _wpos(j_fore)
     p_hand = _wpos(j_hand)
-    r_shd = _local_limb_radius(geo_pts, p_arm, 5.5, axis="x", margin=1.8, max_r=7.2)
-    r_elb = _local_limb_radius(geo_pts, p_fore, 4.8, axis="x", margin=1.6, max_r=6.2)
-    r_wrs = _local_limb_radius(geo_pts, p_hand, 4.2, axis="x", margin=1.5, max_r=5.5)
+    r_shd = clamp_ctrl_radius("shoulder", _local_limb_radius(geo_pts, p_arm, 8.5 * hs, axis="x", margin=2.2 * hs, max_r=12.5 * hs), hs)
+    r_elb = clamp_ctrl_radius("elbow", _local_limb_radius(geo_pts, p_fore, 7.0 * hs, axis="x", margin=2.0 * hs, max_r=10.5 * hs), hs)
+    r_wrs = clamp_ctrl_radius("wrist", _local_limb_radius(geo_pts, p_hand, 6.0 * hs, axis="x", margin=1.8 * hs, max_r=9.0 * hs), hs)
 
     shd_rot = _mirror_rot_x180(_wrot(j_arm)) if side == "R" else _wrot(j_arm)
     elb_rot = _mirror_rot_x180(_wrot(j_fore)) if side == "R" else _wrot(j_fore)
@@ -526,8 +696,7 @@ def _build_arm_rig(
     _set_color(fk_shd_crv, color, line_width=2.0, on_top=True)
     fk_shd_off, fk_shd, _ = _wrap_ctrl(fk_shd_crv, p_arm, shd_rot, parent=fk_grp)
     _lock_hide(fk_shd, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
-    _add_global_space_switch(prefix, f"arm_{side}", fk_shd, fk_shd_off, fk_grp, main_ctrl)
-    fk_shd = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_FKShoulder_{side}')}", long=True)[0]
+    fk_shd = _add_global_space_switch(prefix, f"arm_{side}", fk_shd, fk_shd_off, fk_grp, global_ref)
 
     fk_elb_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKElbow_{side}"), r_elb, (1, 0, 0), color)
     _set_color(fk_elb_crv, color, line_width=1.8, on_top=True)
@@ -556,7 +725,7 @@ def _build_arm_rig(
     ik_ctrl_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKArm_{side}_GRP"), parent=body_ctrls_grp), long=True)[0]
     cmds.connectAttr(f"{sw_ctrl}.IKFKBlend", f"{ik_ctrl_grp}.visibility", force=True)
 
-    ik_arm_sz = 8.0
+    ik_arm_sz = clamp_ctrl_radius("ik_arm", r_wrs * 0.95, hs) * 2.0
     ik_arm_crv = _make_box(sanitize_maya_name(f"{prefix}_IKArm_{side}"), ik_arm_sz, ik_arm_sz, ik_arm_sz, color)
     _set_color(ik_arm_crv, color, line_width=2.0, on_top=True)
     _, ik_arm_ctrl, _ = _wrap_ctrl(ik_arm_crv, p_hand, (0, 0, 0), parent=ik_ctrl_grp)
@@ -627,8 +796,8 @@ def _build_arm_rig(
             ik_md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_clavIk_md_{side}"))
             cmds.connectAttr(f"{aim_grp}.rotateY", f"{ik_md}.input1Y", force=True)
             cmds.connectAttr(f"{aim_grp}.rotateZ", f"{ik_md}.input1Z", force=True)
-            cmds.setAttr(f"{ik_md}.input2Y", 0.20)
-            cmds.setAttr(f"{ik_md}.input2Z", 0.30)
+            cmds.setAttr(f"{ik_md}.input2Y", 0.20 * sign_x)
+            cmds.setAttr(f"{ik_md}.input2Z", 0.30 * sign_x)
 
             bc = cmds.createNode("blendColors", name=sanitize_maya_name(f"{prefix}_clavBlend_{side}"))
             cmds.connectAttr(f"{sw_ctrl}.IKFKBlend", f"{bc}.blender", force=True)
@@ -739,6 +908,8 @@ def _build_leg_rig(
     mech_grp: str,
     geo_pts: List[Tuple[float, float, float]],
     foot_floor_y: float = 0.0,
+    hs: float = 1.0,
+    space_ref: Optional[str] = None,
 ) -> None:
     j_hip = _find_bone(bmap, f"cf_j_thigh00_{side}", f"cm_j_thigh00_{side}")
     j_knee = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
@@ -764,9 +935,10 @@ def _build_leg_rig(
     fk_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKLeg_{side}_GRP"), parent=rootx_ctrl), long=True)[0]
     cmds.connectAttr(f"{rev}.outputX", f"{fk_grp}.visibility", force=True)
 
-    r_hip = _local_limb_radius(geo_pts, p_hip, 8.5, axis="y", margin=2.0, max_r=10.5)
-    r_knee = _local_limb_radius(geo_pts, p_knee, 6.2, axis="y", margin=1.8, max_r=7.8)
-    r_ank = _local_limb_radius(geo_pts, p_ankle, 5.2, axis="y", margin=1.6, max_r=6.8)
+    from .rig_sizing import clamp_ctrl_radius
+    r_hip = clamp_ctrl_radius("hip", _local_limb_radius(geo_pts, p_hip, 10.5 * hs, axis="y", margin=2.2 * hs, max_r=14.5 * hs), hs)
+    r_knee = clamp_ctrl_radius("knee", _local_limb_radius(geo_pts, p_knee, 8.0 * hs, axis="y", margin=2.0 * hs, max_r=11.5 * hs), hs)
+    r_ank = clamp_ctrl_radius("ankle", _local_limb_radius(geo_pts, p_ankle, 6.8 * hs, axis="y", margin=1.8 * hs, max_r=9.8 * hs), hs)
 
     hip_rot = _mirror_rot_x180(_wrot(j_hip)) if side == "R" else _wrot(j_hip)
     knee_rot = _mirror_rot_x180(_wrot(j_knee)) if side == "R" else _wrot(j_knee)
@@ -814,7 +986,7 @@ def _build_leg_rig(
     cmds.connectAttr(f"{sw_ctrl}.IKFKBlend", f"{ik_ctrl_grp}.visibility", force=True)
 
     from .rig_sizing import measure_foot_bounds
-    fw, fh, fl, fcenter = measure_foot_bounds(geo_pts, p_ankle, p_toes, foot_floor_y, 1.0)
+    fw, fh, fl, fcenter = measure_foot_bounds(geo_pts, p_ankle, p_toes, foot_floor_y, hs)
     foot_crv = _make_box(sanitize_maya_name(f"{prefix}_IKLeg_{side}"), fw, fh, fl, color)
     _, ik_leg_ctrl, _ = _wrap_ctrl(foot_crv, fcenter, (0, 0, 0), parent=ik_ctrl_grp)
     _lock_hide(ik_leg_ctrl, ("sx", "sy", "sz", "v"))
@@ -843,8 +1015,6 @@ def _build_leg_rig(
 
     pma_hh = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelHeightSum_{side}"))
     cmds.connectAttr(f"{ik_leg_ctrl}.HeelHeightOffset", f"{pma_hh}.input1D[0]", force=True)
-    if cmds.attributeQuery("HeelHeightOffset", node=main_ctrl, exists=True):
-        cmds.connectAttr(f"{main_ctrl}.HeelHeightOffset", f"{pma_hh}.input1D[1]", force=True)
     cmds.connectAttr(f"{pma_hh}.output1D", f"{heel_adapt}.translateY", force=True)
 
     pma_hp = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelPitchSum_{side}"))
@@ -893,15 +1063,14 @@ def _build_leg_rig(
 
     # Space switch: Follow = 0 (Global -> Main) | 1 (Follow -> IKLeg, default ON!)
     cmds.addAttr(pole_ctrl, longName="Follow", attributeType="enum", enumName="Global:Follow", defaultValue=1, keyable=True)
-    pole_short = pole_ctrl.split("|")[-1]
-    pole_space = cmds.group(empty=True, name=f"{pole_short}_FollowSpace", parent=pole_off)
-    pole_space_full = f"{pole_off}|{pole_space.split('|')[-1]}"
+    pole_short = _strip_ns(pole_ctrl)
+    pole_space_full = cmds.ls(cmds.group(empty=True, name=f"{pole_short}_FollowSpace", parent=pole_off), long=True)[0]
     cmds.setAttr(f"{pole_space_full}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{pole_space_full}.rotate", 0.0, 0.0, 0.0)
     pole_ctrl = cmds.ls(cmds.parent(pole_ctrl, pole_space_full)[0], long=True)[0]
 
     pc_pole = cmds.parentConstraint(
-        main_ctrl, ik_leg_ctrl, pole_space_full,
+        space_ref if (space_ref and cmds.objExists(space_ref)) else main_ctrl, ik_leg_ctrl, pole_space_full,
         name=sanitize_maya_name(f"{prefix}_poleLegFollowPC_{side}"),
         maintainOffset=True,
     )[0]
@@ -1001,8 +1170,7 @@ def _build_eye_aim_rig(prefix: str, bmap: Dict[str, str], ctrl_head: str, main_c
         sub_ctrls[side] = sub_ctrl
 
         # Fitted eyeball sphere pivot under head -> used in `Bone_3D` fallback mode (weight 0 in `UV_Game`!)
-        piv_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_EyePivot_{side}"), parent=ctrl_head)
-        piv_full = f"{ctrl_head}|{piv_grp.split('|')[-1]}"
+        piv_full = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_EyePivot_{side}"), parent=ctrl_head), long=True)[0]
         cmds.xform(piv_full, ws=True, translation=piv_pos)
         cmds.xform(piv_full, ws=True, rotation=(0.0, 0.0, 0.0))
 
@@ -1108,7 +1276,7 @@ def _wire_single_limb_swing_twist(
     cmds.connectAttr(f"{qn}.outputQuat", f"{qte}.inputQuat", force=True)
 
     for j_dst, ratio in dst_specs:
-        d_short = j_dst.split("|")[-1]
+        d_short = _strip_ns(j_dst)
         md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tw_md_{d_short}"))
         cmds.connectAttr(f"{qte}.outputRotateX", f"{md}.input1X", force=True)
         cmds.setAttr(f"{md}.input2X", float(ratio))
@@ -1134,92 +1302,350 @@ def _wire_single_limb_swing_twist(
         cmds.connectAttr(f"{dm_out}.outputRotate", f"{j_dst}.rotate", force=True)
 
 
+def _load_rig_craft_cfg() -> dict:
+    """Read calibrated RigCraft v4.8 parameters from skin_priors.json with safe defaults."""
+    try:
+        from .auto_skin import load_skin_priors
+        cfg = load_skin_priors().get("rig_craft_v48", {})
+        if isinstance(cfg, dict):
+            return cfg
+    except Exception:
+        pass
+    return {}
+
+
 def _wire_limb_twist_drivers(prefix: str, bmap: Dict[str, str]) -> None:
     """Drive cf_d_arm01/02, cf_d_forearm02, cf_d_thigh01/02 with gimbal-free quaternion swing-twist."""
     _ensure_twist_plugins()
+    tw_cfg = _load_rig_craft_cfg().get("twist_ratios", {})
+    th_r = list(tw_cfg.get("thigh", (-0.72, -0.36)))
+    ar_r = list(tw_cfg.get("arm", (-0.74, -0.37)))
+    fa_r = list(tw_cfg.get("forearm", (0.55,)))
+    th_r1, th_r2 = (float(th_r[0]), float(th_r[1])) if len(th_r) >= 2 else (-0.72, -0.36)
+    ar_r1, ar_r2 = (float(ar_r[0]), float(ar_r[1])) if len(ar_r) >= 2 else (-0.74, -0.37)
+    fa_r1 = float(fa_r[0]) if len(fa_r) >= 1 else 0.55
+
     for side in ("L", "R"):
-        # Thigh: counter-twist child bones (-0.70, -0.35) so net twist = 30%, 65%, 100%
+        # Thigh: counter-twist child bones driven by skin_priors.json
         j_thigh = _find_bone(bmap, f"cf_j_thigh00_{side}", f"cm_j_thigh00_{side}")
         j_leg = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
         if j_thigh and j_leg:
             p0, p1 = _wpos(j_thigh), _wpos(j_leg)
             ax = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
             dsts = []
-            for d_cand, r in (((f"cf_d_thigh01_{side}", f"cm_d_thigh01_{side}"), -0.70), ((f"cf_d_thigh02_{side}", f"cm_d_thigh02_{side}"), -0.35)):
+            for d_cand, r in (((f"cf_d_thigh01_{side}", f"cm_d_thigh01_{side}"), th_r1), ((f"cf_d_thigh02_{side}", f"cm_d_thigh02_{side}"), th_r2)):
                 jd = _find_bone(bmap, *d_cand)
                 if jd:
                     dsts.append((jd, r))
             if dsts:
                 _wire_single_limb_swing_twist(prefix, f"thigh_{side}", j_thigh, ax, dsts)
 
-        # Upper Arm: counter-twist child bones (-0.70, -0.35) so net twist = 30%, 65%, 100%
+        # Upper Arm: counter-twist child bones driven by skin_priors.json
         j_arm = _find_bone(bmap, f"cf_j_arm00_{side}", f"cm_j_arm00_{side}")
         j_fore = _find_bone(bmap, f"cf_j_forearm01_{side}", f"cm_j_forearm01_{side}")
         if j_arm and j_fore:
             p0, p1 = _wpos(j_arm), _wpos(j_fore)
             ax = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
             dsts = []
-            for d_cand, r in (((f"cf_d_arm01_{side}", f"cm_d_arm01_{side}"), -0.70), ((f"cf_d_arm02_{side}", f"cm_d_arm02_{side}"), -0.35)):
+            for d_cand, r in (((f"cf_d_arm01_{side}", f"cm_d_arm01_{side}"), ar_r1), ((f"cf_d_arm02_{side}", f"cm_d_arm02_{side}"), ar_r2)):
                 jd = _find_bone(bmap, *d_cand)
                 if jd:
                     dsts.append((jd, r))
             if dsts:
                 _wire_single_limb_swing_twist(prefix, f"arm_{side}", j_arm, ax, dsts)
 
-        # Forearm: follow-twist sibling (+0.55) from hand relative to forearm axis
+        # Forearm: follow-twist sibling driven by skin_priors.json
         j_hand = _find_bone(bmap, f"cf_j_hand_{side}", f"cm_j_hand_{side}")
         j_f02 = _find_bone(bmap, f"cf_d_forearm02_{side}", f"cm_d_forearm02_{side}")
         if j_hand and j_f02 and j_fore:
             p0, p1 = _wpos(j_fore), _wpos(j_hand)
             ax = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
-            _wire_single_limb_swing_twist(prefix, f"forearm_{side}", j_hand, ax, [(j_f02, 0.55)])
+            _wire_single_limb_swing_twist(prefix, f"forearm_{side}", j_hand, ax, [(j_f02, fa_r1)])
+
+
+def _wire_local_dir_probe(
+    prefix: str,
+    tag: str,
+    j_src: str,
+    j_child: Optional[str],
+    fallback_local: Tuple[float, float, float] = (1.0, 0.0, 0.0),
+) -> Tuple[str, Tuple[float, float, float]]:
+    """Probe j_src's limb direction in its parent space (twist-free & rotateOrder-invariant)."""
+    import maya.api.OpenMaya as om2
+    if j_child and cmds.objExists(j_child):
+        m_src_w_inv = om2.MMatrix(cmds.xform(j_src, q=True, ws=True, matrix=True)).inverse()
+        p0 = _wpos(j_src)
+        p1 = _wpos(j_child)
+        u_v = om2.MVector(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) * m_src_w_inv
+        if u_v.length() > 1e-5:
+            u_v.normalize()
+        else:
+            u_v = om2.MVector(*fallback_local)
+    else:
+        u_v = om2.MVector(*fallback_local)
+    vp = cmds.createNode("vectorProduct", name=sanitize_maya_name(f"{prefix}_{tag}_dirVP"))
+    cmds.setAttr(f"{vp}.operation", 3)
+    cmds.setAttr(f"{vp}.normalizeOutput", True)
+    cmds.setAttr(f"{vp}.input1", u_v.x, u_v.y, u_v.z, type="double3")
+    cmds.connectAttr(f"{j_src}.matrix", f"{vp}.matrix", force=True)
+    v_rest = cmds.getAttr(f"{vp}.output")[0]
+    return vp, (float(v_rest[0]), float(v_rest[1]), float(v_rest[2]))
+
+
+def _ortho_proj_basis(
+    v_down: Tuple[float, float, float],
+    ref_vec: Tuple[float, float, float],
+) -> Tuple[float, float, float]:
+    """Return unit vector of ref_vec orthogonalized against v_down."""
+    import maya.api.OpenMaya as om2
+    d = om2.MVector(*v_down)
+    if d.length() > 1e-6:
+        d.normalize()
+    r = om2.MVector(*ref_vec)
+    p = r - d * (r * d)
+    if p.length() < 1e-6:
+        return (ref_vec[0], ref_vec[1], ref_vec[2])
+    p.normalize()
+    return (float(p.x), float(p.y), float(p.z))
+
+
+def _parent_ref_vec(j_src: str, world_vec: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    """Transform a world-space reference axis into j_src's parent local space (compatible with tilted Mod clavicles/hips)."""
+    import maya.api.OpenMaya as om2
+    v = om2.MVector(*world_vec)
+    pars = cmds.listRelatives(j_src, parent=True, fullPath=True) or []
+    if pars and cmds.objExists(pars[0]):
+        try:
+            m_par_inv = om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True)).inverse()
+            v = v * m_par_inv
+        except Exception:
+            pass
+    if v.length() > 1e-6:
+        v.normalize()
+    else:
+        v = om2.MVector(*world_vec)
+    return (float(v.x), float(v.y), float(v.z))
+
+
+def _wire_dot_proj(prefix: str, tag: str, vp_dir: str, basis_vec: Tuple[float, float, float]) -> str:
+    """Create a vectorProduct dot-product node projecting vp_dir.output onto basis_vec."""
+    dp = cmds.createNode("vectorProduct", name=sanitize_maya_name(f"{prefix}_{tag}_dot"))
+    cmds.setAttr(f"{dp}.operation", 1)
+    cmds.setAttr(f"{dp}.normalizeOutput", False)
+    cmds.connectAttr(f"{vp_dir}.output", f"{dp}.input1", force=True)
+    cmds.setAttr(f"{dp}.input2", basis_vec[0], basis_vec[1], basis_vec[2], type="double3")
+    return dp
 
 
 def wire_pose_corrective_drivers(prefix: str, bmap: Dict[str, str], main_ctrl: Optional[str]) -> None:
-    """Wire AutoButtCorrective (cf_d_siri01) and AutoKneeElbowCorrective (knee/elbow helper bones)."""
+    """Wire RigCraft v4.8 twist-free, rotateOrder-invariant corrective drivers:
+    - AutoShoulderCorrective (cf_d_shoulder02)
+    - AutoButtCorrective (cf_d_siri01)
+    - AutoKneeElbowCorrective (cf_d_kneeF, cf_s_kneeB, cf_s_elbo, cf_s_elboback)
+    """
+    import math
+    import maya.api.OpenMaya as om2
     if not bmap or not main_ctrl or not cmds.objExists(main_ctrl):
         return
+    _ensure_twist_plugins()
+    dz_cfg = _load_rig_craft_cfg().get("deadzone_deg", {})
+    shd_dz = float(dz_cfg.get("shoulder", 9.0))
+    hip_dz = float(dz_cfg.get("hip", 8.0))
+    knee_dz = float(dz_cfg.get("knee", 10.0))
+    elb_dz = float(dz_cfg.get("elbow", 10.0))
+    hip_sin_dz = math.sin(math.radians(max(0.0, min(40.0, hip_dz))))
+    shd_sin_dz = math.sin(math.radians(max(0.0, min(40.0, shd_dz))))
+
+    if not cmds.attributeQuery("AutoShoulderCorrective", node=main_ctrl, exists=True):
+        cmds.addAttr(main_ctrl, longName="AutoShoulderCorrective", niceName="抬臂肩腋矫正", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
     if not cmds.attributeQuery("AutoButtCorrective", node=main_ctrl, exists=True):
         cmds.addAttr(main_ctrl, longName="AutoButtCorrective", niceName="抬腿臀部矫正", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
     if not cmds.attributeQuery("AutoKneeElbowCorrective", node=main_ctrl, exists=True):
         cmds.addAttr(main_ctrl, longName="AutoKneeElbowCorrective", niceName="膝肘辅助骨矫正", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
 
     for side, sign_x in (("L", 1.0), ("R", -1.0)):
-        # 1. Buttock auto-lift / follow on cf_d_siri01_{side} (above cf_j_siri so CTRL_Butt & ButtJiggle stay 100% free!)
+        # 0. Shoulder / Deltoid / Axilla corrective on cf_d_shoulder02_{side}
+        j_arm = _find_bone(bmap, f"cf_j_arm00_{side}", f"cm_j_arm00_{side}")
+        j_fore = _find_bone(bmap, f"cf_j_forearm01_{side}", f"cm_j_forearm01_{side}")
+        j_shd02 = _find_bone(bmap, f"cf_d_shoulder02_{side}", f"cm_d_shoulder02_{side}")
+        if j_arm and j_shd02 and not cmds.listConnections(f"{j_shd02}.rotate", s=True, d=False):
+            try:
+                vp_arm, v_rest_arm = _wire_local_dir_probe(prefix, f"shdArm_{side}", j_arm, j_fore, (sign_x, 0.0, 0.0))
+                shd_up_par = _parent_ref_vec(j_arm, (0.0, 1.0, 0.0))
+                shd_fwd_par = _parent_ref_vec(j_arm, (0.0, 0.0, 1.0))
+                dp_shd_up = _wire_dot_proj(prefix, f"shdUp_{side}", vp_arm, shd_up_par)
+                dp_shd_fwd = _wire_dot_proj(prefix, f"shdFwd_{side}", vp_arm, shd_fwd_par)
+
+                ab_shd = cmds.createNode("angleBetween", name=sanitize_maya_name(f"{prefix}_shdSwAB_{side}"))
+                cmds.setAttr(f"{ab_shd}.vector1", *v_rest_arm, type="double3")
+                cmds.connectAttr(f"{vp_arm}.output", f"{ab_shd}.vector2", force=True)
+
+                etq_shd = cmds.createNode("eulerToQuat", name=sanitize_maya_name(f"{prefix}_shdSwETQ_{side}"))
+                cmds.connectAttr(f"{ab_shd}.euler", f"{etq_shd}.inputRotate", force=True)
+
+                # Shoulder deadzone gate (skin_priors.json deadzone_deg.shoulder, default 9 deg)
+                sr_shd_dz = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_shdSwDZ_{side}"))
+                cmds.setAttr(f"{sr_shd_dz}.oldMinX", shd_dz)
+                cmds.setAttr(f"{sr_shd_dz}.oldMaxX", max(shd_dz + 15.0, 28.0))
+                cmds.setAttr(f"{sr_shd_dz}.minX", 0.0)
+                cmds.setAttr(f"{sr_shd_dz}.maxX", 1.0)
+                cmds.connectAttr(f"{ab_shd}.angle", f"{sr_shd_dz}.valueX", force=True)
+
+                md_sw_dz = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_shdSwDZGate_{side}"))
+                cmds.connectAttr(f"{sr_shd_dz}.outValueX", f"{md_sw_dz}.input1X", force=True)
+                cmds.connectAttr(f"{main_ctrl}.AutoShoulderCorrective", f"{md_sw_dz}.input2X", force=True)
+
+                md_sw = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_shdSwGate_{side}"))
+                cmds.setAttr(f"{md_sw}.input1X", 0.28)
+                cmds.connectAttr(f"{md_sw_dz}.outputX", f"{md_sw}.input2X", force=True)
+
+                qs_shd = cmds.createNode("quatSlerp", name=sanitize_maya_name(f"{prefix}_shdSwQS_{side}"))
+                cmds.setAttr(f"{qs_shd}.angleInterpolation", 0)
+                cmds.setAttr(f"{qs_shd}.input1Quat", 0.0, 0.0, 0.0, 1.0, type="double4")
+                cmds.connectAttr(f"{etq_shd}.outputQuat", f"{qs_shd}.input2Quat", force=True)
+                cmds.connectAttr(f"{md_sw}.outputX", f"{qs_shd}.inputT", force=True)
+
+                qte_shd = cmds.createNode("quatToEuler", name=sanitize_maya_name(f"{prefix}_shdSwQTE_{side}"))
+                cmds.connectAttr(f"{qs_shd}.outputQuat", f"{qte_shd}.inputQuat", force=True)
+
+                cm_shd = cmds.createNode("composeMatrix", name=sanitize_maya_name(f"{prefix}_shdSwCM_{side}"))
+                cmds.connectAttr(f"{qte_shd}.outputRotate", f"{cm_shd}.inputRotate", force=True)
+
+                m_bind_shd = om2.MMatrix(cmds.getAttr(f"{j_shd02}.matrix"))
+                m_bind_shd[12], m_bind_shd[13], m_bind_shd[14] = 0.0, 0.0, 0.0
+                mm_shd = cmds.createNode("multMatrix", name=sanitize_maya_name(f"{prefix}_shdSwMM_{side}"))
+                cmds.setAttr(f"{mm_shd}.matrixIn[0]", list(m_bind_shd), type="matrix")
+                cmds.connectAttr(f"{cm_shd}.outputMatrix", f"{mm_shd}.matrixIn[1]", force=True)
+
+                dm_shd = cmds.createNode("decomposeMatrix", name=sanitize_maya_name(f"{prefix}_shdSwDM_{side}"))
+                cmds.setAttr(f"{dm_shd}.inputRotateOrder", cmds.getAttr(f"{j_shd02}.rotateOrder"))
+                cmds.connectAttr(f"{mm_shd}.matrixSum", f"{dm_shd}.inputMatrix", force=True)
+                cmds.connectAttr(f"{dm_shd}.outputRotate", f"{j_shd02}.rotate", force=True)
+
+                # Directional deltoid/axilla volume cushion using parent-local projections + deadzones
+                if not cmds.listConnections(f"{j_shd02}.translate", s=True, d=False):
+                    rest_t_shd = cmds.getAttr(f"{j_shd02}.translate")[0]
+                    sr_shd = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_shdVolSR_{side}"))
+                    # X: elevation (parent-local up dot in [sin(dz)..0.98] -> [0..1])
+                    cmds.setAttr(f"{sr_shd}.oldMinX", max(0.05, shd_sin_dz))
+                    cmds.setAttr(f"{sr_shd}.oldMaxX", 0.98)
+                    cmds.setAttr(f"{sr_shd}.minX", 0.0)
+                    cmds.setAttr(f"{sr_shd}.maxX", 1.0)
+                    cmds.connectAttr(f"{dp_shd_up}.outputX", f"{sr_shd}.valueX", force=True)
+                    # Y: cross-chest adduction (parent-local fwd dot in [sin(dz)+0.02..0.95] -> [0..1])
+                    cmds.setAttr(f"{sr_shd}.oldMinY", max(0.08, shd_sin_dz + 0.02))
+                    cmds.setAttr(f"{sr_shd}.oldMaxY", 0.95)
+                    cmds.setAttr(f"{sr_shd}.minY", 0.0)
+                    cmds.setAttr(f"{sr_shd}.maxY", 1.0)
+                    cmds.connectAttr(f"{dp_shd_fwd}.outputX", f"{sr_shd}.valueY", force=True)
+                    # Z: arm-down (parent-local up dot in [-0.95..-0.22] -> [1..0])
+                    cmds.setAttr(f"{sr_shd}.oldMinZ", -0.95)
+                    cmds.setAttr(f"{sr_shd}.oldMaxZ", -0.22)
+                    cmds.setAttr(f"{sr_shd}.minZ", 1.0)
+                    cmds.setAttr(f"{sr_shd}.maxZ", 0.0)
+                    cmds.connectAttr(f"{dp_shd_up}.outputX", f"{sr_shd}.valueZ", force=True)
+
+                    md_st = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_shdVolMD_{side}"))
+                    cmds.connectAttr(f"{sr_shd}.outValueX", f"{md_st}.input1X", force=True)
+                    cmds.setAttr(f"{md_st}.input2X", -0.08 * sign_x)
+                    cmds.connectAttr(f"{sr_shd}.outValueZ", f"{md_st}.input1Y", force=True)
+                    cmds.setAttr(f"{md_st}.input2Y", -0.15)
+                    cmds.connectAttr(f"{sr_shd}.outValueY", f"{md_st}.input1Z", force=True)
+                    cmds.setAttr(f"{md_st}.input2Z", 0.08)
+
+                    md_ey = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_shdElevY_{side}"))
+                    cmds.connectAttr(f"{sr_shd}.outValueX", f"{md_ey}.input1X", force=True)
+                    cmds.setAttr(f"{md_ey}.input2X", 0.18)
+
+                    pma_sy = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_shdSumY_{side}"))
+                    cmds.connectAttr(f"{md_ey}.outputX", f"{pma_sy}.input1D[0]", force=True)
+                    cmds.connectAttr(f"{md_st}.outputY", f"{pma_sy}.input1D[1]", force=True)
+
+                    md_stg = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_shdVolGate_{side}"))
+                    cmds.connectAttr(f"{md_st}.outputX", f"{md_stg}.input1X", force=True)
+                    cmds.connectAttr(f"{pma_sy}.output1D", f"{md_stg}.input1Y", force=True)
+                    cmds.connectAttr(f"{md_st}.outputZ", f"{md_stg}.input1Z", force=True)
+                    cmds.connectAttr(f"{main_ctrl}.AutoShoulderCorrective", f"{md_stg}.input2X", force=True)
+                    cmds.connectAttr(f"{main_ctrl}.AutoShoulderCorrective", f"{md_stg}.input2Y", force=True)
+                    cmds.connectAttr(f"{main_ctrl}.AutoShoulderCorrective", f"{md_stg}.input2Z", force=True)
+
+                    pma_st = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_shdTSum_{side}"))
+                    cmds.setAttr(f"{pma_st}.input3D[0]", rest_t_shd[0], rest_t_shd[1], rest_t_shd[2], type="double3")
+                    cmds.connectAttr(f"{md_stg}.output", f"{pma_st}.input3D[1]", force=True)
+                    cmds.connectAttr(f"{pma_st}.output3D", f"{j_shd02}.translate", force=True)
+            except Exception:
+                pass
+
+        # 1. Buttock auto-lift / follow on cf_d_siri01_{side} (twist-free parent-local vector projection)
         j_thigh = _find_bone(bmap, f"cf_j_thigh00_{side}", f"cm_j_thigh00_{side}")
+        j_leg_for_hip = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
         j_siri_drv = _find_bone(bmap, f"cf_d_siri01_{side}", f"cm_d_siri01_{side}", f"cf_d_siri_{side}", f"cm_d_siri_{side}")
         if j_thigh and j_siri_drv and not cmds.listConnections(f"{j_siri_drv}.rotateX", s=True, d=False):
             try:
                 rest_r = cmds.getAttr(f"{j_siri_drv}.rotate")[0]
                 rest_t = cmds.getAttr(f"{j_siri_drv}.translate")[0]
+                vp_th, v_down = _wire_local_dir_probe(prefix, f"hipThigh_{side}", j_thigh, j_leg_for_hip, (0.0, -1.0, 0.0))
+                e_fwd = _ortho_proj_basis(v_down, _parent_ref_vec(j_thigh, (0.0, 0.0, 1.0)))
+                e_out = _ortho_proj_basis(v_down, _parent_ref_vec(j_thigh, (sign_x, 0.0, 0.0)))
+                dp_down = _wire_dot_proj(prefix, f"hipDown_{side}", vp_th, v_down)
+                dp_fwd = _wire_dot_proj(prefix, f"hipFwd_{side}", vp_th, e_fwd)
+                dp_out = _wire_dot_proj(prefix, f"hipOut_{side}", vp_th, e_out)
 
-                clp_lift = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_buttLiftClp_{side}"))
-                cmds.setAttr(f"{clp_lift}.minR", -120.0)
-                cmds.setAttr(f"{clp_lift}.maxR", 0.0)
-                cmds.connectAttr(f"{j_thigh}.rotateX", f"{clp_lift}.inputR", force=True)
+                # Monotonic lift past 90 deg: clamp(s_fwd, 0, 1) + above_h * (s_fwd >= -0.10)
+                clp_fwd = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_hipFwdClp_{side}"))
+                cmds.setAttr(f"{clp_fwd}.minR", 0.0)
+                cmds.setAttr(f"{clp_fwd}.maxR", 1.0)
+                cmds.connectAttr(f"{dp_fwd}.outputX", f"{clp_fwd}.inputR", force=True)
 
-                clp_kick = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_buttKickClp_{side}"))
-                cmds.setAttr(f"{clp_kick}.minR", 0.0)
-                cmds.setAttr(f"{clp_kick}.maxR", 60.0)
-                cmds.connectAttr(f"{j_thigh}.rotateX", f"{clp_kick}.inputR", force=True)
+                sr_above = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_hipAbvSR_{side}"))
+                cmds.setAttr(f"{sr_above}.oldMinX", -1.0)
+                cmds.setAttr(f"{sr_above}.oldMaxX", 0.0)
+                cmds.setAttr(f"{sr_above}.minX", 0.85)
+                cmds.setAttr(f"{sr_above}.maxX", 0.0)
+                cmds.connectAttr(f"{dp_down}.outputX", f"{sr_above}.valueX", force=True)
 
-                clp_out = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_buttOutClp_{side}"))
-                if sign_x > 0:
-                    cmds.setAttr(f"{clp_out}.minR", 0.0)
-                    cmds.setAttr(f"{clp_out}.maxR", 90.0)
-                else:
-                    cmds.setAttr(f"{clp_out}.minR", -90.0)
-                    cmds.setAttr(f"{clp_out}.maxR", 0.0)
-                cmds.connectAttr(f"{j_thigh}.rotateZ", f"{clp_out}.inputR", force=True)
+                cnd_fwd = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_hipFwdCnd_{side}"))
+                cmds.setAttr(f"{cnd_fwd}.operation", 3)  # >=
+                cmds.setAttr(f"{cnd_fwd}.secondTerm", -0.10)
+                cmds.setAttr(f"{cnd_fwd}.colorIfTrueR", 1.0)
+                cmds.setAttr(f"{cnd_fwd}.colorIfFalseR", 0.0)
+                cmds.connectAttr(f"{dp_fwd}.outputX", f"{cnd_fwd}.firstTerm", force=True)
 
-                # rx = rest_rx + (0.26*lift + 0.12*kick) * AutoButtCorrective
+                md_abv = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_hipAbvMD_{side}"))
+                cmds.connectAttr(f"{sr_above}.outValueX", f"{md_abv}.input1X", force=True)
+                cmds.connectAttr(f"{cnd_fwd}.outColorR", f"{md_abv}.input2X", force=True)
+
+                pma_lraw = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_hipLiftRaw_{side}"))
+                cmds.connectAttr(f"{clp_fwd}.outputR", f"{pma_lraw}.input1D[0]", force=True)
+                cmds.connectAttr(f"{md_abv}.outputX", f"{pma_lraw}.input1D[1]", force=True)
+
+                sr_hip = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_hipSR_{side}"))
+                # X: lift_n (deadzone from skin_priors.json)
+                cmds.setAttr(f"{sr_hip}.oldMinX", hip_sin_dz)
+                cmds.setAttr(f"{sr_hip}.oldMaxX", 1.55)
+                cmds.setAttr(f"{sr_hip}.minX", 0.0)
+                cmds.setAttr(f"{sr_hip}.maxX", 1.0)
+                cmds.connectAttr(f"{pma_lraw}.output1D", f"{sr_hip}.valueX", force=True)
+                # Y: kick_n
+                cmds.setAttr(f"{sr_hip}.oldMinY", -0.85)
+                cmds.setAttr(f"{sr_hip}.oldMaxY", -hip_sin_dz)
+                cmds.setAttr(f"{sr_hip}.minY", 1.0)
+                cmds.setAttr(f"{sr_hip}.maxY", 0.0)
+                cmds.connectAttr(f"{dp_fwd}.outputX", f"{sr_hip}.valueY", force=True)
+                # Z: out_n
+                cmds.setAttr(f"{sr_hip}.oldMinZ", hip_sin_dz)
+                cmds.setAttr(f"{sr_hip}.oldMaxZ", 0.95)
+                cmds.setAttr(f"{sr_hip}.minZ", 0.0)
+                cmds.setAttr(f"{sr_hip}.maxZ", 1.0)
+                cmds.connectAttr(f"{dp_out}.outputX", f"{sr_hip}.valueZ", force=True)
+
                 md_rx1 = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_buttRx1_{side}"))
-                cmds.connectAttr(f"{clp_lift}.outputR", f"{md_rx1}.input1X", force=True)
-                cmds.setAttr(f"{md_rx1}.input2X", 0.26)
-                cmds.connectAttr(f"{clp_kick}.outputR", f"{md_rx1}.input1Y", force=True)
-                cmds.setAttr(f"{md_rx1}.input2Y", 0.12)
-                cmds.connectAttr(f"{clp_out}.outputR", f"{md_rx1}.input1Z", force=True)
-                cmds.setAttr(f"{md_rx1}.input2Z", 0.16)
+                cmds.connectAttr(f"{sr_hip}.outValueX", f"{md_rx1}.input1X", force=True)
+                cmds.setAttr(f"{md_rx1}.input2X", -27.0)
+                cmds.connectAttr(f"{sr_hip}.outValueY", f"{md_rx1}.input1Y", force=True)
+                cmds.setAttr(f"{md_rx1}.input2Y", 7.0)
+                cmds.connectAttr(f"{sr_hip}.outValueZ", f"{md_rx1}.input1Z", force=True)
+                cmds.setAttr(f"{md_rx1}.input2Z", 14.0 * sign_x)
 
                 pma_rx = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_buttRxSum_{side}"))
                 cmds.connectAttr(f"{md_rx1}.outputX", f"{pma_rx}.input1D[0]", force=True)
@@ -1237,16 +1663,20 @@ def wire_pose_corrective_drivers(prefix: str, bmap: Dict[str, str], main_ctrl: O
                 cmds.connectAttr(f"{md_gate}.outputZ", f"{pma_r}.input3D[1].input3Dz", force=True)
                 cmds.connectAttr(f"{pma_r}.output3D", f"{j_siri_drv}.rotate", force=True)
 
-                # translate delta from lift (forward +Z toward lifted thigh)
                 md_t = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_buttT_{side}"))
-                cmds.connectAttr(f"{clp_lift}.outputR", f"{md_t}.input1Y", force=True)
-                cmds.connectAttr(f"{clp_lift}.outputR", f"{md_t}.input1Z", force=True)
-                cmds.setAttr(f"{md_t}.input2Y", 0.005)
-                cmds.setAttr(f"{md_t}.input2Z", -0.011)
+                cmds.connectAttr(f"{sr_hip}.outValueZ", f"{md_t}.input1X", force=True)
+                cmds.connectAttr(f"{sr_hip}.outValueX", f"{md_t}.input1Y", force=True)
+                cmds.connectAttr(f"{sr_hip}.outValueX", f"{md_t}.input1Z", force=True)
+                cmds.setAttr(f"{md_t}.input2X", 0.0)
+                cmds.setAttr(f"{md_t}.input2Y", -0.45)
+                cmds.setAttr(f"{md_t}.input2Z", 1.10)
+
                 md_tg = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_buttTGate_{side}"))
                 cmds.connectAttr(f"{md_t}.output", f"{md_tg}.input1", force=True)
+                cmds.connectAttr(f"{main_ctrl}.AutoButtCorrective", f"{md_tg}.input2X", force=True)
                 cmds.connectAttr(f"{main_ctrl}.AutoButtCorrective", f"{md_tg}.input2Y", force=True)
                 cmds.connectAttr(f"{main_ctrl}.AutoButtCorrective", f"{md_tg}.input2Z", force=True)
+
                 pma_t = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_buttTSum_{side}"))
                 cmds.setAttr(f"{pma_t}.input3D[0]", rest_t[0], rest_t[1], rest_t[2], type="double3")
                 cmds.connectAttr(f"{md_tg}.output", f"{pma_t}.input3D[1]", force=True)
@@ -1254,90 +1684,195 @@ def wire_pose_corrective_drivers(prefix: str, bmap: Dict[str, str], main_ctrl: O
             except Exception:
                 pass
 
-        # 2. Knee helper bones (cf_d_kneeF, cf_s_kneeB)
+        # 2. Knee helper bones (cf_d_kneeF, cf_s_kneeB) — twist-free bend angle + 10 deg deadzone
         j_knee = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
+        j_ankle = _find_bone(bmap, f"cf_j_leg03_{side}", f"cm_j_leg03_{side}")
         j_kf = _find_bone(bmap, f"cf_d_kneeF_{side}", f"cm_d_kneeF_{side}")
         j_kb = _find_bone(bmap, f"cf_s_kneeB_{side}", f"cm_s_kneeB_{side}")
         if j_knee and (j_kf or j_kb):
             try:
-                clp_k = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_kneeBendClp_{side}"))
-                cmds.setAttr(f"{clp_k}.minR", 0.0)
-                cmds.setAttr(f"{clp_k}.maxR", 145.0)
-                cmds.connectAttr(f"{j_knee}.rotateX", f"{clp_k}.inputR", force=True)
+                vp_kn, v_k_rest = _wire_local_dir_probe(prefix, f"knee_{side}", j_knee, j_ankle, (0.0, -1.0, 0.0))
+                ab_kn = cmds.createNode("angleBetween", name=sanitize_maya_name(f"{prefix}_kneeAB_{side}"))
+                cmds.setAttr(f"{ab_kn}.vector1", *v_k_rest, type="double3")
+                cmds.connectAttr(f"{vp_kn}.output", f"{ab_kn}.vector2", force=True)
+
+                e_kback = _ortho_proj_basis(v_k_rest, _parent_ref_vec(j_knee, (0.0, 0.0, -1.0)))
+                dp_kb = _wire_dot_proj(prefix, f"kneeBack_{side}", vp_kn, e_kback)
+                cnd_kb = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_kneeBackCnd_{side}"))
+                cmds.setAttr(f"{cnd_kb}.operation", 2)  # >
+                cmds.setAttr(f"{cnd_kb}.secondTerm", 0.0)
+                cmds.setAttr(f"{cnd_kb}.colorIfTrueR", 1.0)
+                cmds.setAttr(f"{cnd_kb}.colorIfFalseR", 0.0)
+                cmds.connectAttr(f"{dp_kb}.outputX", f"{cnd_kb}.firstTerm", force=True)
+
+                md_kang = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_kneeAngGate_{side}"))
+                cmds.connectAttr(f"{ab_kn}.angle", f"{md_kang}.input1X", force=True)
+                cmds.connectAttr(f"{cnd_kb}.outColorR", f"{md_kang}.input2X", force=True)
+
+                sr_kn = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_kneeSR_{side}"))
+                cmds.setAttr(f"{sr_kn}.oldMinX", knee_dz)
+                cmds.setAttr(f"{sr_kn}.oldMaxX", 145.0)
+                cmds.setAttr(f"{sr_kn}.minX", 0.0)
+                cmds.setAttr(f"{sr_kn}.maxX", 1.0)
+                cmds.connectAttr(f"{md_kang}.outputX", f"{sr_kn}.valueX", force=True)
+
                 md_kg = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_kneeBendGate_{side}"))
-                cmds.connectAttr(f"{clp_k}.outputR", f"{md_kg}.input1X", force=True)
+                cmds.connectAttr(f"{sr_kn}.outValueX", f"{md_kg}.input1X", force=True)
                 cmds.connectAttr(f"{main_ctrl}.AutoKneeElbowCorrective", f"{md_kg}.input2X", force=True)
+
                 if j_kf and not cmds.listConnections(f"{j_kf}.rotateX", s=True, d=False):
                     rkf = cmds.getAttr(f"{j_kf}.rotate")[0]
                     tkf = cmds.getAttr(f"{j_kf}.translate")[0]
                     md_f = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_kneeF_md_{side}"))
                     cmds.connectAttr(f"{md_kg}.outputX", f"{md_f}.input1X", force=True)
+                    cmds.connectAttr(f"{md_kg}.outputX", f"{md_f}.input1Y", force=True)
                     cmds.connectAttr(f"{md_kg}.outputX", f"{md_f}.input1Z", force=True)
-                    cmds.setAttr(f"{md_f}.input2X", -0.45)
-                    cmds.setAttr(f"{md_f}.input2Z", 0.005)
+                    cmds.setAttr(f"{md_f}.input2X", -58.0)
+                    cmds.setAttr(f"{md_f}.input2Y", 0.55)
+                    cmds.setAttr(f"{md_f}.input2Z", 0.35)
+
                     pma_kr = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_kneeFR_{side}"))
                     cmds.setAttr(f"{pma_kr}.input1D[0]", rkf[0])
                     cmds.connectAttr(f"{md_f}.outputX", f"{pma_kr}.input1D[1]", force=True)
                     cmds.connectAttr(f"{pma_kr}.output1D", f"{j_kf}.rotateX", force=True)
+
                     pma_kt = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_kneeFT_{side}"))
-                    cmds.setAttr(f"{pma_kt}.input1D[0]", tkf[2])
-                    cmds.connectAttr(f"{md_f}.outputZ", f"{pma_kt}.input1D[1]", force=True)
-                    cmds.connectAttr(f"{pma_kt}.output1D", f"{j_kf}.translateZ", force=True)
+                    cmds.setAttr(f"{pma_kt}.input3D[0]", tkf[0], tkf[1], tkf[2], type="double3")
+                    cmds.connectAttr(f"{md_f}.outputY", f"{pma_kt}.input3D[1].input3Dy", force=True)
+                    cmds.connectAttr(f"{md_f}.outputZ", f"{pma_kt}.input3D[1].input3Dz", force=True)
+                    cmds.connectAttr(f"{pma_kt}.output3D", f"{j_kf}.translate", force=True)
+
                 if j_kb and not cmds.listConnections(f"{j_kb}.translateZ", s=True, d=False):
                     tkb = cmds.getAttr(f"{j_kb}.translate")[0]
                     md_b = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_kneeB_md_{side}"))
+                    cmds.connectAttr(f"{md_kg}.outputX", f"{md_b}.input1X", force=True)
                     cmds.connectAttr(f"{md_kg}.outputX", f"{md_b}.input1Y", force=True)
                     cmds.connectAttr(f"{md_kg}.outputX", f"{md_b}.input1Z", force=True)
-                    cmds.setAttr(f"{md_b}.input2Y", -0.003)
-                    cmds.setAttr(f"{md_b}.input2Z", -0.004)
+                    cmds.setAttr(f"{md_b}.input2X", -24.0)
+                    cmds.setAttr(f"{md_b}.input2Y", -0.20)
+                    cmds.setAttr(f"{md_b}.input2Z", -0.15)
+                    if not cmds.listConnections(f"{j_kb}.rotateX", s=True, d=False):
+                        rkb = cmds.getAttr(f"{j_kb}.rotate")[0]
+                        pma_kbr = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_kneeBR_{side}"))
+                        cmds.setAttr(f"{pma_kbr}.input1D[0]", rkb[0])
+                        cmds.connectAttr(f"{md_b}.outputX", f"{pma_kbr}.input1D[1]", force=True)
+                        cmds.connectAttr(f"{pma_kbr}.output1D", f"{j_kb}.rotateX", force=True)
                     pma_kbt = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_kneeBT_{side}"))
                     cmds.setAttr(f"{pma_kbt}.input3D[0]", tkb[0], tkb[1], tkb[2], type="double3")
-                    cmds.connectAttr(f"{md_b}.output", f"{pma_kbt}.input3D[1]", force=True)
+                    cmds.connectAttr(f"{md_b}.outputY", f"{pma_kbt}.input3D[1].input3Dy", force=True)
+                    cmds.connectAttr(f"{md_b}.outputZ", f"{pma_kbt}.input3D[1].input3Dz", force=True)
                     cmds.connectAttr(f"{pma_kbt}.output3D", f"{j_kb}.translate", force=True)
             except Exception:
                 pass
 
-        # 3. Elbow helper bones (cf_s_elbo, cf_s_elboback)
-        j_fore = _find_bone(bmap, f"cf_j_forearm01_{side}", f"cm_j_forearm01_{side}")
+        # 3. Elbow helper bones (cf_s_elbo outer tip + cf_s_elboback inner crease)
+        j_fore_e = _find_bone(bmap, f"cf_j_forearm01_{side}", f"cm_j_forearm01_{side}")
+        j_hand_e = _find_bone(bmap, f"cf_j_hand_{side}", f"cm_j_hand_{side}")
         j_el = _find_bone(bmap, f"cf_s_elbo_{side}", f"cm_s_elbo_{side}")
-        if j_fore and j_el and not cmds.listConnections(f"{j_el}.rotateY", s=True, d=False):
+        j_elb = _find_bone(bmap, f"cf_s_elboback_{side}", f"cm_s_elboback_{side}")
+        if j_fore_e and (j_el or j_elb):
             try:
-                clp_e = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_elbBendClp_{side}"))
-                if sign_x > 0:
-                    cmds.setAttr(f"{clp_e}.minR", -145.0)
-                    cmds.setAttr(f"{clp_e}.maxR", 0.0)
-                else:
-                    cmds.setAttr(f"{clp_e}.minR", 0.0)
-                    cmds.setAttr(f"{clp_e}.maxR", 145.0)
-                cmds.connectAttr(f"{j_fore}.rotateY", f"{clp_e}.inputR", force=True)
+                vp_el, v_e_rest = _wire_local_dir_probe(prefix, f"elb_{side}", j_fore_e, j_hand_e, (sign_x, 0.0, 0.0))
+                ab_el = cmds.createNode("angleBetween", name=sanitize_maya_name(f"{prefix}_elbAB_{side}"))
+                cmds.setAttr(f"{ab_el}.vector1", *v_e_rest, type="double3")
+                cmds.connectAttr(f"{vp_el}.output", f"{ab_el}.vector2", force=True)
+
+                e_efwd = _ortho_proj_basis(v_e_rest, _parent_ref_vec(j_fore_e, (0.0, 0.0, 1.0)))
+                dp_ef = _wire_dot_proj(prefix, f"elbFwd_{side}", vp_el, e_efwd)
+                cnd_ef = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_elbFwdCnd_{side}"))
+                cmds.setAttr(f"{cnd_ef}.operation", 2)  # >
+                cmds.setAttr(f"{cnd_ef}.secondTerm", 0.0)
+                cmds.setAttr(f"{cnd_ef}.colorIfTrueR", 1.0)
+                cmds.setAttr(f"{cnd_ef}.colorIfFalseR", 0.0)
+                cmds.connectAttr(f"{dp_ef}.outputX", f"{cnd_ef}.firstTerm", force=True)
+
+                md_eang = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_elbAngGate_{side}"))
+                cmds.connectAttr(f"{ab_el}.angle", f"{md_eang}.input1X", force=True)
+                cmds.connectAttr(f"{cnd_ef}.outColorR", f"{md_eang}.input2X", force=True)
+
+                sr_el = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_elbSR_{side}"))
+                cmds.setAttr(f"{sr_el}.oldMinX", elb_dz)
+                cmds.setAttr(f"{sr_el}.oldMaxX", 145.0)
+                cmds.setAttr(f"{sr_el}.minX", 0.0)
+                cmds.setAttr(f"{sr_el}.maxX", 1.0)
+                cmds.connectAttr(f"{md_eang}.outputX", f"{sr_el}.valueX", force=True)
+
                 md_eg = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_elbGate_{side}"))
-                cmds.connectAttr(f"{clp_e}.outputR", f"{md_eg}.input1X", force=True)
+                cmds.connectAttr(f"{sr_el}.outValueX", f"{md_eg}.input1X", force=True)
                 cmds.connectAttr(f"{main_ctrl}.AutoKneeElbowCorrective", f"{md_eg}.input2X", force=True)
-                md_er = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_elbR_md_{side}"))
-                cmds.connectAttr(f"{md_eg}.outputX", f"{md_er}.input1Y", force=True)
-                cmds.setAttr(f"{md_er}.input2Y", -0.42)
-                rel = cmds.getAttr(f"{j_el}.rotate")[0]
-                pma_er = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_elbR_{side}"))
-                cmds.setAttr(f"{pma_er}.input1D[0]", rel[1])
-                cmds.connectAttr(f"{md_er}.outputY", f"{pma_er}.input1D[1]", force=True)
-                cmds.connectAttr(f"{pma_er}.output1D", f"{j_el}.rotateY", force=True)
+
+                if j_el and not cmds.listConnections(f"{j_el}.rotateY", s=True, d=False):
+                    rel = cmds.getAttr(f"{j_el}.rotate")[0]
+                    tel = cmds.getAttr(f"{j_el}.translate")[0]
+                    md_er = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_elbR_md_{side}"))
+                    cmds.connectAttr(f"{md_eg}.outputX", f"{md_er}.input1Y", force=True)
+                    cmds.connectAttr(f"{md_eg}.outputX", f"{md_er}.input1Z", force=True)
+                    cmds.setAttr(f"{md_er}.input2Y", 62.0 * sign_x)
+                    cmds.setAttr(f"{md_er}.input2Z", -0.35)
+                    pma_er = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_elbR_{side}"))
+                    cmds.setAttr(f"{pma_er}.input1D[0]", rel[1])
+                    cmds.connectAttr(f"{md_er}.outputY", f"{pma_er}.input1D[1]", force=True)
+                    cmds.connectAttr(f"{pma_er}.output1D", f"{j_el}.rotateY", force=True)
+                    if not cmds.listConnections(f"{j_el}.translateZ", s=True, d=False):
+                        pma_et = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_elbT_{side}"))
+                        cmds.setAttr(f"{pma_et}.input1D[0]", tel[2])
+                        cmds.connectAttr(f"{md_er}.outputZ", f"{pma_et}.input1D[1]", force=True)
+                        cmds.connectAttr(f"{pma_et}.output1D", f"{j_el}.translateZ", force=True)
+
+                if j_elb and not cmds.listConnections(f"{j_elb}.rotateY", s=True, d=False):
+                    relb = cmds.getAttr(f"{j_elb}.rotate")[0]
+                    telb = cmds.getAttr(f"{j_elb}.translate")[0]
+                    md_eb = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_elbBack_md_{side}"))
+                    cmds.connectAttr(f"{md_eg}.outputX", f"{md_eb}.input1Y", force=True)
+                    cmds.connectAttr(f"{md_eg}.outputX", f"{md_eb}.input1Z", force=True)
+                    cmds.setAttr(f"{md_eb}.input2Y", 55.0 * sign_x)
+                    cmds.setAttr(f"{md_eb}.input2Z", -0.25)
+                    pma_ebr = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_elbBackR_{side}"))
+                    cmds.setAttr(f"{pma_ebr}.input1D[0]", relb[1])
+                    cmds.connectAttr(f"{md_eb}.outputY", f"{pma_ebr}.input1D[1]", force=True)
+                    cmds.connectAttr(f"{pma_ebr}.output1D", f"{j_elb}.rotateY", force=True)
+                    if not cmds.listConnections(f"{j_elb}.translateZ", s=True, d=False):
+                        pma_ebt = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_elbBackT_{side}"))
+                        cmds.setAttr(f"{pma_ebt}.input1D[0]", telb[2])
+                        cmds.connectAttr(f"{md_eb}.outputZ", f"{pma_ebt}.input1D[1]", force=True)
+                        cmds.connectAttr(f"{pma_ebt}.output1D", f"{j_elb}.translateZ", force=True)
             except Exception:
                 pass
 
+    print(f"[KK_Maya] RigCraft v4.8 corrective drivers wired on {main_ctrl}")
 
-def _add_external_targets(prefix: str) -> None:
+
+def _add_external_targets(prefix: str, rig_grp: Optional[str] = None, main_space_ref: Optional[str] = None) -> None:
     """Wrap IKArm/IKLeg/PoleArm/PoleLeg in ExternalTarget groups + 6-way Space switch."""
-    main_c = sanitize_maya_name(f"{prefix}_Main")
-    chest_c = sanitize_maya_name(f"{prefix}_FKChest_M")
-    pelvis_c = sanitize_maya_name(f"{prefix}_RootX_M")
-    head_c = sanitize_maya_name(f"{prefix}_FKHead_M")
-    rig_grp = sanitize_maya_name(f"{prefix}_ADVStyle_Rig_GRP")
-    world_ref = rig_grp if cmds.objExists(rig_grp) else (main_c if cmds.objExists(main_c) else None)
+    rg_short = sanitize_maya_name(f"{prefix}_ADVStyle_Rig_GRP")
+    if not rig_grp or not cmds.objExists(rig_grp):
+        rg_hits = cmds.ls(rg_short, f"*:{rg_short}", type="transform", long=True) or []
+        rig_grp = rg_hits[0] if rg_hits else None
+
+    ctrl_map: Dict[str, str] = {}
+    if rig_grp and cmds.objExists(rig_grp):
+        for n in cmds.listRelatives(rig_grp, allDescendents=True, type="transform", fullPath=True) or []:
+            ctrl_map.setdefault(_strip_ns(n), n)
+
+    main_c = (
+        main_space_ref
+        if (main_space_ref and cmds.objExists(main_space_ref))
+        else (
+            ctrl_map.get(sanitize_maya_name(f"{prefix}_Main_Inner"))
+            or ctrl_map.get(sanitize_maya_name(f"{prefix}_Main"))
+            or sanitize_maya_name(f"{prefix}_Main")
+        )
+    )
+    chest_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_FKChest_M")) or sanitize_maya_name(f"{prefix}_FKChest_M")
+    pelvis_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_RootX_M")) or sanitize_maya_name(f"{prefix}_RootX_M")
+    head_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_FKHead_M")) or sanitize_maya_name(f"{prefix}_FKHead_M")
+    world_ref = rig_grp if (rig_grp and cmds.objExists(rig_grp)) else (main_c if cmds.objExists(main_c) else None)
 
     for side in ("L", "R"):
         for base in ("IKArm", "IKLeg", "PoleArm", "PoleLeg"):
-            ctrl = sanitize_maya_name(f"{prefix}_{base}_{side}")
-            if not cmds.objExists(ctrl):
+            c_short = sanitize_maya_name(f"{prefix}_{base}_{side}")
+            ctrl = ctrl_map.get(c_short) or (c_short if cmds.objExists(c_short) else None)
+            if not ctrl or not cmds.objExists(ctrl):
                 continue
             try:
                 pars = cmds.listRelatives(ctrl, parent=True, fullPath=True) or []
@@ -1376,53 +1911,230 @@ def _add_external_targets(prefix: str) -> None:
                 pass
 
 
-def snap_adv_style_fk_ik(prefix: str, limb_side: str) -> bool:
-    """Snap FK/IK limbs bidirectionally in place without frame pop (limb_side e.g. 'Arm_L', 'Leg_R')."""
-    sw = sanitize_maya_name(f"{prefix}_FKIK{limb_side}")
-    if not cmds.objExists(sw) or not cmds.attributeQuery("IKFKBlend", node=sw, exists=True):
+def _split_ns_prefix(prefix: str) -> Tuple[str, str]:
+    """Split 'ns:bare_prefix' into (ns, bare_prefix); returns ('', prefix) if unnamespaced."""
+    clean = (prefix or "").lstrip(":")
+    if ":" in clean:
+        ns, bare = clean.rsplit(":", 1)
+        return ns, bare
+    return "", clean
+
+
+def _find_char_joint(prefix: str, short_name: str, bone_name_to_node: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Find a joint strictly inside {prefix}_Skeleton_GRP (prevents multi-character cross-wiring)."""
+    ns, bare_prefix = _split_ns_prefix(prefix)
+    if bone_name_to_node:
+        hit = _find_bone(bone_name_to_node, short_name)
+        if hit and cmds.objExists(hit):
+            return hit
+    sg_short = sanitize_maya_name(f"{bare_prefix}_Skeleton_GRP")
+    sg_patterns = [f"{ns}:{sg_short}"] if ns else [sg_short, f"*:{sg_short}"]
+    for sg in cmds.ls(*sg_patterns, type="transform", long=True) or []:
+        for j in cmds.listRelatives(sg, allDescendents=True, type="joint", fullPath=True) or []:
+            if _strip_ns(j) == short_name:
+                return j
+    return None
+
+
+def _compute_pole_vector_pos(
+    p_start: Tuple[float, float, float],
+    p_mid: Tuple[float, float, float],
+    p_end: Tuple[float, float, float],
+    fallback_dir: Tuple[float, float, float],
+    dist_ratio: float = 1.15,
+    min_dist: float = 18.0,
+) -> Tuple[float, float, float]:
+    """Compute pole vector position along the 3-point limb bend plane bisector (safe when straight)."""
+    import maya.api.OpenMaya as om2
+    a = om2.MVector(*p_start)
+    b = om2.MVector(*p_mid)
+    c = om2.MVector(*p_end)
+    v1 = a - b
+    v2 = c - b
+    l1 = v1.length()
+    l2 = v2.length()
+    limb_scale = max(min_dist, (l1 + l2) * 0.5 * dist_ratio)
+    if l1 > 1e-4 and l2 > 1e-4:
+        v1.normalize()
+        v2.normalize()
+        # Midpoint direction toward exterior of bend angle is -(v1 + v2)
+        bis = -(v1 + v2)
+        if bis.length() > 0.08:
+            bis.normalize()
+            pos = b + bis * limb_scale
+            return (float(pos.x), float(pos.y), float(pos.z))
+    fb = om2.MVector(*fallback_dir)
+    if fb.length() > 1e-4:
+        fb.normalize()
+    pos = b + fb * limb_scale
+    return (float(pos.x), float(pos.y), float(pos.z))
+
+
+def _match_fk_ctrl_to_joint(fk_ctrl: str, kk_jnt: str, side: str) -> None:
+    """Align fk_ctrl (including mirrored _R controllers using _Drv or _mirror_rot_x180) to kk_jnt world pose."""
+    import maya.api.OpenMaya as om2
+    m_kk = om2.MMatrix(cmds.xform(kk_jnt, q=True, ws=True, matrix=True))
+    m_kk_rot = om2.MMatrix(m_kk)
+    m_kk_rot[12], m_kk_rot[13], m_kk_rot[14] = 0.0, 0.0, 0.0
+
+    m_target_w = m_kk_rot
+    if side == "R":
+        drvs = [
+            ch for ch in (cmds.listRelatives(fk_ctrl, children=True, type="transform", fullPath=True) or [])
+            if ch.split("|")[-1].endswith("_Drv")
+        ]
+        if drvs:
+            m_drv_local = om2.MMatrix(cmds.getAttr(f"{drvs[0]}.matrix"))
+            m_drv_local[12], m_drv_local[13], m_drv_local[14] = 0.0, 0.0, 0.0
+            m_target_w = m_drv_local.inverse() * m_kk_rot
+        else:
+            rot_mir = _mirror_rot_x180(_wrot(kk_jnt))
+            cmds.xform(fk_ctrl, ws=True, rotation=rot_mir)
+            return
+
+    pars = cmds.listRelatives(fk_ctrl, parent=True, fullPath=True) or []
+    if pars:
+        m_par = om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True))
+        m_par[12], m_par[13], m_par[14] = 0.0, 0.0, 0.0
+        m_loc = m_target_w * m_par.inverse()
+    else:
+        m_loc = m_target_w
+
+    cur_r = cmds.getAttr(f"{fk_ctrl}.rotate")[0]
+    ro = int(cmds.getAttr(f"{fk_ctrl}.rotateOrder"))
+    eu_cur = om2.MEulerRotation(
+        math.radians(cur_r[0]), math.radians(cur_r[1]), math.radians(cur_r[2]), ro
+    ) if "math" in globals() else om2.MEulerRotation(
+        om2.MAngle(cur_r[0], om2.MAngle.kDegrees).asRadians(),
+        om2.MAngle(cur_r[1], om2.MAngle.kDegrees).asRadians(),
+        om2.MAngle(cur_r[2], om2.MAngle.kDegrees).asRadians(),
+        ro,
+    )
+    eu_tgt = om2.MTransformationMatrix(m_loc).rotation(asQuaternion=False)
+    eu_tgt.reorderIt(ro)
+    eu_tgt.setToClosestSolution(eu_cur)
+    cmds.setAttr(
+        f"{fk_ctrl}.rotate",
+        om2.MAngle(eu_tgt.x).asDegrees(),
+        om2.MAngle(eu_tgt.y).asDegrees(),
+        om2.MAngle(eu_tgt.z).asDegrees(),
+    )
+
+
+def _find_char_ctrl(prefix: str, short_name: str) -> Optional[str]:
+    ns, bare_prefix = _split_ns_prefix(prefix)
+    rg_short = sanitize_maya_name(f"{bare_prefix}_ADVStyle_Rig_GRP")
+    if ns:
+        direct = f"{ns}:{short_name}"
+        hits = cmds.ls(direct, type="transform", long=True) or []
+        if hits:
+            return hits[0]
+        for rg in cmds.ls(f"{ns}:{rg_short}", type="transform", long=True) or []:
+            for n in cmds.listRelatives(rg, allDescendents=True, type="transform", fullPath=True) or []:
+                if _strip_ns(n) == short_name:
+                    return n
+        return None
+    for rg in cmds.ls(rg_short, f"*:{rg_short}", type="transform", long=True) or []:
+        for n in cmds.listRelatives(rg, allDescendents=True, type="transform", fullPath=True) or []:
+            if _strip_ns(n) == short_name:
+                return n
+    return short_name if cmds.objExists(short_name) else None
+
+
+def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optional[Dict[str, str]] = None) -> bool:
+    """Snap FK/IK limbs bidirectionally in place without frame pop, R-side flip, or multi-char leak."""
+    import maya.api.OpenMaya as om2
+    _, bare_prefix = _split_ns_prefix(prefix)
+    sw = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKIK{limb_side}"))
+    if not sw or not cmds.attributeQuery("IKFKBlend", node=sw, exists=True):
         return False
     cur = float(cmds.getAttr(f"{sw}.IKFKBlend"))
     side = limb_side.split("_")[-1]
+    main_c = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_Main"))
+
+    def _world_dir_from_char(local_axis: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        if main_c and cmds.objExists(main_c):
+            m = om2.MMatrix(cmds.xform(main_c, q=True, ws=True, matrix=True))
+            v = om2.MVector(*local_axis) * m
+            if v.length() > 1e-5:
+                v.normalize()
+                return (float(v.x), float(v.y), float(v.z))
+        return local_axis
+
     if limb_side.startswith("Arm_"):
-        fk_s = sanitize_maya_name(f"{prefix}_FKShoulder_{side}")
-        fk_e = sanitize_maya_name(f"{prefix}_FKElbow_{side}")
-        fk_w = sanitize_maya_name(f"{prefix}_FKWrist_{side}")
-        ik_w = sanitize_maya_name(f"{prefix}_IKArm_{side}")
-        pole = sanitize_maya_name(f"{prefix}_PoleArm_{side}")
-        if cur < 0.5 and cmds.objExists(fk_w) and cmds.objExists(ik_w):
-            cmds.xform(ik_w, ws=True, matrix=cmds.xform(fk_w, q=True, ws=True, matrix=True))
-            if cmds.objExists(pole) and cmds.objExists(fk_e):
-                ep = _wpos(fk_e)
-                cmds.xform(pole, ws=True, translation=(ep[0], ep[1], ep[2] - 12.0))
+        fk_s = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKShoulder_{side}"))
+        fk_e = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKElbow_{side}"))
+        fk_w = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKWrist_{side}"))
+        ik_w = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_IKArm_{side}"))
+        pole = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_PoleArm_{side}"))
+        j_s = _find_char_joint(prefix, f"cf_j_arm00_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_arm00_{side}", bone_name_to_node)
+        j_e = _find_char_joint(prefix, f"cf_j_forearm01_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_forearm01_{side}", bone_name_to_node)
+        j_w = _find_char_joint(prefix, f"cf_j_hand_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_hand_{side}", bone_name_to_node)
+        if cur < 0.5 and j_w and ik_w:
+            # Match IK wrist position & orientation to current deformed hand joint
+            cmds.xform(ik_w, ws=True, translation=_wpos(j_w))
+            if side == "L":
+                cmds.xform(ik_w, ws=True, rotation=_wrot(j_w))
+            else:
+                # IK arm uses direct world rot constraint offset matched at bind (0,0,0)
+                cmds.xform(ik_w, ws=True, rotation=_wrot(j_w))
+            if pole and j_s and j_e:
+                fb = _world_dir_from_char((0.0, 0.0, -1.0))
+                p_pos = _compute_pole_vector_pos(_wpos(j_s), _wpos(j_e), _wpos(j_w), fb, dist_ratio=1.15, min_dist=20.0)
+                cmds.xform(pole, ws=True, translation=p_pos)
             cmds.setAttr(f"{sw}.IKFKBlend", 1.0)
             return True
-        elif cur >= 0.5 and cmds.objExists(fk_s) and cmds.objExists(fk_e) and cmds.objExists(fk_w):
-            for fk_c, kk_c in ((fk_s, f"cf_j_arm00_{side}"), (fk_e, f"cf_j_forearm01_{side}"), (fk_w, f"cf_j_hand_{side}")):
-                hits = cmds.ls(f"*|{kk_c}", type="joint", long=True) or cmds.ls(f"*{kk_c}", type="joint", long=True) or []
-                if hits:
-                    rot = cmds.xform(hits[0], q=True, ws=True, rotation=True)
-                    cmds.xform(fk_c, ws=True, rotation=rot)
+        elif cur >= 0.5 and fk_s and fk_e and fk_w:
+            # Snapshot world matrices of all 3 joints BEFORE touching FK (prevents AutoClavicle feedback!)
+            snap_mats = []
+            for fk_c, jn in ((fk_s, j_s), (fk_e, j_e), (fk_w, j_w)):
+                if jn:
+                    m_j = list(cmds.xform(jn, q=True, ws=True, matrix=True))
+                    snap_mats.append((fk_c, jn, m_j))
+            # Switch off AutoClavicle feedback? Match sequentially using snap_mats' rotations
+            for fk_c, jn, _ in snap_mats:
+                _match_fk_ctrl_to_joint(fk_c, jn, side)
             cmds.setAttr(f"{sw}.IKFKBlend", 0.0)
             return True
     elif limb_side.startswith("Leg_"):
-        fk_h = sanitize_maya_name(f"{prefix}_FKHip_{side}")
-        fk_k = sanitize_maya_name(f"{prefix}_FKKnee_{side}")
-        fk_a = sanitize_maya_name(f"{prefix}_FKAnkle_{side}")
-        ik_a = sanitize_maya_name(f"{prefix}_IKLeg_{side}")
-        pole = sanitize_maya_name(f"{prefix}_PoleLeg_{side}")
-        if cur < 0.5 and cmds.objExists(fk_a) and cmds.objExists(ik_a):
-            cmds.xform(ik_a, ws=True, matrix=cmds.xform(fk_a, q=True, ws=True, matrix=True))
-            if cmds.objExists(pole) and cmds.objExists(fk_k):
-                kp = _wpos(fk_k)
-                cmds.xform(pole, ws=True, translation=(kp[0], kp[1], kp[2] + 14.0))
+        fk_h = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKHip_{side}"))
+        fk_k = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKKnee_{side}"))
+        fk_a = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKAnkle_{side}"))
+        ik_a = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_IKLeg_{side}"))
+        pole = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_PoleLeg_{side}"))
+        j_h = _find_char_joint(prefix, f"cf_j_thigh00_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_thigh00_{side}", bone_name_to_node)
+        j_k = _find_char_joint(prefix, f"cf_j_leg01_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_leg01_{side}", bone_name_to_node)
+        j_a = _find_char_joint(prefix, f"cf_j_leg03_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_leg03_{side}", bone_name_to_node)
+        if cur < 0.5 and j_a and ik_a:
+            # Match IK foot control so its ikHandle position & ankleDrv orientation land directly on j_a
+            ank_drvs = [
+                ch for ch in (cmds.listRelatives(ik_a, allDescendents=True, type="transform", fullPath=True) or [])
+                if _strip_ns(ch).endswith(f"_ankleDrv_{side}")
+            ]
+            ikhs = cmds.listRelatives(ik_a, allDescendents=True, type="ikHandle", fullPath=True) or []
+            if ank_drvs:
+                m_ref_cur = om2.MMatrix(cmds.xform(ank_drvs[0], q=True, ws=True, matrix=True))
+                if ikhs:
+                    ip = _wpos(ikhs[0])
+                    m_ref_cur[12], m_ref_cur[13], m_ref_cur[14] = ip[0], ip[1], ip[2]
+                m_ik_cur = om2.MMatrix(cmds.xform(ik_a, q=True, ws=True, matrix=True))
+                m_offset = m_ik_cur * m_ref_cur.inverse()
+                m_ja = om2.MMatrix(cmds.xform(j_a, q=True, ws=True, matrix=True))
+                m_target = m_offset * m_ja
+                cmds.xform(ik_a, ws=True, matrix=list(m_target))
+            else:
+                cmds.xform(ik_a, ws=True, translation=_wpos(j_a))
+                cmds.xform(ik_a, ws=True, rotation=_wrot(j_a))
+            if pole and j_h and j_k:
+                fb = _world_dir_from_char((0.0, 0.0, 1.0))
+                p_pos = _compute_pole_vector_pos(_wpos(j_h), _wpos(j_k), _wpos(j_a), fb, dist_ratio=1.10, min_dist=25.0)
+                cmds.xform(pole, ws=True, translation=p_pos)
             cmds.setAttr(f"{sw}.IKFKBlend", 1.0)
             return True
-        elif cur >= 0.5 and cmds.objExists(fk_h) and cmds.objExists(fk_k) and cmds.objExists(fk_a):
-            for fk_c, kk_c in ((fk_h, f"cf_j_thigh00_{side}"), (fk_k, f"cf_j_leg01_{side}"), (fk_a, f"cf_j_leg03_{side}")):
-                hits = cmds.ls(f"*|{kk_c}", type="joint", long=True) or cmds.ls(f"*{kk_c}", type="joint", long=True) or []
-                if hits:
-                    rot = cmds.xform(hits[0], q=True, ws=True, rotation=True)
-                    cmds.xform(fk_c, ws=True, rotation=rot)
+        elif cur >= 0.5 and fk_h and fk_k and fk_a:
+            for fk_c, jn in ((fk_h, j_h), (fk_k, j_k), (fk_a, j_a)):
+                if jn:
+                    _match_fk_ctrl_to_joint(fk_c, jn, side)
             cmds.setAttr(f"{sw}.IKFKBlend", 0.0)
             return True
     return False

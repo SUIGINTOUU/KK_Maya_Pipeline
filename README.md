@@ -1,77 +1,71 @@
-# KK -> Maya 2025/2027 商用级全流程导出与 ADV 自动绑定方案 (v4.7.0)
+# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.0.2)
 
-一套针对 **恋活 (Koikatsu)** 到 **Autodesk Maya 2027**（兼容 Maya 2022–2027）的商用级多角色通用导出与自动绑定工具链（兼容不同身高体型、女/男性角色、各类 Mod 身体/服装/饰品、以及 Studio 道具）。
+一个面向 **个人学习与技术交流** 的工具集，用来把 **恋活 (Koikatsu)** 里的角色、衣服、饰品、贴图、表情和动作，方便干净地导进 **Autodesk Maya 2027**（兼容 Maya 2022–2027），并自动搭好一套可直接 K 帧做动画的控制系统。
 
-## v4.7.0 核心升级（四窗口正式合流版）
-- **绑定与蒙皮冻结验收（窗口 1）**：
-  - 眼神驱动升级为纯线性 DG 矩阵管线（`rig_sizing.py` / `rig_adv_style.py` / `rig_adv.py`），`EM=parallel/serial/off` 四向实时跟随且 `cycleCheck=0`；
-  - `CTRL_Outfit` 新增全身自动防穿模 `AutoFitBody` / `BodyFitStrength` 与基于平滑外法线的 `ClothesOffset`（含分部位偏移滑条）；
-  - `ctrl_master.py` 修复代理盒冷开残余显示；
-  - `importer.py` 将硬编码虹膜前推 `+0.12 cm` 调整为可配参数 `iris_forward_push_cm`（默认 `0.03 cm`），消除低眉角色眼球压眉毛。
-- **材质与渲染（窗口 2）**：支持面级 `.f[...]` 材质覆写、场景材质下拉定位、一键解锁 `Moxing_Suoding` 及 RTX 4060 低显存自动回退 CPU 提示；支持 `KKUTS` 蓝宝石 MatCap 球形反射还原。
-- **私处与通道控制 UI 挂载（窗口 3）**：Tab 2 `CTRL_Intimate` 挂载 `BreathPulse_Enable` / `BreathPulse_Rate` / `BreathPulse_Amp` / `Canal_Cutout_Mode` / `Canal_InnerGlow` 并纳入同步与一键 K 帧。
-- **游戏动画浏览器与时间轴 K 帧（窗口 4）**：
-  - `KK_MayaExporter.dll` v4.7.0 升级 `/animes/list` 返回分组/分类/真实名称，`/export/anime_clip` 支持导出真实动画名及 `speed` / `pattern` / `isLoop` / `optionParam1` / `optionParam2` / `optionVisible` / 起止相位快照；
-  - Tab 7 新增游戏动作浏览选择器与中文显示名映射，支持在当前时间轴游标（或选中时间范围）直接逐帧 K 帧，支持速度倍率、循环次数及曲线无限循环（`postInfinity=cycle`）；
-  - 修复离线本地 JSON 导入器对 `camera.json`（`fieldOfView` / `wpos`）的识别一致性。
-- **已知环境现象备注**：Maya 2027 通过外部脚本冷开多角色大场景后，偶发 `EM=parallel` 首次未向 VP2 刷新，切换一次 Evaluation Mode 即可恢复（非节点环问题）。
+> **当前主线说明**：目前仅维护免插件内置的 **ADV-Style** 绑定主线；官方 AdvancedSkeleton（`rig_adv.py`）与 HumanIK（`rig_hik.py`）分支已冻结，不再继续迭代。
 
-## v4.3.0 核心升级（四窗口合流正式版）
-- **绑定与蒙皮全面升级**：真盆骨质心 `RootX_M` + `HipSwinger_M`、四元数无万向节翻转 Swing-Twist、纯 NumPy + OpenMaya v2 DQ 混合权重、短刘海与饰品伴生发链自适应 FK + 360° 径向裙撑、饰品栏头发与头饰分离及外置光环抓手控制器（`Shipin_Kongzhiqi`）。
-- **Arnold `aiToon` 自动化材质与渲染管线**：自动分档（`cloth`/`silk`/`leather`/`hair`/`metal`/`skin`）、原卡 `shadowColor` 与 PBR 元数据（`metallic`/`smoothness`/`_MetallicGlossMap`/`_SpecGlossMap`）接收、RTX 4060 四档渲染预设（`toon_draft`/`toon_gpu`/`toon_final`/`sss_gpu`）、面板选中材质质感覆写、`aiOpaque` 自动同步及 `uv2`/`uv3` 身体叠层精准链接。
-- **Live Bridge v3 + 道具装卸台 + 跨角色姿势与手势库**：
-  - 本地 HTTP/1.1 回环服务（端口 `17890`）支持 Studio 场景树、隐藏变体道具、饰品语义分类与实时姿势/手势采样；
-  - 新增 **「6. 道具装卸台」**（一键装备/卸下/切换挂点）与 **「7. 姿势与手势库」**（内置 21 套 Studio 手势预设 + 31 套通用全身 Pose，支持左右镜像、权重混合、局部范围、反向采集与 1 步 Undo）；
-  - 新增 `maya/uninstall_kk_maya.mel` 一键洁净卸载工具架按钮与本地缓存。
+---
 
-## v3.5.0 核心升级
-- **VP2 肤色零发黑/零过曝修复**：将 `NippleOpacity` / `PubicHairOpacity` / `SkinLineOpacity` 移至上游 `*_skinParams` network 节点消除 VP2 OGS 自环，身体叠层改用 `blendColors` 级联与 `Alpha Blending`，彻底解决身体发黑/过曝问题。
-- **Live Bridge 直连运行中的恋活游戏**：游戏端内置本地 HTTP/1.1 回环服务（默认端口 `17890`），Maya 面板一键检测当前场景中的角色与 Studio 道具并直接拉取导入。
-- **通用道具与多关节物品自动绑定器 (`rig_prop.py`)**：拓扑无关自动识别刚体（0/1 骨）、2-Bone RP-IK + FK（2–3 骨）、4+ 节 Spline IK + Stretch + Twist + FK（4+ 骨）及多分支骨架，并自动暴露全部 BlendShape 形态键。
-- **`CTRL_Intimate` 私处近距自动开合与肌肤叠层滑杆**：新增 `Zidong_Kaihe` / `Chufa_BanJing` / `Chufa_Xianshi` 与 `Tongdao_Chufa_LOC` 近距触发器，并代理 `NippleOpacity` / `PubicHairOpacity` / `SkinLineOpacity` 实时滑杆。
+## 这个插件能干什么？
 
-## 核心能力
+1. **游戏端一键导出（`KK_MayaExporter.dll` v5.0.2）**
+   - 在游戏 Maker 或 Studio 按 **`F7`** 即可导出当前角色（支持多服装槽位、MoreAccessories 20+ 扩展饰品、男/女体型、动态骨骼信息、表情形态键、以及多 UV 贴图）。
+   - 支持 **`KK_Stiletto`** 插件：自动读取鞋子预设里的高跟鞋俯仰角与脚趾回翘角（只导角度，不导游戏高度，避免和 Maya 单位换算冲突）。
+   - 支持 **`KK_Accessory_States`** 插件：自动把“脱衣/半脱时联动隐藏配套饰品”的规则一起导出来。
+   - 内置 **Live Bridge** 本地回环服务（默认端口 `17890`）：游戏开着时，Maya 可以直接连上来查看场景、抓姿势/手势、导出动作片段、同步机位和舞台布局。
+   - 支持 `BatchCardQueue` 批量队列读卡导出与统一的 8 字段 `fallback_ledger` 降级台账（老 Mod 缺字段时自动记录并跳过，不崩流程）。
 
-### 1. 游戏端 BepInEx 插件 (`KK_MayaExporter.dll` v3.4.0)
-- **多角色切换 + 男/女体型 + MoreAccessories (20+饰品) + MoreOutfits + 完整私处通道**：Studio/Maker 多角色同屏可直接 `< / >` 切换导出角色（自动识别男 `cm_` / 女 `cf_` T-Pose）；完整抓取 `MoreAccessories` 超过 20 个的扩展饰品槽；精准保留 Uncensor 内部私处通道网格（不再误删非马赛克 `o_mnpb` 或隐藏通道网格）；服装与 Mod 饰品同步导出形态键。
-- **`.kmesh` v2 多 UV 导出 + 全通道贴图**：完整导出 `uv1`、`uv2`（乳头）、`uv3`（阴毛/体毛）、`uv4`，并按精确大小写导出 `_overtex1/2/3`（乳头/阴毛/眼睛上下高光）、`_LineMask`、`_NormalMapDetail`、`_BaseMap`、`_nipsize`、`_nip_specular` 与全部染色/UV 偏移参数。
-- **无撕裂自动 T-Pose（保留体型）**：严格人形骨骼白名单恢复标准 T-Pose（支持女 `cf_j_*` 与男 `cm_j_*`），导出前自动脱衣导出完整裸体，导出完自动还原原状。
+2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.0.2）**
+   - **身体控制绑定（ADV-Style 主线）**：脚底三层同心大圈 `Main` / `Main_Mid` / `Main_Inner`、真盆骨重心 `RootX_M`、躯干/脊柱/头 FK、双臂双腿 IK/FK 自由切换、脚部滚动（`FootRoll` / `ToeTap` / `HeelPivot`）、极向量 `Follow` 跟随开关、头部与大臂 `Global` 全局空间切换、以及手指握拳/张开总控。
+   - **高跟鞋自动贴地**：优先吃游戏导出的 `KK_Stiletto` 真实角度（老包自动回退鞋底几何估算）；通过隐藏组 `Main_HeelLift_GRP` 整体抬升角色和双脚 IK，三层地圈始终稳贴 `Y=0`，脚趾可逆回翘，并自动隐藏残留的紫色辅助线。
+   - **衣服穿脱与饰品联动**：`CTRL_Outfit` 支持整套服装切换与 9 类部位的「穿 / 半脱 / 脱下」，穿衣自动启用防穿模遮罩与乳头收平，半脱/脱下自动恢复；若导出包带 `accessoryStates`，自动用轻量原生节点联动隐藏配套饰品。
+   - **表情与私密细节控制**：3D 视口表情板 + Tab 3 Picker，左右眉/眼/嘴角完全独立不串扰；`CTRL_Intimate` 提供局部微调与呼吸蠕动控制（支持纯 DG 实时播放）。
+   - **材质与渲染**：VP2 二次元清爽肤色（修复发黑/透明异常）、Arnold `aiToon` 自动材质分档与 RTX 4060 预设（低显存自动回退 CPU）、以及一键高清拍屏（含可选 Z-Depth 深度图输出，结束后自动还原轻量视口）。
+   - **姿势/动作库与实用动画工具**：Tab 7 内置手势预设和常用全身 Pose（支持左右镜像、权重、中文显示、独立 Override 动画层、淡入淡出、抽稀与欧拉滤波）；Tab 8 集成一键捏穿模（ShotSculpt）、软肉压陷球（ContactSquish）、脱衣变形（cloth_undress）、惯性甩动烘焙（overlap_baker）、无缝空间/IK-FK 切换（anim_snap）与电影呼吸微晃相机（cam_playblast）。
 
-### 2. Maya 端商用通用导入与绑定插件 (`maya/kk_maya_pipeline` v3.4.0)
-- **明亮清透 VP2 动漫肌肤质感 (`animeToon`) + 100% GPU 原生防透明**：彻底移除引发 VP2 发黑的 Unity DXT5nm 异常法线连接与暗沉 SSS，并将 `BodyAlphaMask` 替换为 VP2 原生 `blendColors` 管线，导进 Maya 即呈柔和透亮白皙动漫肤色且穿衣/半脱/脱衣均不透明；**半脱 (`Half`) 状态自动关闭遮罩并恢复完整立体乳头**。
-- **15 个脸部拼音直控 + 真正左右完全独立 (0.0000 cm 串扰) + 独立牙齿/睫毛全同步**：
-  - 通过逐顶点 X 轴稀疏形态键自动拆分 (`_KK_L` / `_KK_R`) 与左右独立 Pattern-0 反淡出，彻底解决左右眉毛、左右上下眼皮、左右嘴角互通问题；
-  - 脸部直控升级至 **15 个**（`Meimao_L/R`、`Meixin`、`Yanpi_L/R`、`XiaYanpi_L/R`、`Bizi`、`Lianjia_L/R`、`Zuiba`、`Zuijiao_L/R`、`Xiaba`、`Shetou`），同时驱动面部形态键与鼻尖/脸颊/下巴/舌头骨骼；
-  - 全网格形态键自动匹配 + 未蒙皮牙齿/虎牙自动刚体挂头兜底，**独立建模的牙齿 (`cf_O_tooth`)、虎牙 (`cf_O_canine`)、上下睫毛与巩膜**全程随头部旋转与张嘴/眨眼完美同步。
-- **私处内部通道扩张 + 膝盖极向量全局/跟随切换**：
-  - `CTRL_Intimate` 新增 **`Tongdao_Kaihe`**（并与 `VaginaOpen` 联动），驱动 `cf_j_kokan` 内部通道扩张、`cf_J_Vagina_L/R/F/B` 开合与 `vagina.open` 形态键；
-  - 左右膝盖极向量 **`PoleLeg_L/R`** 新增 **`Follow` (`Global / Follow`)** 空间切换且**默认开启跟随**（官方 ADV 同步自动开启 `.follow`）。
-- **前发 / 侧发 / 饰品飘带全覆盖 FK 控制链 + 局部防翻转物理 (`*_CTRL_Physics`)**：保留前发/侧发短刘海与小饰品飘带，并自动发现无 `DynamicBone` 的蒙皮头发与饰品飘带生成细腻 FK 环；防翻转 Aim-On-Curve 物理仅作用于服装与饰品且默认关闭。
-- **头顶拼音总控 (`*_Touding_Zongkong`) + 5 标签页控制面板**：角色头顶悬浮独立总控，全拼音属性可单独开关每个控制器、表情面板、各类次级 FK、物理模拟与模型锁定状态。
+---
+
+## v5.0.2 主要修复了哪些 Bug？
+
+- **修复开启 `Global`（全局空间）后套用 Pose 姿态跑偏**：之前先归零控制器再算旋转，导致开启 `Global=10` 时头部与大臂丢失上游脊柱/锁骨旋转，且 `AutoClavicle` 产生耦合偏差。现在改为按目标世界矩阵反算局部欧拉角，并对锁骨与大臂做 5 轮交替收敛，实测 `Global=0` 与 `Global=10` 误差压到 `0.0000 cm / 0.0000°`。
+- **修复脚部 IK 模式下套用 Pose 脚位错位与膝盖极向量飞偏**：补齐了 `ankleDrv` 与 `ikLegH` 的位置偏移及 `orientConstraint.offset` 补偿；极向量改为「三点弯曲平面法向 + 膝/肘局部前向轴」混合防反折，并在 `IKLeg` 更新后重求值 `PoleLeg` 父空间再写入局部坐标（黄金对照脚踝/膝盖误差 `< 0.4 cm`、`< 0.6°`）。
+- **修复「恢复 T-Pose」在 IK 模式和动画层下失效**：补全双脚/双臂 IK 控制器、极向量与脚部滚转属性（`FootRoll` / `ToeTap` / `HeelPivot`）的归零；修复 `animLayer` 返回长属性名（`translateX` / `rotateX`）导致旧 Override 动画层未被识别静音的问题；恢复时完整保留 `IKFKBlend`、`.Global` 与高跟三圈着地状态（实测恢复误差 `0.0000 cm / 0.0000°`）。
+- **修复高跟鞋直接抬升 `Main.translateY` 导致地圈浮空**：改为统一走 `Main.HeelHeightOffset -> Main_HeelLift_GRP.translateY`，保持三层可见地圈稳贴 `Y=0`，并清理/隐藏残留紫色 `ikHandle` 辅助线。
+- **修复 Tab 7 不识别 Reference 角色与静默吞错**：支持识别 `CharA:` 等带命名空间的 Maya Reference 角色；所有操作报错均在状态栏、日志与弹窗中显性提示。
+- **修复导出 DLL 版本号显示为 `0.0.0.0` 与热重载漏模块**：给 C# 插件补上 `AssemblyVersion / FileVersion = 5.0.2.0`；在 `launch_kk_maya.py` 补齐 `face_contract_v5` 与 `face_adv_panel` 按依赖顺序热重载。
+- **修复导出端与早期版本的已知缺陷**：统一 `schemaVersion: "5.0.0"` 与 8 字段 `fallback_ledger`；修复 `pose_library.py` 渲染 JSON 参数名拼写错误与动作多帧率同步问题；修复 `importer.py` 初始 DQ 蒙皮误把 `cf_s_` 缩放骨纳入混合的问题；修复贴图缓存丢失 `alphaStats`、多服装槽重复导动态骨、对称双马尾误判重复发片等问题。
+
+---
+
+## 未来展望（规划方向）
+
+1. **实机样本覆盖扩展**：收集并压测更多带真实 `KK_Stiletto` `.txt` 预设和 `KK_Accessory_States` 复杂规则的角色卡，继续完善特殊 Mod 的自动识别率。
+2. **导出与绑定提速**：进一步优化大骨骼角色（3000+ 骨）导入时的 `auto_skin` / `AutoFitBody` / `ClothesOffset` 计算耗时，缩短从游戏到 Maya 的等待时间。
+3. **表情与动捕体验打磨**：持续优化不同画风 Mod 脸模的眼眉防穿、口型衔接与跨角色表情迁移稳定性。
+4. **文档与社区协作**：完善常见问题排查与新手示例，欢迎通过 Issue 反馈具体报错日志或异常角色特征。
 
 ---
 
 ## 快速上手
 
-### 第一步：安装游戏端导出插件
-将已编译的 DLL 复制到游戏插件目录：
-```
-exporter\bin\KK_MayaExporter.dll  -->  F:\KK\KKGAME\BepInEx\plugins\KK_MayaExporter.dll
-```
-1. 启动游戏，进入捏人界面 (Maker) 或工作室 (Studio) 并加载角色。
-2. 按 **`F7`** 打开 `KK_MayaExporter` 面板，点击 **刷新角色**。
-3. 勾选需要导出的服装槽位与选项，点击 **开始导出 Maya 资产包**。
-4. 默认输出到 `F:\KK\KKGAME\Export_Maya\<时间戳>_<角色名>\kk_maya_manifest.json`。
+1. **安装导出端**：把 `exporter/bin/KK_MayaExporter.dll` 复制到 `<游戏目录>\BepInEx\plugins\KK_MayaExporter.dll`，进游戏按 **`F7`** 导出角色到 `F:\KK\KKGAME\Export_Maya\`。
+2. **启动 Maya 端**：把 `maya/drag_drop_install.mel` 直接拖进 Maya 视口（或在 Python Script Editor 执行 `exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())`）。
+3. **详细说明**：见同目录下的 [使用教程.md](使用教程.md) 与清单契约 [MANIFEST_SCHEMA_V5.md](MANIFEST_SCHEMA_V5.md)。
+4. **自行编译导出端**：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\exporter\build.ps1
+   ```
+5. **自动化质检（单角色冒烟 / 多卡批量回归）**：
+   ```powershell
+   & "C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe" ".\tests\smoke_test_maya.py"
+   & "C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe" ".\tests\batch_regression_maya.py" "F:\KK\KKGAME\Export_Maya"
+   ```
 
-### 第二步：在 Maya 2025 中运行导入器
-任选其一：
-- **最简单**：直接把 `maya\drag_drop_install.mel` 拖进 Maya 视口，会自动弹出控制面板并在当前工具架 (Shelf) 添加一个 `KK2Maya` 按钮。
-- **Script Editor 运行**：在 Maya Python 标签页执行：
-  ```python
-  exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())
-  ```
+---
 
-### 重新编译 C# 插件（如需自行修改）
-```powershell
-powershell -ExecutionPolicy Bypass -File .\exporter\build.ps1
-```
+## 免责声明（请务必阅读）
+
+1. **仅限个人学习与技术交流**：本项目及其全部源代码、脚本与文档，仅供 3D 绑定、动画管线、图形学与插件开发方面的 **个人学习与技术交流使用**，**严禁用于任何商业用途、收费服务或二次打包售卖**。
+2. **成人内容提示（18+）**：由于工具适配的游戏及部分第三方 Mod 可能涉及成人/NSFW 角色与私密结构（如 `CTRL_Intimate` 相关功能），请仅在您已年满 18 周岁（或符合所在地法定成年年龄）且处于个人本地环境时使用；严禁用于制作、传播任何违法违规或侵犯他人权益的内容。
+3. **正版授权与版权归属**：本仓库 **不包含** 任何游戏本体、角色卡、模型、贴图、音频或第三方 Mod 资产。使用者需自行拥有正版游戏软件及对应资产的合法使用权，并自行遵守游戏厂商条款、Mod 作者许可及所在地法律法规。
+4. **无担保声明**：本项目按「现状（AS IS）」提供，作者不对任何因使用本工具导致的数据丢失、工程损坏、软件崩溃、游戏封禁或法律纠纷承担任何责任，使用前请务必备份好自己的角色卡和 Maya 工程文件。

@@ -20,21 +20,30 @@ import maya.api.OpenMaya as om2
 import maya.api.OpenMayaAnim as oma2
 import maya.cmds as cmds
 
+from .auto_skin import (
+    make_imp_ledger_entry,
+    normalize_ledger_entry,
+    sanitize_skeleton_and_skin_weights,
+)
 from .controllers import (
     build_accessory_grabbable_controllers,
     build_facial_controller,
     build_intimate_and_nipple_driver,
     build_outfit_controller,
     build_overhead_master_controller,
+    build_tiered_prop_rig,
 )
 from .kmesh_io import (
     DEFAULT_SCALE,
     KMeshData,
+    extract_clean_trs_from_maya_matrix,
     quat_to_euler_xyz_deg,
     read_kmesh,
+    unity_matrix16_to_maya,
     unity_pos_to_maya,
     unity_quat_to_maya,
 )
+from . import materials as _materials
 from .materials import build_materials, name_to_maya_prefix, sanitize_maya_name, setup_anime_viewport
 from .physics import build_secondary_and_physics_rig
 from .rig_adv import build_official_adv_rig
@@ -52,7 +61,7 @@ class ImportOptions:
     build_outfit_ctrl: bool = True
     build_face_ctrl: bool = True
     build_secondary_fk: bool = True
-    enable_clothes_acc_physics: bool = True  # Non-destructive nHair layer ONLY on clothes/acc, default OFF at frame 1
+    enable_clothes_acc_physics: bool = False  # Main-chain load reduction: pure FK by default
     build_physics: bool = True               # Legacy alias
     build_internal_canal: bool = True        # Auto-attach 14cm dynamic skin-to-crimson canal
     physics_mode: str = "fk_plus_dyn"        # 'fk_only' or 'fk_plus_dyn'
@@ -61,6 +70,9 @@ class ImportOptions:
     apply_current_pose: bool = False         # Optional: apply exported current_pose.json after rig build
     auto_fix_high_heels: bool = True         # Auto-detect high heels and ground feet flat at Y=0
     iris_forward_push_cm: float = 0.03       # Gentle anti-Z-fighting offset (reduced from 0.12 to avoid pressing low eyebrows)
+    use_namespace: bool = False              # Optional per-character namespace isolation (guarded with try..finally)
+    build_vp2_outlines: bool = False         # Optional VP2 inverted-hull toon outlines after import
+    vp2_outline_thickness: float = 0.08      # Default VP2 outline thickness when build_vp2_outlines=True
 
 
 @dataclass
@@ -99,16 +111,14 @@ def _create_skeleton(
     skel_grp: str,
     prefix: str,
     scale: float,
+    unit_scale: Optional[float] = None,
+    out_ledger: Optional[List[dict]] = None,
 ) -> Tuple[Dict[int, str], Dict[str, str]]:
-    """Build Maya joint hierarchy from skeleton.json.
-
-    Returns:
-        bone_id_to_node: {unity_instance_id: maya_joint_full_path}
-        bone_name_to_node: {unity_bone_name: maya_joint_full_path}
-    """
+    """Build Maya joint hierarchy from skeleton.json (v5.0.1 worldMatrix + v4.7 wpos/wrot fallback)."""
     bones = skeleton_data.get("bones", [])
     bone_id_to_node: Dict[int, str] = {}
     bone_name_to_node: Dict[str, str] = {}
+    eff_scale = float(unit_scale if unit_scale is not None else scale)
 
     for b in bones:
         bid = int(b["id"])
@@ -120,8 +130,6 @@ def _create_skeleton(
         if pid is not None and int(pid) in bone_id_to_node:
             parent_node = bone_id_to_node[int(pid)]
 
-        # Select parent first so Maya creates the joint directly underneath it,
-        # auto-deduplicating duplicate sibling names and selecting the new joint.
         cmds.select(parent_node, replace=True)
         cmds.joint(name=jnt_short)
         sel_now = cmds.ls(selection=True, long=True)
@@ -129,9 +137,24 @@ def _create_skeleton(
             raise RuntimeError(f"Failed to create joint '{jnt_short}' under '{parent_node}'")
         jnt_full = sel_now[0]
 
-        pos = unity_pos_to_maya(b.get("wpos", [0.0, 0.0, 0.0]), scale)
-        mquat = unity_quat_to_maya(b.get("wrot", [0.0, 0.0, 0.0, 1.0]))
-        euler = quat_to_euler_xyz_deg(mquat)
+        wm = b.get("worldMatrix")
+        det_m = 1.0
+        if isinstance(wm, (list, tuple)) and len(wm) == 16:
+            m_maya, det_m = unity_matrix16_to_maya(wm, scale=eff_scale)
+            pos, euler, _det_raw, is_sing = extract_clean_trs_from_maya_matrix(m_maya, lossy_scale=b.get("lossyScale"))
+            if is_sing:
+                pos = unity_pos_to_maya(b.get("wpos", [0.0, 0.0, 0.0]), eff_scale)
+                euler = quat_to_euler_xyz_deg(unity_quat_to_maya(b.get("wrot", [0.0, 0.0, 0.0, 1.0])))
+                if out_ledger is not None:
+                    out_ledger.append(make_imp_ledger_entry(
+                        "IMP_SKEL_SINGULAR_MATRIX", raw_name,
+                        "骨骼 worldMatrix 奇异，回退使用 wpos/wrot", "fallback_wpos_wrot",
+                        severity="warn", recoverable=True,
+                    ))
+        else:
+            pos = unity_pos_to_maya(b.get("wpos", [0.0, 0.0, 0.0]), eff_scale)
+            mquat = unity_quat_to_maya(b.get("wrot", [0.0, 0.0, 0.0, 1.0]))
+            euler = quat_to_euler_xyz_deg(mquat)
 
         cmds.xform(jnt_full, ws=True, translation=pos)
         cmds.xform(jnt_full, ws=True, rotation=euler)
@@ -140,11 +163,95 @@ def _create_skeleton(
         cmds.setAttr(f"{jnt_full}.segmentScaleCompensate", 0)
         cmds.setAttr(f"{jnt_full}.radius", 1.2)
 
+        if bool(b.get("hasNegativeScale", False)) or det_m < -1e-6:
+            try:
+                cmds.addAttr(jnt_full, longName="kkNegativeScale", attributeType="bool", defaultValue=True, keyable=False)
+                cmds.setAttr(f"{jnt_full}.kkNegativeScale", True)
+                ls_val = b.get("lossyScale")
+                if isinstance(ls_val, (list, tuple)) and len(ls_val) == 3:
+                    cmds.addAttr(jnt_full, longName="kkLossyScale", attributeType="double3", keyable=False)
+                    cmds.setAttr(f"{jnt_full}.kkLossyScale", float(ls_val[0]), float(ls_val[1]), float(ls_val[2]), type="double3")
+            except Exception:
+                pass
+        if isinstance(b.get("abmx"), dict):
+            try:
+                cmds.addAttr(jnt_full, longName="kkHasAbmx", attributeType="bool", defaultValue=True, keyable=False)
+                cmds.setAttr(f"{jnt_full}.kkHasAbmx", True)
+            except Exception:
+                pass
+
         bone_id_to_node[bid] = jnt_full
         if raw_name not in bone_name_to_node:
             bone_name_to_node[raw_name] = jnt_full
 
     return bone_id_to_node, bone_name_to_node
+
+
+def _tag_part_v5_attrs(mesh_tr: str, part_meta: dict) -> None:
+    """Tag v5.0.1 part metadata (assetClass, isMainHairSlot, negativeScale) onto Maya mesh transform."""
+    if not mesh_tr or not cmds.objExists(mesh_tr):
+        return
+    try:
+        pid = str(part_meta.get("id", part_meta.get("name", "")))
+        if not cmds.attributeQuery("kkPartId", node=mesh_tr, exists=True):
+            cmds.addAttr(mesh_tr, longName="kkPartId", dataType="string", keyable=False)
+        cmds.setAttr(f"{mesh_tr}.kkPartId", pid, type="string")
+
+        ac = str(part_meta.get("assetClass", "") or "")
+        if ac:
+            if not cmds.attributeQuery("kkAssetClass", node=mesh_tr, exists=True):
+                cmds.addAttr(mesh_tr, longName="kkAssetClass", dataType="string", keyable=False)
+            cmds.setAttr(f"{mesh_tr}.kkAssetClass", ac, type="string")
+
+        ss = part_meta.get("sourceSlot") if isinstance(part_meta.get("sourceSlot"), dict) else {}
+        if bool(ss.get("isMainHairSlot", False)):
+            if not cmds.attributeQuery("kkIsMainHairSlot", node=mesh_tr, exists=True):
+                cmds.addAttr(mesh_tr, longName="kkIsMainHairSlot", attributeType="bool", defaultValue=True, keyable=False)
+            cmds.setAttr(f"{mesh_tr}.kkIsMainHairSlot", True)
+
+        ns = part_meta.get("negativeScale") if isinstance(part_meta.get("negativeScale"), dict) else {}
+        if bool(ns.get("isMirrored", False)):
+            if not cmds.attributeQuery("kkNegativeScale", node=mesh_tr, exists=True):
+                cmds.addAttr(mesh_tr, longName="kkNegativeScale", attributeType="bool", defaultValue=True, keyable=False)
+            cmds.setAttr(f"{mesh_tr}.kkNegativeScale", True)
+            if not cmds.attributeQuery("kkWindingFlipped", node=mesh_tr, exists=True):
+                cmds.addAttr(mesh_tr, longName="kkWindingFlipped", attributeType="bool", defaultValue=False, keyable=False)
+            cmds.setAttr(f"{mesh_tr}.kkWindingFlipped", bool(ns.get("windingFlipped", False)))
+    except Exception:
+        pass
+
+
+def _collect_winding_flipped_meshes(part_records: List[Tuple[dict, str]]) -> List[str]:
+    """Collect deduplicated full DAG paths for meshes with `negativeScale.windingFlipped == True`."""
+    out: List[str] = []
+    seen = set()
+    for p_meta, m_tr in part_records:
+        if not m_tr or not cmds.objExists(m_tr):
+            continue
+        ns = p_meta.get("negativeScale") if isinstance(p_meta.get("negativeScale"), dict) else {}
+        if not bool(ns.get("windingFlipped", False)):
+            continue
+        fp = (cmds.ls(m_tr, long=True) or [m_tr])[0]
+        if fp not in seen:
+            seen.add(fp)
+            out.append(fp)
+    return out
+
+
+def build_imported_vp2_outlines(res: ImportResult, thickness: float = 0.08, **kwargs) -> dict:
+    """Build VP2 toon outlines for an imported character/prop, forwarding winding_flipped_meshes & shader_map."""
+    fn = getattr(_materials, "build_vp2_toon_outlines", None)
+    if not callable(fn):
+        return {}
+    wfm = res.extra.get("winding_flipped_meshes") if isinstance(res.extra, dict) else None
+    smap = res.extra.get("shader_map") if isinstance(res.extra, dict) else None
+    return fn(
+        res.prefix,
+        thickness=thickness,
+        winding_flipped_meshes=wfm,
+        shader_map=smap,
+        **kwargs,
+    )
 
 
 def _mk_group(name: str, parent: Optional[str] = None) -> str:
@@ -379,30 +486,29 @@ def _apply_skin_weights(
             kidx_to_inf_idx[ki] = jnt_path_to_inf_idx[jnt]
 
     v_cnt = len(kmesh.vertices)
-    weights_flat = [0.0] * (v_cnt * num_inf)
-    w_bi = kmesh.weight_bone_indices
-    w_val = kmesh.weight_values
+    import numpy as np
+    bi_np = np.asarray(kmesh.weight_bone_indices, dtype=np.int32).reshape(v_cnt, 4)
+    wv_np = np.asarray(kmesh.weight_values, dtype=np.float64).reshape(v_cnt, 4)
+    max_ki = max(kidx_to_inf_idx.keys(), default=0)
+    lut = np.full(max(max_ki + 1, int(bi_np.max()) + 1 if v_cnt > 0 else 1), -1, dtype=np.int32)
+    for ki, inf_i in kidx_to_inf_idx.items():
+        lut[ki] = inf_i
 
-    for vi in range(v_cnt):
-        base4 = vi * 4
-        row_base = vi * num_inf
-        w_sum = 0.0
-        for k in range(4):
-            wt = w_val[base4 + k]
-            if wt <= 1e-4:
-                continue
-            inf_idx = kidx_to_inf_idx.get(w_bi[base4 + k])
-            if inf_idx is not None:
-                weights_flat[row_base + inf_idx] += wt
-                w_sum += wt
-        if w_sum > 1e-6:
-            inv = 1.0 / w_sum
-            for inf_idx in range(num_inf):
-                if weights_flat[row_base + inf_idx] > 0.0:
-                    weights_flat[row_base + inf_idx] *= inv
-        else:
-            # Fallback to influence 0 if vertex had zero mapped weights
-            weights_flat[row_base] = 1.0
+    mapped_inf = np.where((bi_np >= 0) & (bi_np < len(lut)), lut[np.clip(bi_np, 0, len(lut) - 1)], -1)
+    valid_w = (wv_np > 1e-4) & (mapped_inf >= 0)
+    W_np = np.zeros((v_cnt, num_inf), dtype=np.float64)
+    rows = np.repeat(np.arange(v_cnt, dtype=np.int32), 4)[valid_w.ravel()]
+    cols = mapped_inf.ravel()[valid_w.ravel()]
+    vals = wv_np.ravel()[valid_w.ravel()]
+    np.add.at(W_np, (rows, cols), vals)
+
+    row_sums = W_np.sum(axis=1, keepdims=True)
+    zero_rows = row_sums[:, 0] <= 1e-6
+    if np.any(zero_rows):
+        W_np[zero_rows, 0] = 1.0
+        row_sums[zero_rows, 0] = 1.0
+    W_np /= row_sums
+    weights_flat = W_np.ravel().tolist()
 
     # Refresh visible (non-intermediate) shape DAG path after skinCluster/blendShape
     deformed_dag = _get_visible_mesh_shape_dag(mesh_tr)
@@ -418,10 +524,16 @@ def _apply_skin_weights(
     if skin_method == 2:
         try:
             bend_kw = ("leg01", "forearm01", "arm00", "arm01", "thigh00", "thigh01", "shoulder")
-            bend_inf_indices = [
-                i for i in range(num_inf)
-                if any(k in inf_dags[i].fullPathName().lower() for k in bend_kw)
-            ]
+            bend_inf_indices = []
+            for i in range(num_inf):
+                short_n = inf_dags[i].fullPathName().split("|")[-1].lower()
+                # Explicitly exclude non-uniform scale body bones (cf_s_*/cm_s_*); allow only j/d joints
+                if "cf_s_" in short_n or "cm_s_" in short_n:
+                    continue
+                if not any(tag in short_n for tag in ("cf_j_", "cm_j_", "cf_d_", "cm_d_")):
+                    continue
+                if any(k in short_n for k in bend_kw):
+                    bend_inf_indices.append(i)
             if bend_inf_indices:
                 dq_weights = om2.MDoubleArray(v_cnt, 0.0)
                 for vi in range(v_cnt):
@@ -745,475 +857,864 @@ def import_character(
         prefix = f"{base_prefix}_{suffix_n}"
 
     res = ImportResult(char_name=char_name, prefix=prefix)
+    space_and_scale = manifest.get("spaceAndScale") if isinstance(manifest.get("spaceAndScale"), dict) else {}
+    eff_scale = float(space_and_scale.get("unitScaleToMayaCm", opts.scale) or opts.scale) if opts.scale == DEFAULT_SCALE else float(opts.scale)
 
-    log(f"开始导入角色: {char_name} (前缀: {prefix})")
+    unified_ledger: List[dict] = [
+        normalize_ledger_entry(e, "exporter")
+        for e in (manifest.get("fallback_ledger") or [])
+        if isinstance(e, dict)
+    ]
+    part_meta_map: Dict[str, dict] = {}
+    all_part_records: List[Tuple[dict, str]] = []
 
-    root_grp = _mk_group(f"{prefix}_ROOT")
+    active_ns = ":"
+    if getattr(opts, "use_namespace", False):
+        cmds.namespace(set=":")
+        base_ns = sanitize_maya_name(char_name, "KK_Char")
+        char_ns = base_ns
+        ns_idx = 1
+        while cmds.namespace(exists=f":{char_ns}"):
+            ns_idx += 1
+            char_ns = f"{base_ns}_{ns_idx}"
+        cmds.namespace(addNamespace=char_ns)
+        cmds.namespace(set=f":{char_ns}")
+        active_ns = char_ns
+
     try:
-        cmds.addAttr(root_grp, longName="kkExportDir", dataType="string", keyable=False)
-        cmds.setAttr(f"{root_grp}.kkExportDir", os.path.abspath(base_dir), type="string")
-        rp_rel = str(manifest.get("renderProfile", "render_profile.json") or "render_profile.json")
-        rp_full = os.path.join(base_dir, rp_rel.replace("/", os.sep))
-        cmds.addAttr(root_grp, longName="kkRenderProfilePath", dataType="string", keyable=False)
-        cmds.setAttr(f"{root_grp}.kkRenderProfilePath", rp_full if os.path.isfile(rp_full) else "", type="string")
-    except Exception:
-        pass
-    skel_grp = _mk_group(f"{prefix}_Skeleton_GRP", root_grp)
-    geo_grp = _mk_group(f"{prefix}_Geo_GRP", root_grp)
-    # Commercial rigging standard: prevent skinned geometry from double-transforming if ROOT is moved
-    cmds.setAttr(f"{geo_grp}.inheritsTransform", 0)
-    base_grp = _mk_group(f"{prefix}_Base_GRP", geo_grp)
-    outfits_grp = _mk_group(f"{prefix}_Outfits_GRP", geo_grp)
-    res.root_group = root_grp
+        log(f"开始导入角色: {char_name} (前缀: {prefix}, 命名空间: {active_ns})")
 
-    # Create Commercial Display Layers
-    def _mk_layer(lname: str, display_type: int = 0, visible: bool = True) -> str:
-        name_clean = sanitize_maya_name(lname)
-        if cmds.objExists(name_clean):
-            return name_clean
-        lyr = cmds.createDisplayLayer(name=name_clean, empty=True)
-        cmds.setAttr(f"{lyr}.displayType", display_type)  # 0=Normal, 2=Reference
-        cmds.setAttr(f"{lyr}.visibility", 1 if visible else 0)
-        return lyr
-
-    lyr_geo_body = _mk_layer(f"{prefix}_GEO_Body_Lyr", display_type=2, visible=True)
-    lyr_geo_outfits = _mk_layer(f"{prefix}_GEO_Outfits_Lyr", display_type=2, visible=True)
-    lyr_ctrl_fk = _mk_layer(f"{prefix}_CTRL_SecondaryFK_Lyr", display_type=0, visible=True)
-    lyr_ctrl_face = _mk_layer(f"{prefix}_CTRL_Face_Lyr", display_type=0, visible=True)
-    lyr_jnt_deform = _mk_layer(f"{prefix}_JNT_Deform_Lyr", display_type=0, visible=False)
-
-    # 1. Skeleton
-    log("1/7 重建完整骨架并保存标准 BindPose...")
-    skel_data = _load_json(os.path.join(base_dir, manifest.get("skeleton", "skeleton.json")))
-    bone_id_to_node, bone_name_to_node = _create_skeleton(skel_data, skel_grp, prefix, opts.scale)
-    res.bone_count = len(bone_id_to_node)
-    if bone_id_to_node:
+        root_grp = _mk_group(f"{prefix}_ROOT")
         try:
-            cmds.editDisplayLayerMembers(lyr_jnt_deform, [skel_grp], noRecurse=False)
-            bp_res = cmds.dagPose(list(bone_id_to_node.values()), save=True, bindPose=True)
-            bp_node = bp_res[0] if isinstance(bp_res, (list, tuple)) and bp_res else bp_res
-            if bp_node and cmds.objExists(bp_node):
-                cmds.rename(bp_node, sanitize_maya_name(f"{prefix}_bindPose"))
+            cmds.addAttr(root_grp, longName="kkExportDir", dataType="string", keyable=False)
+            cmds.setAttr(f"{root_grp}.kkExportDir", os.path.abspath(base_dir), type="string")
+            rp_rel = str(manifest.get("renderProfile", "render_profile.json") or "render_profile.json")
+            rp_full = os.path.join(base_dir, rp_rel.replace("/", os.sep))
+            cmds.addAttr(root_grp, longName="kkRenderProfilePath", dataType="string", keyable=False)
+            cmds.setAttr(f"{root_grp}.kkRenderProfilePath", rp_full if os.path.isfile(rp_full) else "", type="string")
         except Exception:
             pass
-    log(f"   已创建 {res.bone_count} 根骨骼并生成标准 BindPose。")
+        skel_grp = _mk_group(f"{prefix}_Skeleton_GRP", root_grp)
+        geo_grp = _mk_group(f"{prefix}_Geo_GRP", root_grp)
+        # Commercial rigging standard: prevent skinned geometry from double-transforming if ROOT is moved
+        cmds.setAttr(f"{geo_grp}.inheritsTransform", 0)
+        base_grp = _mk_group(f"{prefix}_Base_GRP", geo_grp)
+        outfits_grp = _mk_group(f"{prefix}_Outfits_GRP", geo_grp)
+        res.root_group = root_grp
 
-    # 2. Materials (with optional multi-UV overlay linking for body nipples/underhair)
-    log("2/7 创建材质与贴图节点...")
-    mat_data = _load_json(os.path.join(base_dir, manifest.get("materials", "materials.json")))
-    uv_link_jobs: Dict[int, List[Tuple[str, str]]] = {}
-    sg_map, shader_map = build_materials(
-        mat_data.get("materials", []),
-        base_dir,
-        prefix,
-        opts.shader_type,
-        out_uv_links=uv_link_jobs,
-        hoho_aka_rate=float(manifest.get("hohoAkaRate", 0.0)),
-    )
-    log(f"   已创建 {len(sg_map)} 套材质。")
+        # Create Commercial Display Layers
+        def _mk_layer(lname: str, display_type: int = 0, visible: bool = True) -> str:
+            name_clean = sanitize_maya_name(lname)
+            if cmds.objExists(name_clean):
+                return name_clean
+            lyr = cmds.createDisplayLayer(name=name_clean, empty=True)
+            cmds.setAttr(f"{lyr}.displayType", display_type)  # 0=Normal, 2=Reference
+            cmds.setAttr(f"{lyr}.visibility", 1 if visible else 0)
+            return lyr
 
-    # 3. Base Parts (Body, Head, Hair) + BlendShapes + Skinning
-    log("3/7 导入身体、头部、形态键与头发并挂载蒙皮...")
-    part_id_to_bs: Dict[str, Tuple[str, Dict[str, str]]] = {}
-    body_shaders: List[str] = []
-    fx_meshes: Dict[str, str] = {}
+        lyr_geo_body = _mk_layer(f"{prefix}_GEO_Body_Lyr", display_type=2, visible=True)
+        lyr_geo_outfits = _mk_layer(f"{prefix}_GEO_Outfits_Lyr", display_type=2, visible=True)
+        lyr_ctrl_fk = _mk_layer(f"{prefix}_CTRL_SecondaryFK_Lyr", display_type=0, visible=True)
+        lyr_ctrl_face = _mk_layer(f"{prefix}_CTRL_Face_Lyr", display_type=0, visible=True)
+        lyr_jnt_deform = _mk_layer(f"{prefix}_JNT_Deform_Lyr", display_type=0, visible=False)
 
-    cat_groups: Dict[str, str] = {}
-    base_records: List[tuple] = []
-    body_tr: Optional[str] = None
-    face_tr: Optional[str] = None
-
-    # Pass 3a: create raw meshes + assign submesh materials (reading .kmesh once)
-    for p in manifest.get("baseParts", []):
-        cat = str(p.get("category", "Base"))
-        if cat not in cat_groups:
-            cat_groups[cat] = _mk_group(sanitize_maya_name(f"{prefix}_{cat}_GRP"), base_grp)
-        rel_file = p.get("meshFile", "")
-        full_file = os.path.join(base_dir, rel_file.replace("/", os.sep)) if rel_file else ""
-        if not full_file or not os.path.isfile(full_file):
-            continue
-        kmesh = read_kmesh(full_file, scale=opts.scale)
-        if not kmesh.vertices or not kmesh.submeshes:
-            continue
-        part_id = str(p.get("id", p.get("name", "mesh")))
-        mesh_tr, shape_dag = _create_maya_mesh(kmesh, part_id, cat_groups[cat])
-        if not mesh_tr or shape_dag is None:
-            continue
-        used_mats = _assign_submesh_materials(mesh_tr, kmesh, sg_map)
-        pname_chk = (str(p.get("name", "")) + " " + part_id).lower()
-        if "ohitomi_l02" in pname_chk or "ohitomi_r02" in pname_chk:
+        import time as _time
+        _t_import_start = _time.perf_counter()
+        _timings: Dict[str, float] = {}
+        _gui_suspended = False
+        _prev_undo_state = None
+        _prev_em_mode = None
+        if not cmds.about(batch=True):
             try:
-                fn_m = om2.MFnMesh(shape_dag)
-                pts = fn_m.getPoints(om2.MSpace.kObject)
-                nrms = fn_m.getVertexNormals(False, om2.MSpace.kObject)
-                new_pts = om2.MPointArray()
-                for p_pt, n_vec in zip(pts, nrms):
-                    v = om2.MVector(n_vec.x * 0.65, n_vec.y * 0.65, n_vec.z * 0.65 + 0.35)
-                    v.normalize() if v.length() > 1e-5 else None
-                    _ip = float(getattr(opts, "iris_forward_push_cm", 0.03))
-                    new_pts.append(om2.MPoint(p_pt.x + v.x * _ip, p_pt.y + v.y * _ip, p_pt.z + v.z * _ip))
-                fn_m.setPoints(new_pts, om2.MSpace.kObject)
+                cmds.refresh(suspend=True)
+                _gui_suspended = True
             except Exception:
                 pass
-        if any(k in pname_chk for k in ("ohitomi_l02", "ohitomi_r02", "eyeline", "mayuge")):
             try:
-                sh_full = shape_dag.fullPathName()
-                cmds.setAttr(f"{sh_full}.castsShadows", 0)
-                cmds.setAttr(f"{sh_full}.receiveShadows", 0)
+                _prev_undo_state = bool(cmds.undoInfo(q=True, state=True))
+                if _prev_undo_state:
+                    cmds.undoInfo(stateWithoutFlush=False)
             except Exception:
-                pass
-        if "o_body" in pname_chk and body_tr is None:
-            body_tr = mesh_tr
-        if "o_face" in pname_chk and face_tr is None:
-            face_tr = mesh_tr
-        base_records.append((p, kmesh, mesh_tr, shape_dag, used_mats, cat))
+                _prev_undo_state = None
+            try:
+                _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
+                if _prev_em_mode != "off":
+                    cmds.evaluationManager(mode="off")
+            except Exception:
+                _prev_em_mode = None
 
-    # Pass 3b: pre-deformer normal quality (cartoon smooth face + neck seam)
-    if getattr(opts, "smooth_face_normals", True) and face_tr:
-        _apply_cartoon_smooth_face_normals(face_tr, bone_name_to_node)
-    if body_tr and face_tr:
-        _align_neck_seam_normals(body_tr, face_tr)
-
-    # Pass 3c: BlendShapes + SkinCluster + UV overlay linking
-    for p, kmesh, mesh_tr, shape_dag, used_mats, cat in base_records:
-        _finalize_part_deformers(p, kmesh, mesh_tr, shape_dag, bone_id_to_node, prefix, part_id_to_bs, bone_name_to_node=bone_name_to_node, body_tr=body_tr)
-        res.mesh_count += 1
-        if not bool(p.get("active", True)):
-            cmds.setAttr(f"{mesh_tr}.visibility", 0)
-        pname_low = str(p.get("name", "")).lower()
-        if "namida_s" in pname_low:
-            fx_meshes["namida_s"] = mesh_tr
-        elif "namida_m" in pname_low:
-            fx_meshes["namida_m"] = mesh_tr
-        elif "namida_l" in pname_low:
-            fx_meshes["namida_l"] = mesh_tr
-        elif pname_low == "o_tang":
-            fx_meshes["tang"] = mesh_tr
-        elif "noseline" in pname_low:
-            fx_meshes["noseline"] = mesh_tr
-        if (cat == "Body") and ("body" in pname_low or "skin" in pname_low or pname_low.startswith("o_body")):
-            for mi in used_mats:
-                shd = shader_map.get(mi)
-                if shd and shd not in body_shaders:
-                    body_shaders.append(shd)
-                if mi in uv_link_jobs:
-                    _link_body_overlay_uvs(mesh_tr, uv_link_jobs[mi], bone_name_to_node, warnings_out=res.warnings)
-    try:
-        cmds.editDisplayLayerMembers(lyr_geo_body, [base_grp], noRecurse=False)
-    except Exception:
-        pass
-
-    res.blendshape_meshes = len(part_id_to_bs)
-    log(f"   基础部件导入完成，含形态键网格: {res.blendshape_meshes} 个。")
-
-    # 4. Outfit Slots (Clothes On/Half + Accessories)
-    log("4/7 导入服装槽位与穿/半脱状态网格...")
-    all_outfits = manifest.get("outfits", [])
-    if opts.selected_slots is not None:
-        selected_set = set(opts.selected_slots)
-        outfits_to_import = [o for o in all_outfits if int(o.get("slotIndex", -1)) in selected_set]
-    else:
-        outfits_to_import = all_outfits
-
-    outfit_slot_groups: Dict[int, dict] = {}
-    for om in outfits_to_import:
-        slot_idx = int(om.get("slotIndex", 0))
-        slot_name = str(om.get("name", f"Slot_{slot_idx}"))
-        slot_grp = _mk_group(sanitize_maya_name(f"{prefix}_Outfit_{slot_idx:02d}_{slot_name}"), outfits_grp)
-        slot_entry = {
-            "root": slot_grp,
-            "clothes": {},
-            "acc_grp": None,
-            "acc_items": [],
-        }
-
-        # Clothes per kind (On & Half)
-        clothes_dict = om.get("clothes") or {}
-        for kind_key, kdata in clothes_dict.items():
-            kind_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_GRP"), slot_grp)
-            on_grp = None
-            half_grp = None
-
-            on_parts = kdata.get("on") or []
-            if on_parts:
-                on_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_ON"), kind_grp)
-                for p in on_parts:
-                    mtr, _ = _import_single_part(
-                        p, base_dir, on_grp, sg_map, bone_id_to_node, prefix, opts.scale, part_id_to_bs, body_tr=body_tr
-                    )
-                    if mtr:
-                        res.mesh_count += 1
-
-            half_parts = kdata.get("half") or []
-            if half_parts:
-                half_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_HALF"), kind_grp)
-                for p in half_parts:
-                    mtr, _ = _import_single_part(
-                        p, base_dir, half_grp, sg_map, bone_id_to_node, prefix, opts.scale, part_id_to_bs, body_tr=body_tr
-                    )
-                    if mtr:
-                        res.mesh_count += 1
-
-            slot_entry["clothes"][kind_key] = {
-                "has_half": bool(kdata.get("hasHalf", False)) and half_grp is not None,
-                "on_grp": on_grp,
-                "half_grp": half_grp,
-            }
-
-        # Accessories
-        acc_list = om.get("accessories") or []
-        if acc_list:
-            acc_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_Accessories_GRP"), slot_grp)
-            slot_entry["acc_grp"] = acc_grp
-            for acc in acc_list:
-                a_idx = int(acc.get("accIndex", 0))
-                a_name = str(acc.get("name", f"Acc_{a_idx:02d}"))
-                a_vis = bool(acc.get("defaultVisible", True))
-                a_node = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_Acc{a_idx:02d}_{a_name}"), acc_grp)
-                a_sem_type = str(acc.get("semanticType", "accessory"))
-                a_is_hair = bool(acc.get("isHairLike", False))
+        # 1. Skeleton (Transaction-isolated)
+        _t0 = _time.perf_counter()
+        log("1/7 重建完整骨架并保存标准 BindPose...")
+        skel_data = _load_json(os.path.join(base_dir, manifest.get("skeleton", "skeleton.json")))
+        bone_id_to_node: Dict[int, str] = {}
+        bone_name_to_node: Dict[str, str] = {}
+        try:
+            bone_id_to_node, bone_name_to_node = _create_skeleton(
+                skel_data, skel_grp, prefix, eff_scale, unit_scale=eff_scale, out_ledger=unified_ledger
+            )
+            res.bone_count = len(bone_id_to_node)
+            if bone_id_to_node:
                 try:
-                    cmds.addAttr(a_node, longName="kkSemanticType", dataType="string", keyable=False)
-                    cmds.setAttr(f"{a_node}.kkSemanticType", a_sem_type, type="string")
-                    cmds.addAttr(a_node, longName="kkIsHairLike", attributeType="bool", defaultValue=a_is_hair, keyable=False)
+                    cmds.editDisplayLayerMembers(lyr_jnt_deform, [skel_grp], noRecurse=False)
+                    bp_res = cmds.dagPose(list(bone_id_to_node.values()), save=True, bindPose=True)
+                    bp_node = bp_res[0] if isinstance(bp_res, (list, tuple)) and bp_res else bp_res
+                    if bp_node and cmds.objExists(bp_node):
+                        cmds.rename(bp_node, sanitize_maya_name(f"{prefix}_bindPose"))
                 except Exception:
                     pass
-                if not a_vis:
-                    cmds.setAttr(f"{a_node}.visibility", 0)
-                part_meshes: List[str] = []
-                acc_bone_ids: List[int] = []
-                for p in acc.get("parts") or []:
-                    mtr, _ = _import_single_part(
-                        p, base_dir, a_node, sg_map, bone_id_to_node, prefix, opts.scale, part_id_to_bs,
-                        out_bone_ids=acc_bone_ids if p.get("isSkinned") else None,
-                    )
-                    if mtr:
-                        res.mesh_count += 1
-                        part_meshes.append(mtr)
-                slot_entry["acc_items"].append((a_idx, a_name, a_node, a_vis))
-                slot_entry.setdefault("accessories_info", []).append({
-                    "acc_index": a_idx, "name": a_name, "grp": a_node,
-                    "part_meshes": part_meshes, "bone_ids": acc_bone_ids,
-                    "semantic_type": a_sem_type, "is_hair_like": a_is_hair,
-                    "has_hair_shader": bool(acc.get("hasHairShader", False)),
-                    "has_overlay_pair": bool(acc.get("hasOverlayPair", False)),
-                    "attach_slot": str(acc.get("attachSlotName", "")),
-                    "is_rigid": bool(acc.get("isRigid", False)),
-                })
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_SKEL_BUILD_FAILED", prefix,
+                f"骨架重建异常：{exc}", "continue_with_partial_skeleton",
+                severity="error", recoverable=True,
+            ))
+        log(f"   已创建 {res.bone_count} 根骨骼并生成标准 BindPose。")
 
-        outfit_slot_groups[slot_idx] = slot_entry
-
-    try:
-        cmds.editDisplayLayerMembers(lyr_geo_outfits, [outfits_grp], noRecurse=False)
-    except Exception:
-        pass
-
-    slot_index_to_selector = {int(om.get("slotIndex", i)): i for i, om in enumerate(outfits_to_import)}
-
-    # 5. Commercial Outfit Switcher, 3D Viewport Face GUI Board & Lower-Body Intimate/Nipple Driver
-    log("5/7 构建商用服装穿脱控制器、3D 视口表情板与私处/防穿模驱动...")
-    if opts.build_outfit_ctrl and outfits_to_import:
-        res.outfit_ctrl = build_outfit_controller(
-            outfits_to_import, outfit_slot_groups, body_shaders, base_dir, root_grp, prefix,
-            bone_name_to_node=bone_name_to_node,
-        )
-    build_accessory_grabbable_controllers(
-        outfit_slot_groups,
-        bone_id_to_node,
-        bone_name_to_node,
-        root_grp,
-        prefix,
-        outfit_ctrl=res.outfit_ctrl,
-        slot_index_to_selector=slot_index_to_selector,
-    )
-
-    res.intimate_ctrl = build_intimate_and_nipple_driver(
-        bone_name_to_node,
-        root_grp,
-        prefix,
-        outfit_ctrl=res.outfit_ctrl,
-        part_id_to_bs=part_id_to_bs,
-    )
-    if getattr(opts, "build_internal_canal", True) and res.intimate_ctrl:
+        # 2. Materials (with optional multi-UV overlay linking + MAT_* ledger)
+        _timings["skel"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        log("2/7 创建材质与贴图节点...")
+        mat_data = _load_json(os.path.join(base_dir, manifest.get("materials", "materials.json")))
+        uv_link_jobs: Dict[int, List[Tuple[str, str]]] = {}
+        mat_ledger: List[dict] = []
+        sg_map: Dict[int, str] = {}
+        shader_map: Dict[int, str] = {}
         try:
-            from .canal_builder import build_auto_internal_canal
-            build_auto_internal_canal(
-                bone_name_to_node=bone_name_to_node,
-                body_shaders=body_shaders,
-                geo_group=geo_grp,
-                root_group=root_grp,
-                prefix=prefix,
-                intimate_ctrl=res.intimate_ctrl,
-            )
+            try:
+                sg_map, shader_map = build_materials(
+                    mat_data.get("materials", []),
+                    base_dir,
+                    prefix,
+                    opts.shader_type,
+                    out_uv_links=uv_link_jobs,
+                    hoho_aka_rate=float(manifest.get("hohoAkaRate", 0.0)),
+                    out_fallback_ledger=mat_ledger,
+                )
+            except TypeError:
+                sg_map, shader_map = build_materials(
+                    mat_data.get("materials", []),
+                    base_dir,
+                    prefix,
+                    opts.shader_type,
+                    out_uv_links=uv_link_jobs,
+                    hoho_aka_rate=float(manifest.get("hohoAkaRate", 0.0)),
+                )
+                get_fn = getattr(_materials, "get_last_fallback_ledger", None)
+                if callable(get_fn):
+                    mat_ledger = list(get_fn() or [])
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_MAT_BUILD_FALLBACK", prefix,
+                f"材质构建异常，回退默认材质：{exc}", "fallback_default_lambert",
+                severity="error", recoverable=True,
+            ))
+        for me in mat_ledger:
+            if isinstance(me, dict):
+                unified_ledger.append(normalize_ledger_entry(me, "material"))
+        log(f"   已创建 {len(sg_map)} 套材质。")
+
+        # 3. Base Parts (Body, Head, Hair) + BlendShapes + Skinning (Per-part transaction isolation)
+        _timings["materials"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        log("3/7 导入身体、头部、形态键与头发并挂载蒙皮...")
+        part_id_to_bs: Dict[str, Tuple[str, Dict[str, str]]] = {}
+        body_shaders: List[str] = []
+        fx_meshes: Dict[str, str] = {}
+
+        cat_groups: Dict[str, str] = {}
+        base_records: List[tuple] = []
+        body_tr: Optional[str] = None
+        face_tr: Optional[str] = None
+
+        # Pass 3a: create raw meshes + assign submesh materials (reading .kmesh once)
+        for p in manifest.get("baseParts", []):
+            part_id = str(p.get("id", p.get("name", "mesh")))
+            part_meta_map[part_id] = p
+            cat = str(p.get("category", "Base"))
+            if cat not in cat_groups:
+                cat_groups[cat] = _mk_group(sanitize_maya_name(f"{prefix}_{cat}_GRP"), base_grp)
+            rel_file = p.get("meshFile", "")
+            full_file = os.path.join(base_dir, rel_file.replace("/", os.sep)) if rel_file else ""
+            if not full_file or not os.path.isfile(full_file):
+                continue
+            mesh_tr = None
+            try:
+                kmesh = read_kmesh(full_file, scale=eff_scale)
+                if not kmesh.vertices or not kmesh.submeshes:
+                    continue
+                mesh_tr, shape_dag = _create_maya_mesh(kmesh, part_id, cat_groups[cat])
+                if not mesh_tr or shape_dag is None:
+                    continue
+                _tag_part_v5_attrs(mesh_tr, p)
+                used_mats = _assign_submesh_materials(mesh_tr, kmesh, sg_map)
+                all_part_records.append((p, mesh_tr))
+                pname_chk = (str(p.get("name", "")) + " " + part_id).lower()
+                if "ohitomi_l02" in pname_chk or "ohitomi_r02" in pname_chk:
+                    try:
+                        fn_m = om2.MFnMesh(shape_dag)
+                        pts = fn_m.getPoints(om2.MSpace.kObject)
+                        nrms = fn_m.getVertexNormals(False, om2.MSpace.kObject)
+                        new_pts = om2.MPointArray()
+                        for p_pt, n_vec in zip(pts, nrms):
+                            v = om2.MVector(n_vec.x * 0.65, n_vec.y * 0.65, n_vec.z * 0.65 + 0.35)
+                            v.normalize() if v.length() > 1e-5 else None
+                            _ip = float(getattr(opts, "iris_forward_push_cm", 0.03))
+                            new_pts.append(om2.MPoint(p_pt.x + v.x * _ip, p_pt.y + v.y * _ip, p_pt.z + v.z * _ip))
+                        fn_m.setPoints(new_pts, om2.MSpace.kObject)
+                    except Exception:
+                        pass
+                if any(k in pname_chk for k in ("ohitomi_l02", "ohitomi_r02", "eyeline", "mayuge")):
+                    try:
+                        sh_full = shape_dag.fullPathName()
+                        cmds.setAttr(f"{sh_full}.castsShadows", 0)
+                        cmds.setAttr(f"{sh_full}.receiveShadows", 0)
+                    except Exception:
+                        pass
+                if "o_body" in pname_chk and body_tr is None:
+                    body_tr = mesh_tr
+                if "o_face" in pname_chk and face_tr is None:
+                    face_tr = mesh_tr
+                base_records.append((p, kmesh, mesh_tr, shape_dag, used_mats, cat))
+            except Exception as exc:
+                if mesh_tr and cmds.objExists(mesh_tr):
+                    try:
+                        cmds.delete(mesh_tr)
+                    except Exception:
+                        pass
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_BASE_PART_FALLBACK", part_id,
+                    f"基础部件导入异常已回滚跳过：{exc}", "rollback_and_skip_part",
+                    severity="warn", recoverable=True,
+                ))
+
+        # Pass 3b: pre-deformer normal quality (cartoon smooth face + neck seam)
+        if getattr(opts, "smooth_face_normals", True) and face_tr:
+            _apply_cartoon_smooth_face_normals(face_tr, bone_name_to_node)
+        if body_tr and face_tr:
+            _align_neck_seam_normals(body_tr, face_tr)
+
+        # Pass 3c: BlendShapes + SkinCluster + UV overlay linking
+        for p, kmesh, mesh_tr, shape_dag, used_mats, cat in base_records:
+            part_id = str(p.get("id", p.get("name", "mesh")))
+            try:
+                _finalize_part_deformers(p, kmesh, mesh_tr, shape_dag, bone_id_to_node, prefix, part_id_to_bs, bone_name_to_node=bone_name_to_node, body_tr=body_tr)
+                res.mesh_count += 1
+                if not bool(p.get("active", True)):
+                    cmds.setAttr(f"{mesh_tr}.visibility", 0)
+                pname_low = str(p.get("name", "")).lower()
+                if "namida_s" in pname_low:
+                    fx_meshes["namida_s"] = mesh_tr
+                elif "namida_m" in pname_low:
+                    fx_meshes["namida_m"] = mesh_tr
+                elif "namida_l" in pname_low:
+                    fx_meshes["namida_l"] = mesh_tr
+                elif pname_low == "o_tang":
+                    fx_meshes["tang"] = mesh_tr
+                elif "noseline" in pname_low:
+                    fx_meshes["noseline"] = mesh_tr
+                if (cat == "Body") and ("body" in pname_low or "skin" in pname_low or pname_low.startswith("o_body")):
+                    for mi in used_mats:
+                        shd = shader_map.get(mi)
+                        if shd and shd not in body_shaders:
+                            body_shaders.append(shd)
+                        if mi in uv_link_jobs:
+                            _link_body_overlay_uvs(mesh_tr, uv_link_jobs[mi], bone_name_to_node, warnings_out=res.warnings)
+            except Exception as exc:
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_BASE_DEFORM_FALLBACK", part_id,
+                    f"基础部件变形器挂载异常：{exc}", "keep_raw_mesh_skip_deformer",
+                    severity="warn", recoverable=True,
+                ))
+        try:
+            cmds.editDisplayLayerMembers(lyr_geo_body, [base_grp], noRecurse=False)
         except Exception:
             pass
 
-    on_face_info: Dict[str, object] = {}
-    if opts.build_face_ctrl:
-        expr_data = _load_json(os.path.join(base_dir, manifest.get("expressions", "expressions.json")))
-        head_jnt = bone_name_to_node.get("cf_j_head") or bone_name_to_node.get("cm_j_head")
-        res.face_ctrl, res.face_sliders = build_facial_controller(
-            expr_data, part_id_to_bs, root_grp, prefix,
-            head_joint=head_jnt, fx_meshes=fx_meshes, face_ctrl_layer=lyr_ctrl_face,
-            bone_name_to_node=bone_name_to_node, geo_group=geo_grp, out_on_face=on_face_info,
-        )
-        res.on_face_grp = on_face_info.get("group") if isinstance(on_face_info.get("group"), str) else None
-        res.on_face_ctrls = on_face_info.get("ctrls") if isinstance(on_face_info.get("ctrls"), dict) else {}
+        res.blendshape_meshes = len(part_id_to_bs)
+        log(f"   基础部件导入完成，含形态键网格: {res.blendshape_meshes} 个。")
 
-    # 6. Commercial Secondary FK Chains (Hair/Clothes/Acc/Bust/Butt) + Optional Local-Toggle Physics (Clothes & Acc ONLY!)
-    do_sec_fk = opts.build_secondary_fk or opts.build_physics
-    if do_sec_fk:
-        do_dyn = opts.enable_clothes_acc_physics and (opts.physics_mode != "fk_only")
-        mode_desc = "商用 FK 链 + 服装/饰品局部可控无损物理层 (默认关闭)" if do_dyn else "纯商用 FK 控制链"
-        log(f"6/7 构建头发/飘带/裙摆/饰品次级控制 ({mode_desc})...")
-        phys_data = _load_json(os.path.join(base_dir, manifest.get("physics", "physics.json")))
-        res.physics_ctrl, res.fk_chains = build_secondary_and_physics_rig(
-            phys_data,
-            bone_id_to_node,
-            root_grp,
-            prefix,
-            enable_clothes_acc_physics=do_dyn,
-            scale=opts.scale,
-            outfit_ctrl=res.outfit_ctrl,
-            slot_index_to_selector=slot_index_to_selector,
-            secondary_fk_layer=lyr_ctrl_fk,
-            bone_name_to_node=bone_name_to_node,
-            geo_group=geo_grp,
-        )
-    else:
-        log("6/7 已跳过次级 FK / 物理构建。")
-
-    # 7. Character Animation Rig (ADV-Style / Official ADV / HumanIK / None)
-    rig_mode = opts.rig_mode
-    if rig_mode == "none" and opts.build_hik:
-        rig_mode = "hik"
-
-    aux_ctrls = [c for c in (res.outfit_ctrl, res.face_ctrl, res.physics_ctrl, res.intimate_ctrl) if c]
-
-    if rig_mode == "adv_official":
-        log("7/7 检测官方 AdvancedSkeleton 并自动拟合 FitSkeleton 与驱动绑定 (含大臂/头 Global 全局属性)...")
-        adv_main = build_official_adv_rig(
-            prefix, bone_name_to_node, root_grp, skel_grp,
-            extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp,
-        )
-        if adv_main:
-            res.rig_type = "Official AdvancedSkeleton"
-            res.rig_main = adv_main
+        # 4. Outfit Slots (Clothes On/Half + Accessories — per-item transaction isolation)
+        _timings["base_geo"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        log("4/7 导入服装槽位与穿/半脱状态网格...")
+        all_outfits = manifest.get("outfits", [])
+        if opts.selected_slots is not None:
+            selected_set = set(opts.selected_slots)
+            outfits_to_import = [o for o in all_outfits if int(o.get("slotIndex", -1)) in selected_set]
         else:
-            log("   官方 ADV 构建未完成，已自动回退内置绑定（详见 Script Editor [KK_Maya] 警告）...")
-            res.rig_main = build_adv_style_rig(
-                prefix, bone_name_to_node, root_grp, skel_grp,
-                extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp,
+            outfits_to_import = all_outfits
+
+        outfit_slot_groups: Dict[int, dict] = {}
+        for om in outfits_to_import:
+            slot_idx = int(om.get("slotIndex", 0))
+            slot_name = str(om.get("name", f"Slot_{slot_idx}"))
+            slot_grp = _mk_group(sanitize_maya_name(f"{prefix}_Outfit_{slot_idx:02d}_{slot_name}"), outfits_grp)
+            acc_states = om.get("accessoryStates")
+            if acc_states is None:
+                acc_states = ((manifest.get("accessoryStates") or {}).get("slots") or {}).get(str(slot_idx), [])
+            slot_entry = {
+                "root": slot_grp,
+                "clothes": {},
+                "acc_grp": None,
+                "acc_items": [],
+                "accessory_states": list(acc_states or []),
+            }
+
+            # Clothes per kind (On & Half)
+            clothes_dict = om.get("clothes") or {}
+            for kind_key, kdata in clothes_dict.items():
+                kind_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_GRP"), slot_grp)
+                try:
+                    on_grp = None
+                    half_grp = None
+
+                    on_parts = kdata.get("on") or []
+                    if on_parts:
+                        on_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_ON"), kind_grp)
+                        for p in on_parts:
+                            pid = str(p.get("id", p.get("name", "mesh")))
+                            part_meta_map[pid] = p
+                            mtr, _ = _import_single_part(
+                                p, base_dir, on_grp, sg_map, bone_id_to_node, prefix, eff_scale, part_id_to_bs, body_tr=body_tr
+                            )
+                            if mtr:
+                                _tag_part_v5_attrs(mtr, p)
+                                all_part_records.append((p, mtr))
+                                res.mesh_count += 1
+
+                    half_parts = kdata.get("half") or []
+                    if half_parts:
+                        half_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_{kind_key}_HALF"), kind_grp)
+                        for p in half_parts:
+                            pid = str(p.get("id", p.get("name", "mesh")))
+                            part_meta_map[pid] = p
+                            mtr, _ = _import_single_part(
+                                p, base_dir, half_grp, sg_map, bone_id_to_node, prefix, eff_scale, part_id_to_bs, body_tr=body_tr
+                            )
+                            if mtr:
+                                _tag_part_v5_attrs(mtr, p)
+                                all_part_records.append((p, mtr))
+                                res.mesh_count += 1
+
+                    slot_entry["clothes"][kind_key] = {
+                        "has_half": bool(kdata.get("hasHalf", False)) and half_grp is not None,
+                        "on_grp": on_grp,
+                        "half_grp": half_grp,
+                    }
+                except Exception as exc:
+                    if cmds.objExists(kind_grp):
+                        try:
+                            cmds.delete(kind_grp)
+                        except Exception:
+                            pass
+                    unified_ledger.append(make_imp_ledger_entry(
+                        "IMP_GARMENT_FALLBACK", f"s{slot_idx}_{kind_key}",
+                        f"服装部件导入异常已回滚：{exc}", "rollback_and_skip_garment",
+                        severity="warn", recoverable=True,
+                    ))
+
+            # Accessories (per-accessory transaction isolation)
+            acc_list = om.get("accessories") or []
+            if acc_list:
+                acc_grp = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_Accessories_GRP"), slot_grp)
+                slot_entry["acc_grp"] = acc_grp
+                for acc in acc_list:
+                    a_idx = int(acc.get("accIndex", 0))
+                    a_name = str(acc.get("name", f"Acc_{a_idx:02d}"))
+                    a_vis = bool(acc.get("defaultVisible", True))
+                    a_node = _mk_group(sanitize_maya_name(f"{prefix}_s{slot_idx}_Acc{a_idx:02d}_{a_name}"), acc_grp)
+                    try:
+                        a_src_slot = acc.get("sourceSlot") if isinstance(acc.get("sourceSlot"), dict) else {}
+                        a_sem_type = str(acc.get("semanticType") or a_src_slot.get("semanticType") or "accessory")
+                        a_is_hair = bool(acc.get("isHairLike", False) or a_src_slot.get("isHairLike", False))
+                        try:
+                            cmds.addAttr(a_node, longName="kkSemanticType", dataType="string", keyable=False)
+                            cmds.setAttr(f"{a_node}.kkSemanticType", a_sem_type, type="string")
+                            cmds.addAttr(a_node, longName="kkIsHairLike", attributeType="bool", defaultValue=a_is_hair, keyable=False)
+                        except Exception:
+                            pass
+                        if not a_vis:
+                            cmds.setAttr(f"{a_node}.visibility", 0)
+                        part_meshes: List[str] = []
+                        acc_bone_ids: List[int] = []
+                        for p in acc.get("parts") or []:
+                            pid = str(p.get("id", p.get("name", "mesh")))
+                            part_meta_map[pid] = p
+                            mtr, _ = _import_single_part(
+                                p, base_dir, a_node, sg_map, bone_id_to_node, prefix, eff_scale, part_id_to_bs,
+                                out_bone_ids=acc_bone_ids if p.get("isSkinned") else None,
+                            )
+                            if mtr:
+                                _tag_part_v5_attrs(mtr, p)
+                                all_part_records.append((p, mtr))
+                                res.mesh_count += 1
+                                part_meshes.append(mtr)
+                        slot_entry["acc_items"].append((a_idx, a_name, a_node, a_vis))
+                        acc_entry_info = {
+                            "acc_index": a_idx, "name": a_name, "grp": a_node,
+                            "part_meshes": part_meshes, "bone_ids": acc_bone_ids,
+                            "semantic_type": a_sem_type, "is_hair_like": a_is_hair,
+                            "has_hair_shader": bool(acc.get("hasHairShader", False)),
+                            "has_overlay_pair": bool(acc.get("hasOverlayPair", False)),
+                            "attach_slot": str(acc.get("attachSlotName") or a_src_slot.get("attachSlotName") or ""),
+                            "is_rigid": bool(acc.get("isRigid", False)),
+                            "hasDynamicBone": bool(acc.get("hasDynamicBone", False)),
+                            "source_slot": a_src_slot,
+                        }
+                        if "isDuplicateHair" in acc:
+                            acc_entry_info["is_duplicate_hair"] = bool(acc.get("isDuplicateHair", False))
+                        slot_entry.setdefault("accessories_info", []).append(acc_entry_info)
+                    except Exception as exc:
+                        if cmds.objExists(a_node):
+                            try:
+                                cmds.delete(a_node)
+                            except Exception:
+                                pass
+                        unified_ledger.append(make_imp_ledger_entry(
+                            "IMP_ACC_IMPORT_FALLBACK", a_name,
+                            f"饰品导入异常已回滚：{exc}", "rollback_and_skip_accessory",
+                            severity="warn", recoverable=True,
+                        ))
+
+            outfit_slot_groups[slot_idx] = slot_entry
+
+        try:
+            cmds.editDisplayLayerMembers(lyr_geo_outfits, [outfits_grp], noRecurse=False)
+        except Exception:
+            pass
+
+        # Sync Unity CullMode / doubleSided flags after all meshes have shadingEngines assigned
+        winding_flipped_meshes = _collect_winding_flipped_meshes(all_part_records)
+        res.extra["winding_flipped_meshes"] = winding_flipped_meshes
+        res.extra["shader_map"] = dict(shader_map)
+        try:
+            cull_fn = getattr(_materials, "apply_material_cull_flags", None)
+            if callable(cull_fn):
+                res.extra["cull_sync"] = cull_fn(
+                    prefix=prefix,
+                    shader_map=shader_map,
+                    winding_flipped_meshes=winding_flipped_meshes,
+                )
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_MAT_CULL_SYNC_WARN", prefix,
+                f"材质双面/剔除标记同步异常：{exc}", "keep_default_cull_flags",
+                severity="warn", recoverable=True,
+            ))
+
+        # Pre-rig dirty data sanitization (duplicate joints, negative scale, 0-weight / >4-influence repair)
+        try:
+            sanitize_skeleton_and_skin_weights(
+                root_grp,
+                skel_group=skel_grp,
+                geo_group=geo_grp,
+                max_influences=4,
+                out_ledger=unified_ledger,
+                space_and_scale=space_and_scale,
+                part_records=all_part_records,
+                bone_id_to_node=bone_id_to_node,
+                bone_name_to_node=bone_name_to_node,
             )
-            res.rig_type = "ADV-Style Built-in (fallback)"
-    elif rig_mode == "adv_style":
-        log("7/7 构建 ADV 风格全身动画绑定 (Main/RootX/IK-FK/Global大臂与头/脚部滚转/手指/视线)...")
-        res.rig_main = build_adv_style_rig(
-            prefix, bone_name_to_node, root_grp, skel_grp,
-            extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp,
-        )
-        res.rig_type = "ADV-Style Built-in"
-    elif rig_mode == "hik":
-        log("7/7 自动映射 Maya HumanIK (HIK) 骨骼并生成控制绑定...")
-        res.hik_character = build_humanik_rig(prefix, bone_name_to_node, create_control_rig=opts.hik_control_rig)
-        res.rig_type = "Maya HumanIK"
-    else:
-        log("7/7 保留原始蒙皮骨骼（未创建额外身体控制器）。")
-        res.rig_type = "Skeleton Only"
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_SAN_SKIPPED", prefix,
+                f"导入前消毒异常：{exc}", "skip_sanitization",
+                severity="warn", recoverable=True,
+            ))
 
-    # Refresh reparented controller full paths so callers always have valid DAG paths
-    if res.outfit_ctrl:
-        hits = cmds.ls(f"*|{res.outfit_ctrl.split('|')[-1]}", long=True) or []
-        if hits:
-            res.outfit_ctrl = hits[0]
-    if res.physics_ctrl:
-        hits = cmds.ls(f"*|{res.physics_ctrl.split('|')[-1]}", long=True) or []
-        if hits:
-            res.physics_ctrl = hits[0]
+        slot_index_to_selector = {int(om.get("slotIndex", i)): i for i, om in enumerate(outfits_to_import)}
 
-    # 8. Commercial Overhead Pinyin Master Controller (`*_Touding_Zongkong`) above Head
-    face_board_off = on_face_info.get("board_off") if isinstance(on_face_info.get("board_off"), str) else None
-    res.overhead_ctrl = build_overhead_master_controller(
-        prefix=prefix,
-        root_group=root_grp,
-        geo_group=geo_grp,
-        skel_group=skel_grp,
-        bone_name_to_node=bone_name_to_node,
-        rig_main=res.rig_main,
-        rig_type=res.rig_type,
-        outfit_ctrl=res.outfit_ctrl,
-        face_ctrl=res.face_ctrl,
-        face_board_off=face_board_off,
-        on_face_grp=res.on_face_grp,
-        intimate_ctrl=res.intimate_ctrl,
-        physics_ctrl=res.physics_ctrl,
-        geo_layers=[lyr_geo_body, lyr_geo_outfits],
-        jnt_layer=lyr_jnt_deform,
-        char_name=char_name,
-    )
-    try:
-        from .ctrl_face import proxy_material_expr_attrs, wire_fleshy_eyes
-        from .ctrl_master import build_proxy_cage_rig, wire_breathing_rig
-        wire_fleshy_eyes(prefix, bone_name_to_node, res.rig_main, res.rig_type, on_face_info)
-        proxy_material_expr_attrs(prefix, res.face_ctrl, res.intimate_ctrl)
-        wire_breathing_rig(prefix, bone_name_to_node, res.overhead_ctrl, res.rig_main)
-        build_proxy_cage_rig(prefix, bone_name_to_node, root_grp, geo_grp, res.overhead_ctrl)
-    except Exception as exc:
-        res.warnings.append(f"Micro-performance / Proxy rig warning: {exc}")
-
-    # Configure Viewport 2.0 for crisp anime textures & Depth Peeling transparency
-    setup_anime_viewport()
-
-    # Window 2 Arnold opacity flags (guarded: only when mtoa is already loaded)
-    try:
-        if cmds.pluginInfo("mtoa", q=True, loaded=True):
-            from .render_arnold import sync_arnold_opacity_flags
-            sync_arnold_opacity_flags(prefix=prefix)
-    except Exception as exc:
-        res.warnings.append(f"sync_arnold_opacity_flags warning: {exc}")
-
-    # Auto-detect high heels & ground feet cleanly at Y=0 (zero effect on flat shoes/barefoot)
-    try:
-        from .heel_fix import apply_high_heel_grounding, detect_heel_meta_from_scene, write_root_heel_state
-        slot_heel_meta = None
-        for o in manifest.get("outfits", []):
-            if int(o.get("slotIndex", -1)) in [int(s) for s in (opts.selected_slots or [0])]:
-                slot_heel_meta = o.get("heelMeta")
-                break
-        if getattr(opts, "auto_fix_high_heels", True):
-            h_res = apply_high_heel_grounding(
-                prefix, enable=True, heel_meta=slot_heel_meta, bone_name_to_node=bone_name_to_node
-            )
-            res.extra["heelMeta"] = h_res
-            if h_res.get("isHighHeel"):
-                log(f"   检测到高跟鞋 (坡角 {h_res.get('soleSlopeDeg', 0):.1f}°)，已自动校正着地: HeelPitch={h_res.get('heelPitchDeg', 0):+.1f}°, 抬升 {h_res.get('floorLiftCm', 0):+.2f}cm")
-        else:
-            h_meta = detect_heel_meta_from_scene(prefix, slot_heel_meta)
-            write_root_heel_state(prefix, h_meta, enabled=False)
-            res.extra["heelMeta"] = h_meta
-    except Exception as exc:
-        res.warnings.append(f"high_heel_fix warning: {exc}")
-
-    # Optional: apply exported current_pose.json if explicitly requested
-    if getattr(opts, "apply_current_pose", False) and manifest.get("currentPose"):
-        cur_pose_path = os.path.join(base_dir, str(manifest["currentPose"]).replace("/", os.sep))
-        if os.path.isfile(cur_pose_path):
+        # 5. Commercial Outfit Switcher, 3D Viewport Face GUI Board & Lower-Body Intimate/Nipple Driver
+        _timings["outfits_geo"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        log("5/7 构建商用服装穿脱控制器、3D 视口表情板与私处/防穿模驱动...")
+        if opts.build_outfit_ctrl and outfits_to_import:
             try:
-                from .pose_library import apply_pose_entry
-                apply_pose_entry(prefix, {"kind": "pose", "file": cur_pose_path}, scope="full", weight=1.0)
+                res.outfit_ctrl = build_outfit_controller(
+                    outfits_to_import, outfit_slot_groups, body_shaders, base_dir, root_grp, prefix,
+                    bone_name_to_node=bone_name_to_node,
+                )
             except Exception as exc:
-                res.warnings.append(f"apply_current_pose warning: {exc}")
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_OUTFIT_CTRL_FALLBACK", prefix,
+                    f"服装切换器构建异常：{exc}", "skip_outfit_ctrl",
+                    severity="warn", recoverable=True,
+                ))
+        try:
+            build_accessory_grabbable_controllers(
+                outfit_slot_groups,
+                bone_id_to_node,
+                bone_name_to_node,
+                root_grp,
+                prefix,
+                outfit_ctrl=res.outfit_ctrl,
+                slot_index_to_selector=slot_index_to_selector,
+                out_ledger=unified_ledger,
+                has_main_hair=manifest.get("hasMainHair"),
+            )
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_ACC_CTRL_FALLBACK", prefix,
+                f"饰品分级抓手构建异常：{exc}", "skip_acc_ctrls",
+                severity="warn", recoverable=True,
+            ))
 
-    # Frame character nicely in viewport
-    try:
-        cmds.select(root_grp, replace=True)
-        cmds.viewFit()
-        cmds.select(clear=True)
-    except Exception:
-        pass
+        try:
+            res.intimate_ctrl = build_intimate_and_nipple_driver(
+                bone_name_to_node,
+                root_grp,
+                prefix,
+                outfit_ctrl=res.outfit_ctrl,
+                part_id_to_bs=part_id_to_bs,
+            )
+            if getattr(opts, "build_internal_canal", True) and res.intimate_ctrl:
+                try:
+                    from .canal_builder import build_auto_internal_canal
+                    build_auto_internal_canal(
+                        bone_name_to_node=bone_name_to_node,
+                        body_shaders=body_shaders,
+                        geo_group=geo_grp,
+                        root_group=root_grp,
+                        prefix=prefix,
+                        intimate_ctrl=res.intimate_ctrl,
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_INTIMATE_CTRL_FALLBACK", prefix,
+                f"私处/乳头驱动构建异常：{exc}", "skip_intimate_ctrl",
+                severity="warn", recoverable=True,
+            ))
 
-    log(f"导入全部完成！骨骼: {res.bone_count}，网格: {res.mesh_count}，绑定: {res.rig_type}，根节点: {root_grp}")
-    return res
+        on_face_info: Dict[str, object] = {}
+        if opts.build_face_ctrl:
+            try:
+                expr_data = _load_json(os.path.join(base_dir, manifest.get("expressions", "expressions.json")))
+                head_jnt = bone_name_to_node.get("cf_j_head") or bone_name_to_node.get("cm_j_head")
+                try:
+                    res.face_ctrl, res.face_sliders = build_facial_controller(
+                        expr_data, part_id_to_bs, root_grp, prefix,
+                        head_joint=head_jnt, fx_meshes=fx_meshes, face_ctrl_layer=lyr_ctrl_face,
+                        bone_name_to_node=bone_name_to_node, geo_group=geo_grp, out_on_face=on_face_info,
+                        char_name=char_name,
+                        expression_summary=manifest.get("expressionSummary"),
+                        part_meta_map=part_meta_map,
+                        manifest=manifest,
+                    )
+                except TypeError:
+                    res.face_ctrl, res.face_sliders = build_facial_controller(
+                        expr_data, part_id_to_bs, root_grp, prefix,
+                        head_joint=head_jnt, fx_meshes=fx_meshes, face_ctrl_layer=lyr_ctrl_face,
+                        bone_name_to_node=bone_name_to_node, geo_group=geo_grp, out_on_face=on_face_info,
+                    )
+                res.on_face_grp = on_face_info.get("group") if isinstance(on_face_info.get("group"), str) else None
+                res.on_face_ctrls = on_face_info.get("ctrls") if isinstance(on_face_info.get("ctrls"), dict) else {}
+                for fe in (on_face_info.get("fallback_ledger") or []):
+                    if isinstance(fe, dict):
+                        unified_ledger.append(normalize_ledger_entry(fe, "expression"))
+            except Exception as exc:
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_FACE_CTRL_FALLBACK", prefix,
+                    f"表情控制器构建异常：{exc}", "skip_face_ctrl",
+                    severity="warn", recoverable=True,
+                ))
+
+        _timings["face_intimate"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        # 6. Commercial Secondary FK Chains (Hair/Clothes/Acc/Bust/Butt) + Optional Local-Toggle Physics (Clothes & Acc ONLY!)
+        do_sec_fk = opts.build_secondary_fk or opts.build_physics
+        if do_sec_fk:
+            do_dyn = opts.enable_clothes_acc_physics and (opts.physics_mode != "fk_only")
+            mode_desc = "商用 FK 链 + 服装/饰品局部可控无损物理层 (默认关闭)" if do_dyn else "纯商用 FK 控制链"
+            log(f"6/7 构建头发/飘带/裙摆/饰品次级控制 ({mode_desc})...")
+            phys_path = os.path.join(base_dir, manifest.get("physics", "physics.json"))
+            phys_data = _load_json(phys_path)
+            if not phys_data and manifest.get("physicsSummary"):
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_PHYS_FILE_MISSING", prefix,
+                    "未找到 physics.json 文件，次级链将按骨骼深度兜底", "depth_fallback_fk",
+                    severity="warn", recoverable=True,
+                ))
+            try:
+                res.physics_ctrl, res.fk_chains = build_secondary_and_physics_rig(
+                    phys_data,
+                    bone_id_to_node,
+                    root_grp,
+                    prefix,
+                    enable_clothes_acc_physics=do_dyn,
+                    scale=eff_scale,
+                    outfit_ctrl=res.outfit_ctrl,
+                    slot_index_to_selector=slot_index_to_selector,
+                    secondary_fk_layer=lyr_ctrl_fk,
+                    bone_name_to_node=bone_name_to_node,
+                    geo_group=geo_grp,
+                    out_ledger=unified_ledger,
+                )
+            except Exception as exc:
+                for cand_del in (f"{prefix}_Secondary_GRP", f"{prefix}_CTRL_Physics"):
+                    for node_del in cmds.ls(cand_del, f"*:{cand_del}", type="transform", long=True) or []:
+                        if cmds.objExists(node_del):
+                            try:
+                                cmds.delete(node_del)
+                            except Exception:
+                                pass
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_SECONDARY_RIG_FALLBACK", prefix,
+                    f"次级 FK 构建异常已回滚：{exc}", "rollback_secondary_keep_deform_joints",
+                    severity="warn", recoverable=True,
+                ))
+        else:
+            log("6/7 已跳过次级 FK / 物理构建。")
+
+        # 7. Character Animation Rig (ADV-Style / Official ADV / HumanIK / None)
+        _timings["secondary_fk"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        rig_mode = opts.rig_mode
+        if rig_mode == "none" and opts.build_hik:
+            rig_mode = "hik"
+
+        aux_ctrls = [c for c in (res.outfit_ctrl, res.face_ctrl, res.physics_ctrl, res.intimate_ctrl) if c]
+
+        _trunk_detail: Dict[str, float] = {}
+        try:
+            if rig_mode == "adv_official":
+                log("7/7 检测官方 AdvancedSkeleton 并自动拟合 FitSkeleton 与驱动绑定 (含大臂/头 Global 全局属性)...")
+                adv_main = build_official_adv_rig(
+                    prefix, bone_name_to_node, root_grp, skel_grp,
+                    extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp, out_ledger=unified_ledger,
+                )
+                if adv_main:
+                    res.rig_type = "Official AdvancedSkeleton"
+                    res.rig_main = adv_main
+                else:
+                    log("   官方 ADV 构建未完成，已自动回退内置绑定（详见 Script Editor [KK_Maya] 警告）...")
+                    res.rig_main = build_adv_style_rig(
+                        prefix, bone_name_to_node, root_grp, skel_grp,
+                        extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp, out_ledger=unified_ledger,
+                        out_timings=_trunk_detail,
+                    )
+                    res.rig_type = "ADV-Style Built-in (fallback)" if res.rig_main else "Skeleton Only (fallback)"
+            elif rig_mode == "adv_style":
+                log("7/7 构建 ADV 风格全身动画绑定 (Main/RootX/IK-FK/Global大臂与头/脚部滚转/手指/视线)...")
+                res.rig_main = build_adv_style_rig(
+                    prefix, bone_name_to_node, root_grp, skel_grp,
+                    extra_ctrls_to_parent=aux_ctrls, geo_group=geo_grp, out_ledger=unified_ledger,
+                    out_timings=_trunk_detail,
+                )
+                res.rig_type = "ADV-Style Built-in" if res.rig_main else "Skeleton Only (fallback)"
+            elif rig_mode == "hik":
+                log("7/7 自动映射 Maya HumanIK (HIK) 骨骼并生成控制绑定...")
+                res.hik_character = build_humanik_rig(
+                    prefix, bone_name_to_node, create_control_rig=opts.hik_control_rig, out_ledger=unified_ledger
+                )
+                res.rig_type = "Maya HumanIK" if res.hik_character else "Skeleton Only (fallback)"
+            else:
+                log("7/7 保留原始蒙皮骨骼（未创建额外身体控制器）。")
+                res.rig_type = "Skeleton Only"
+        except Exception as exc:
+            res.rig_main = None
+            res.hik_character = None
+            res.rig_type = "Skeleton Only (fallback)"
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_TRUNK_DEFORM_FALLBACK", prefix,
+                f"躯干绑定异常，降级保留可 K 帧变形骨：{exc}", "preserve_keyable_deform_joints",
+                severity="error", recoverable=True,
+            ))
+
+        if rig_mode != "none" and not res.rig_main and not res.hik_character:
+            try:
+                cmds.setAttr(f"{lyr_jnt_deform}.visibility", 1)
+            except Exception:
+                pass
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_TRUNK_DEFORM_FALLBACK", prefix,
+                "躯干控制器未生成，已保留干净可 K 帧变形骨并显示骨骼层", "preserve_keyable_deform_joints",
+                severity="warn", recoverable=True,
+            ))
+
+        # Refresh reparented controller full paths so callers always have valid DAG paths
+        if res.outfit_ctrl:
+            oc_short = res.outfit_ctrl.split("|")[-1].split(":")[-1]
+            hits = cmds.ls(res.outfit_ctrl, oc_short, f"*:{oc_short}", type="transform", long=True) or []
+            if hits:
+                res.outfit_ctrl = hits[0]
+        if res.physics_ctrl:
+            pc_short = res.physics_ctrl.split("|")[-1].split(":")[-1]
+            hits = cmds.ls(res.physics_ctrl, pc_short, f"*:{pc_short}", type="transform", long=True) or []
+            if hits:
+                res.physics_ctrl = hits[0]
+
+        # 8. Commercial Overhead Pinyin Master Controller (`*_Touding_Zongkong`) above Head
+        _timings["trunk_rig"] = round(_time.perf_counter() - _t0, 3)
+        _t0 = _time.perf_counter()
+        face_board_off = on_face_info.get("board_off") if isinstance(on_face_info.get("board_off"), str) else None
+        try:
+            res.overhead_ctrl = build_overhead_master_controller(
+                prefix=prefix,
+                root_group=root_grp,
+                geo_group=geo_grp,
+                skel_group=skel_grp,
+                bone_name_to_node=bone_name_to_node,
+                rig_main=res.rig_main,
+                rig_type=res.rig_type,
+                outfit_ctrl=res.outfit_ctrl,
+                face_ctrl=res.face_ctrl,
+                face_board_off=face_board_off,
+                on_face_grp=res.on_face_grp,
+                intimate_ctrl=res.intimate_ctrl,
+                physics_ctrl=res.physics_ctrl,
+                geo_layers=[lyr_geo_body, lyr_geo_outfits],
+                jnt_layer=lyr_jnt_deform,
+                char_name=char_name,
+            )
+        except Exception as exc:
+            unified_ledger.append(make_imp_ledger_entry(
+                "IMP_OVERHEAD_CTRL_FALLBACK", prefix,
+                f"头顶总控构建异常：{exc}", "skip_overhead_ctrl",
+                severity="warn", recoverable=True,
+            ))
+        try:
+            from .ctrl_face import proxy_material_expr_attrs, wire_fleshy_eyes
+            from .ctrl_master import build_proxy_cage_rig, wire_breathing_rig
+            wire_fleshy_eyes(prefix, bone_name_to_node, res.rig_main, res.rig_type, on_face_info)
+            proxy_material_expr_attrs(prefix, res.face_ctrl, res.intimate_ctrl)
+            wire_breathing_rig(prefix, bone_name_to_node, res.overhead_ctrl, res.rig_main)
+            build_proxy_cage_rig(prefix, bone_name_to_node, root_grp, geo_grp, res.overhead_ctrl)
+        except Exception as exc:
+            res.warnings.append(f"Micro-performance / Proxy rig warning: {exc}")
+
+        # Configure Viewport 2.0 for crisp anime textures & Depth Peeling transparency
+        setup_anime_viewport()
+
+        if getattr(opts, "build_vp2_outlines", False):
+            try:
+                out_fn = getattr(_materials, "build_vp2_toon_outlines", None)
+                if callable(out_fn):
+                    res.extra["vp2_outlines"] = out_fn(
+                        prefix,
+                        thickness=float(getattr(opts, "vp2_outline_thickness", 0.08)),
+                        winding_flipped_meshes=winding_flipped_meshes,
+                        shader_map=shader_map,
+                    )
+            except Exception as exc:
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_MAT_OUTLINE_WARN", prefix,
+                    f"VP2 描边构建异常：{exc}", "skip_vp2_outlines",
+                    severity="warn", recoverable=True,
+                ))
+
+        # Window 2 Arnold opacity flags (guarded: only when mtoa is already loaded)
+        try:
+            if cmds.pluginInfo("mtoa", q=True, loaded=True):
+                from .render_arnold import sync_arnold_opacity_flags
+                sync_arnold_opacity_flags(prefix=prefix)
+        except Exception as exc:
+            res.warnings.append(f"sync_arnold_opacity_flags warning: {exc}")
+
+        # Auto-detect high heels & ground feet cleanly at Y=0 (zero effect on flat shoes/barefoot)
+        try:
+            from .heel_fix import apply_high_heel_grounding, detect_heel_meta_from_scene, write_root_heel_state
+            heel_meta_by_slot: Dict[str, dict] = {}
+            for o in manifest.get("outfits", []):
+                if isinstance(o, dict) and isinstance(o.get("heelMeta"), dict):
+                    heel_meta_by_slot[str(int(o.get("slotIndex", 0)))] = o["heelMeta"]
+            if heel_meta_by_slot and cmds.objExists(root_grp):
+                try:
+                    if not cmds.attributeQuery("kkHeelMetaBySlot", node=root_grp, exists=True):
+                        cmds.addAttr(root_grp, longName="kkHeelMetaBySlot", dataType="string", keyable=False)
+                    cmds.setAttr(f"{root_grp}.kkHeelMetaBySlot", json.dumps(heel_meta_by_slot, ensure_ascii=False), type="string")
+                except Exception:
+                    pass
+            slot_heel_meta = None
+            for o in manifest.get("outfits", []):
+                if int(o.get("slotIndex", -1)) in [int(s) for s in (opts.selected_slots or [0])]:
+                    slot_heel_meta = o.get("heelMeta")
+                    break
+            if getattr(opts, "auto_fix_high_heels", True):
+                h_res = apply_high_heel_grounding(
+                    prefix, enable=True, heel_meta=slot_heel_meta, bone_name_to_node=bone_name_to_node
+                )
+                res.extra["heelMeta"] = h_res
+                if h_res.get("isHighHeel"):
+                    log(f"   检测到高跟鞋 (坡角 {h_res.get('soleSlopeDeg', 0):.1f}°)，已自动校正着地: HeelPitch={h_res.get('heelPitchDeg', 0):+.1f}°, 抬升 {h_res.get('floorLiftCm', 0):+.2f}cm")
+            else:
+                h_meta = detect_heel_meta_from_scene(prefix, slot_heel_meta)
+                write_root_heel_state(prefix, h_meta, enabled=False)
+                res.extra["heelMeta"] = h_meta
+        except Exception as exc:
+            res.warnings.append(f"high_heel_fix warning: {exc}")
+
+        # Optional: apply exported current_pose.json if explicitly requested
+        if getattr(opts, "apply_current_pose", False) and manifest.get("currentPose"):
+            cur_pose_path = os.path.join(base_dir, str(manifest["currentPose"]).replace("/", os.sep))
+            if os.path.isfile(cur_pose_path):
+                try:
+                    from .pose_library import apply_pose_entry
+                    apply_pose_entry(prefix, {"kind": "pose", "file": cur_pose_path}, scope="full", weight=1.0)
+                except Exception as exc:
+                    res.warnings.append(f"apply_current_pose warning: {exc}")
+
+        # Deduplicate unified 8-field fallback_ledger & persist on root_grp
+        dedup_ledger: List[dict] = []
+        seen_lkeys = set()
+        for entry in unified_ledger:
+            norm_e = normalize_ledger_entry(entry)
+            lk = (norm_e["stage"], norm_e["code"], norm_e["target"], norm_e["fallbackAction"], norm_e["message"])
+            if lk not in seen_lkeys:
+                seen_lkeys.add(lk)
+                dedup_ledger.append(norm_e)
+
+        _timings["overhead_post"] = round(_time.perf_counter() - _t0, 3)
+        _timings["total"] = round(_time.perf_counter() - _t_import_start, 3)
+        if _trunk_detail:
+            _timings["trunk_detail"] = _trunk_detail
+        res.extra["timings"] = _timings
+        res.extra["fallback_ledger"] = dedup_ledger
+        res.extra["namespace"] = active_ns
+        res.extra["schemaVersion"] = str(manifest.get("schemaVersion") or "")
+        try:
+            cmds.addAttr(root_grp, longName="kkFallbackLedger", dataType="string", keyable=False)
+            cmds.setAttr(f"{root_grp}.kkFallbackLedger", json.dumps(dedup_ledger, ensure_ascii=False), type="string")
+        except Exception:
+            pass
+
+        # Frame character nicely in viewport
+        try:
+            cmds.select(root_grp, replace=True)
+            cmds.viewFit()
+            cmds.select(clear=True)
+        except Exception:
+            pass
+
+        _t_summary = " ".join(
+            f"{k}={v:.2f}s" if isinstance(v, (int, float)) else f"{k}={v}"
+            for k, v in _timings.items()
+        )
+        log(f"分阶段耗时: {_t_summary}")
+        log(f"导入全部完成！骨骼: {res.bone_count}，网格: {res.mesh_count}，绑定: {res.rig_type}，台账: {len(dedup_ledger)} 条，根节点: {root_grp}")
+        return res
+    finally:
+        if _prev_em_mode and _prev_em_mode != "off":
+            try:
+                cmds.evaluationManager(mode=_prev_em_mode)
+            except Exception:
+                pass
+        if _prev_undo_state:
+            try:
+                cmds.undoInfo(stateWithoutFlush=True)
+            except Exception:
+                pass
+        if _gui_suspended:
+            try:
+                cmds.refresh(suspend=False)
+            except Exception:
+                pass
+        try:
+            cmds.namespace(set=":")
+        except Exception:
+            pass
 
 
 def _link_body_overlay_uvs(
@@ -1375,6 +1876,14 @@ def import_prop(
     res.char_name = display_name
     res.prefix = sanitize_maya_name(prefix or f"KK_Prop_{prop_name}")
 
+    space_and_scale = manifest.get("spaceAndScale") if isinstance(manifest.get("spaceAndScale"), dict) else {}
+    eff_scale = float(space_and_scale.get("unitScaleToMayaCm", scale) or scale) if scale == DEFAULT_SCALE else float(scale)
+    unified_ledger: List[dict] = [
+        normalize_ledger_entry(e, "exporter")
+        for e in (manifest.get("fallback_ledger") or [])
+        if isinstance(e, dict)
+    ]
+
     root = cmds.group(empty=True, name=f"{res.prefix}_GRP")
     geo_grp = cmds.group(empty=True, name=f"{res.prefix}_GEO", parent=root)
     cmds.setAttr(f"{geo_grp}.inheritsTransform", 0)
@@ -1390,7 +1899,9 @@ def import_prop(
     bone_name_to_node: Dict[str, str] = {}
     bone_id_to_role: Dict[int, str] = {}
     if skel_data.get("bones"):
-        bone_id_to_node, bone_name_to_node = _create_skeleton(skel_data, skel_grp, res.prefix, scale)
+        bone_id_to_node, bone_name_to_node = _create_skeleton(
+            skel_data, skel_grp, res.prefix, eff_scale, unit_scale=eff_scale, out_ledger=unified_ledger
+        )
         for b in skel_data.get("bones", []):
             try:
                 bone_id_to_role[int(b.get("id", 0))] = str(b.get("role", "")).lower()
@@ -1399,20 +1910,37 @@ def import_prop(
 
     mat_data = _load_json(os.path.join(base_dir, manifest.get("materials", "materials.json")))
     sg_map: Dict[int, str] = {}
+    shader_map: Dict[int, str] = {}
+    mat_ledger: List[dict] = []
     if mat_data.get("materials"):
-        sg_map, _ = build_materials(mat_data.get("materials", []), base_dir, res.prefix, shader_type=shader_type)
+        try:
+            sg_map, shader_map = build_materials(
+                mat_data.get("materials", []), base_dir, res.prefix, shader_type=shader_type,
+                out_fallback_ledger=mat_ledger,
+            )
+        except TypeError:
+            sg_map, shader_map = build_materials(mat_data.get("materials", []), base_dir, res.prefix, shader_type=shader_type)
+            get_fn = getattr(_materials, "get_last_fallback_ledger", None)
+            if callable(get_fn):
+                mat_ledger = list(get_fn() or [])
+    for me in mat_ledger:
+        if isinstance(me, dict):
+            unified_ledger.append(normalize_ledger_entry(me, "material"))
 
     physics_rel = manifest.get("physics", "physics.json")
     physics_data = _load_json(os.path.join(base_dir, physics_rel)) if physics_rel else {}
 
     part_id_to_bs: Dict[str, Tuple[str, Dict[str, str]]] = {}
     imported_parts: List[Tuple[str, str, bool]] = []
+    prop_part_records: List[Tuple[dict, str]] = []
     for part_meta in (manifest.get("parts") or manifest.get("baseParts") or []):
         mesh_tr, _ = _import_single_part(
             part_meta, base_dir, geo_grp, sg_map, bone_id_to_node,
-            res.prefix, scale, part_id_to_bs, bone_name_to_node=bone_name_to_node,
+            res.prefix, eff_scale, part_id_to_bs, bone_name_to_node=bone_name_to_node,
         )
         if mesh_tr:
+            _tag_part_v5_attrs(mesh_tr, part_meta)
+            prop_part_records.append((part_meta, mesh_tr))
             is_active = bool(part_meta.get("active", True))
             if not is_active:
                 try:
@@ -1421,6 +1949,32 @@ def import_prop(
                     pass
             imported_parts.append((mesh_tr, str(part_meta.get("name", mesh_tr.split("|")[-1])), is_active))
             res.mesh_count += 1
+
+    winding_flipped_meshes = _collect_winding_flipped_meshes(prop_part_records)
+    cull_sync_res: dict = {}
+    try:
+        cull_fn = getattr(_materials, "apply_material_cull_flags", None)
+        if callable(cull_fn):
+            cull_sync_res = cull_fn(
+                prefix=res.prefix,
+                shader_map=shader_map,
+                winding_flipped_meshes=winding_flipped_meshes,
+            )
+    except Exception as exc:
+        unified_ledger.append(make_imp_ledger_entry(
+            "IMP_MAT_CULL_SYNC_WARN", res.prefix,
+            f"道具材质双面/剔除标记同步异常：{exc}", "keep_default_cull_flags",
+            severity="warn", recoverable=True,
+        ))
+
+    try:
+        sanitize_skeleton_and_skin_weights(
+            root, skel_group=skel_grp, geo_group=geo_grp, max_influences=4,
+            out_ledger=unified_ledger, space_and_scale=space_and_scale,
+            part_records=prop_part_records, bone_id_to_node=bone_id_to_node, bone_name_to_node=bone_name_to_node,
+        )
+    except Exception:
+        pass
 
     bs_nodes = [v[0] for v in part_id_to_bs.values() if v and v[0]]
     all_joints = list(bone_name_to_node.values())
@@ -1433,9 +1987,8 @@ def import_prop(
     else:
         joint_nodes = all_joints
 
-    from .rig_prop import build_universal_prop_rig
-    prop_rig = build_universal_prop_rig(
-        joint_nodes, bs_nodes, res.prefix, rig_grp, ctrl_scale=1.0, geo_group=geo_grp
+    prop_rig = build_tiered_prop_rig(
+        joint_nodes, bs_nodes, res.prefix, rig_grp, ctrl_scale=1.0, geo_group=geo_grp, out_ledger=unified_ledger
     )
 
     wt = manifest.get("studioWorldTransform")
@@ -1503,13 +2056,22 @@ def import_prop(
         res.warnings.append(f"sync_arnold_opacity_flags warning: {exc}")
     res.bone_count = len(all_joints)
     res.blendshape_meshes = len(bs_nodes)
-    res.rig_type = "Universal Prop Rig"
+    res.rig_type = f"Tiered Prop Rig ({prop_rig.get('tier', 'rigid_0_1')})"
     res.rig_main = master_ctrl
     res.extra = {
         "prop_rig": prop_rig,
         "attachment_meta": attach_meta,
         "physics_data": physics_data,
         "prop_parts": imported_parts,
+        "fallback_ledger": unified_ledger,
+        "winding_flipped_meshes": winding_flipped_meshes,
+        "shader_map": dict(shader_map),
+        "cull_sync": cull_sync_res,
     }
+    try:
+        cmds.addAttr(root, longName="kkFallbackLedger", dataType="string", keyable=False)
+        cmds.setAttr(f"{root}.kkFallbackLedger", json.dumps(unified_ledger, ensure_ascii=False), type="string")
+    except Exception:
+        pass
     _log(f"Prop imported & auto-rigged: {root} (bones={res.bone_count}, rigJoints={len(joint_nodes)}, meshes={res.mesh_count})")
     return res

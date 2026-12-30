@@ -74,6 +74,28 @@ ARNOLD_PRESETS: Dict[str, dict] = {
         "optix": True,
         "gpu_max_tex": 2048,
     },
+    "toon_gpu_contour": {
+        "label": "GPU RTX 4060 Toon + Contour (1080p, Arnold 7.5.4)",
+        "device": 1,
+        "width": 1920,
+        "height": 1080,
+        "aa": 3,
+        "adaptive": 1,
+        "aa_max": 5,
+        "adaptive_threshold": 0.03,
+        "gi_diffuse": 1,
+        "gi_specular": 1,
+        "gi_transmission": 0,
+        "gi_sss": 0,
+        "diff_depth": 1,
+        "spec_depth": 1,
+        "trans_depth": 6,
+        "auto_trans_depth": 12,
+        "filter": "contour",
+        "filter_width": 1.4,
+        "optix": False,
+        "gpu_max_tex": 2048,
+    },
     "toon_final": {
         "label": "CPU Final Contour (1080p, balanced GI)",
         "device": 0,
@@ -497,20 +519,77 @@ def resolve_render_profile(prefix: Optional[str] = None, explicit_path: Optional
     return {}, ""
 
 
+def _collect_owned_nodes() -> List[str]:
+    """Query plugin-owned render preset nodes directly by attribute (avoids full DAG scans)."""
+    return cmds.ls(f"*.{_OWNED_ATTR}", objectsOnly=True, long=True) or []
+
+
+def _collect_root_shaders(root_name: str) -> set:
+    """Return `standardSurface` shaders assigned to any mesh beneath `root_name`."""
+    found = set()
+    if not root_name or not cmds.objExists(root_name):
+        return found
+    meshes = cmds.listRelatives(root_name, allDescendents=True, type="mesh", fullPath=True) or []
+    sgs = set()
+    for shp in meshes:
+        for sg in cmds.listConnections(shp, type="shadingEngine") or []:
+            sgs.add(sg)
+    for sg in sgs:
+        for shd in cmds.listConnections(f"{sg}.surfaceShader", s=True, d=False) or []:
+            if cmds.nodeType(shd) == "standardSurface":
+                found.add(shd)
+    return found
+
+
+def _shader_name_matches_prefix(node: str, clean_pref: str, target_shaders: set) -> bool:
+    short = node.split("|")[-1]
+    for shd in target_shaders:
+        shd_short = shd.split("|")[-1]
+        if short == shd_short or short.startswith(f"{shd_short}_"):
+            return True
+    # Guard against `CharA` matching `CharA_2_002_*` duplicate imports.
+    return bool(short.startswith(f"{clean_pref}_") and re.match(rf"^{re.escape(clean_pref)}_(?!\d+_\d{{3}}_)", short))
+
+
+def _has_other_active_arnold_chars(clean_pref: str, owned_nodes: List[str], target_set: set) -> bool:
+    """Return True if any character other than `clean_pref` still has active `aiToon` nodes."""
+    candidates = set()
+    for n in owned_nodes:
+        if cmds.objExists(n) and cmds.nodeType(n) == "aiToon":
+            candidates.add(n)
+    for n in cmds.ls(type="aiToon") or []:
+        if cmds.objExists(n):
+            candidates.add(n)
+    for tn in candidates:
+        if not _shader_name_matches_prefix(tn, clean_pref, target_set):
+            return True
+    return False
+
+
 def cleanup_render_preset_nodes(
     prefix: Optional[str] = None,
     delete_lights: bool = True,
     delete_imagers: bool = True,
     delete_shaders: bool = True,
 ) -> dict:
-    """Remove all plugin-owned render preset lights, imagers, and aiToon nodes with zero user-node loss."""
+    """Remove plugin-owned render preset lights, imagers, and aiToon nodes with strict prefix isolation.
+
+    When `prefix` is specified and another character in the scene still holds active `aiToon`
+    nodes, the shared preset light rig and Bloom imager are preserved automatically.
+    """
     _pause_arnold_ipr_safe()
     clean_pref = _clean_prefix(prefix)
     del_lights = 0
     del_imagers = 0
     del_shaders = 0
+    owned_nodes = _collect_owned_nodes()
+    target_shds = _find_character_shaders(clean_pref) if (delete_shaders or clean_pref) else []
+    target_set = set(target_shds)
+    preserve_shared = bool(clean_pref) and (delete_lights or delete_imagers) and _has_other_active_arnold_chars(clean_pref, owned_nodes, target_set)
+    eff_del_lights = bool(delete_lights) and not preserve_shared
+    eff_del_imagers = bool(delete_imagers) and not preserve_shared
 
-    if delete_lights:
+    if eff_del_lights:
         if cmds.objExists(_RENDER_PRESET_RIG_GRP):
             try:
                 cmds.delete(_RENDER_PRESET_RIG_GRP)
@@ -532,15 +611,15 @@ def cleanup_render_preset_nodes(
                     del_lights += 1
                 except Exception:
                     pass
-        for n in cmds.ls(dag=True, long=True) or []:
-            if cmds.objExists(n) and cmds.attributeQuery(_OWNED_ATTR, node=n, exists=True):
+        for n in owned_nodes:
+            if cmds.objExists(n) and cmds.objectType(n, isAType="dagNode"):
                 try:
                     cmds.delete(n)
                     del_lights += 1
                 except Exception:
                     pass
 
-    if delete_imagers:
+    if eff_del_imagers:
         opts = "defaultArnoldRenderOptions"
         if cmds.objExists(opts) and cmds.attributeQuery("imagers", node=opts, exists=True):
             for mi in cmds.getAttr(f"{opts}.imagers", multiIndices=True) or []:
@@ -552,15 +631,14 @@ def cleanup_render_preset_nodes(
                             cmds.disconnectAttr(src, plug)
                         except Exception:
                             pass
-        for iname in (_BLOOM_IMAGER_NAME,):
-            if cmds.objExists(iname):
-                try:
-                    cmds.delete(iname)
-                    del_imagers += 1
-                except Exception:
-                    pass
-        for n in cmds.ls(type="aiImagerLensEffects") or []:
-            if cmds.objExists(n) and cmds.attributeQuery(_OWNED_ATTR, node=n, exists=True):
+        if cmds.objExists(_BLOOM_IMAGER_NAME):
+            try:
+                cmds.delete(_BLOOM_IMAGER_NAME)
+                del_imagers += 1
+            except Exception:
+                pass
+        for n in owned_nodes:
+            if cmds.objExists(n) and cmds.nodeType(n) == "aiImagerLensEffects":
                 try:
                     cmds.delete(n)
                     del_imagers += 1
@@ -568,7 +646,7 @@ def cleanup_render_preset_nodes(
                     pass
 
     if delete_shaders:
-        for shd in _find_character_shaders(clean_pref):
+        for shd in target_shds:
             sgs = cmds.listConnections(f"{shd}.outColor", s=False, d=True, type="shadingEngine") or []
             for sg in sgs:
                 if cmds.attributeQuery("aiSurfaceShader", node=sg, exists=True):
@@ -584,23 +662,37 @@ def cleanup_render_preset_nodes(
                         del_shaders += 1
                     except Exception:
                         pass
-        for ntype in ("aiToon", "aiStandardSurface", "ramp"):
-            for n in cmds.ls(type=ntype) or []:
-                if cmds.objExists(n) and cmds.attributeQuery(_OWNED_ATTR, node=n, exists=True):
-                    try:
-                        cmds.delete(n)
-                        del_shaders += 1
-                    except Exception:
-                        pass
-        for shp in cmds.ls(type="mesh", long=True) or []:
-            if cmds.attributeQuery(_FACE_SHADOW_ATTR, node=shp, exists=True):
-                _set_attr_safe(shp, "aiSelfShadows", 1)
-                try:
-                    cmds.deleteAttr(f"{shp}.{_FACE_SHADOW_ATTR}")
-                except Exception:
-                    pass
+        shader_cleanup_types = ("aiToon", "aiStandardSurface", "ramp", "samplerInfo", "setRange", "file", "multiplyDivide")
+        for n in owned_nodes:
+            if not cmds.objExists(n) or cmds.objectType(n, isAType="dagNode"):
+                continue
+            if cmds.nodeType(n) not in shader_cleanup_types:
+                continue
+            if clean_pref and not _shader_name_matches_prefix(n, clean_pref, target_set):
+                continue
+            try:
+                cmds.delete(n)
+                del_shaders += 1
+            except Exception:
+                pass
+        root_tag = f"|{clean_pref}_ROOT|" if clean_pref else ""
+        for shp in cmds.ls(f"*.{_FACE_SHADOW_ATTR}", objectsOnly=True, long=True) or []:
+            if not cmds.objExists(shp) or cmds.nodeType(shp) != "mesh":
+                continue
+            if root_tag and root_tag not in shp:
+                continue
+            _set_attr_safe(shp, "aiSelfShadows", 1)
+            try:
+                cmds.deleteAttr(f"{shp}.{_FACE_SHADOW_ATTR}")
+            except Exception:
+                pass
 
-    return {"deleted_lights": del_lights, "deleted_imagers": del_imagers, "deleted_shaders": del_shaders}
+    return {
+        "deleted_lights": del_lights,
+        "deleted_imagers": del_imagers,
+        "deleted_shaders": del_shaders,
+        "preserved_shared_rig": preserve_shared,
+    }
 
 
 def create_mihoyo_anime_light_rig(prefix: str = "KK_Mihoyo") -> str:
@@ -756,9 +848,17 @@ def create_sss_studio_light_rig(prefix: str = "KK_SSS") -> str:
 
 def _find_character_shaders(prefix: Optional[str] = None) -> List[str]:
     all_shds = cmds.ls(type="standardSurface") or []
-    if prefix:
-        return [s for s in all_shds if s.startswith(f"{prefix}_")]
-    return all_shds
+    clean_pref = _clean_prefix(prefix)
+    if not clean_pref:
+        return all_shds
+    root_name = f"{clean_pref}_ROOT"
+    if cmds.objExists(root_name):
+        assigned = _collect_root_shaders(root_name)
+        if assigned:
+            return sorted(assigned)
+    # Guard against `CharA` matching `CharA_2_002_*` duplicate imports.
+    pat = re.compile(rf"^{re.escape(clean_pref)}_(?!\d+_\d{{3}}_)")
+    return [s for s in all_shds if s.startswith(f"{clean_pref}_") and pat.match(s)]
 
 
 def _get_opacity_source_plug(shd: str) -> Optional[str]:
@@ -1563,3 +1663,146 @@ def apply_render_style_preset(
     rig_grp = create_sss_studio_light_rig(prefix=clean_pref or "KK_SSS")
     cnt = switch_character_render_style("sss", prefix=clean_pref)
     return {"style": "sss", "rig": rig_grp, "shaders_updated": cnt, "cleaned": cleaned, "profile_source": "", "arnold": cfg}
+
+
+_VP2_SNAPSHOT_ATTRS = (
+    "transparencyAlgorithm",
+    "transparencyQuality",
+    "floatingPointRTEnable",
+    "ssaoEnable",
+    "ssaoAmount",
+    "ssaoRadius",
+    "ssaoFilterRadius",
+    "ssaoSamples",
+    "multiSampleEnable",
+    "multiSampleCount",
+    "lineAAEnable",
+    "transparentShadow",
+)
+
+
+def _snapshot_vp2_state() -> dict:
+    """Capture current `hardwareRenderingGlobals` and `modelPanel` display settings."""
+    hw = "hardwareRenderingGlobals"
+    hw_state: Dict[str, object] = {}
+    if cmds.objExists(hw):
+        for attr in _VP2_SNAPSHOT_ATTRS:
+            if cmds.attributeQuery(attr, node=hw, exists=True):
+                try:
+                    hw_state[attr] = cmds.getAttr(f"{hw}.{attr}")
+                except Exception:
+                    pass
+    panel_state: Dict[str, dict] = {}
+    for panel in cmds.getPanel(type="modelPanel") or []:
+        try:
+            panel_state[panel] = {
+                "displayAppearance": cmds.modelEditor(panel, query=True, displayAppearance=True),
+                "displayTextures": bool(cmds.modelEditor(panel, query=True, displayTextures=True)),
+                "displayLights": cmds.modelEditor(panel, query=True, displayLights=True),
+                "shadows": bool(cmds.modelEditor(panel, query=True, shadows=True)),
+            }
+        except Exception:
+            pass
+    return {"hw": hw_state, "panels": panel_state}
+
+
+def restore_vp2_state(prev_state: dict) -> bool:
+    """Restore Viewport 2.0 globals and `modelPanel` settings from `configure_vp2_hq_playblast()['prev_state']`."""
+    if not isinstance(prev_state, dict) or not prev_state:
+        return False
+    hw = "hardwareRenderingGlobals"
+    hw_state = prev_state.get("hw") or {}
+    panel_state = prev_state.get("panels") or {}
+    restored = 0
+    failed = 0
+
+    if cmds.objExists(hw) and isinstance(hw_state, dict):
+        for attr, val in hw_state.items():
+            if _set_attr_safe(hw, attr, val):
+                restored += 1
+            else:
+                failed += 1
+
+    active_panels = set(cmds.getPanel(type="modelPanel") or [])
+    if isinstance(panel_state, dict):
+        for panel, pcfg in panel_state.items():
+            if panel not in active_panels or not isinstance(pcfg, dict):
+                continue
+            try:
+                kwargs = {k: pcfg[k] for k in ("displayAppearance", "displayTextures", "displayLights", "shadows") if k in pcfg}
+                if kwargs:
+                    cmds.modelEditor(panel, edit=True, **kwargs)
+                    restored += 1
+            except Exception:
+                failed += 1
+
+    return restored > 0 and failed == 0
+
+
+def configure_vp2_hq_playblast(
+    enable_ao: bool = True,
+    enable_aa: bool = True,
+    enable_shadows: bool = True,
+    aa_samples: int = 8,
+    transparency_quality: float = 1.0,
+) -> dict:
+    """Switch Maya Viewport 2.0 into crisp HD hardware playblast state.
+
+    Captures pre-change globals and `modelPanel` settings in `"prev_state"` so callers
+    can pass it straight back to `restore_vp2_state(prev_state)` after playblasting.
+    """
+    prev_state = _snapshot_vp2_state()
+    applied_attrs: Dict[str, object] = {}
+    hw = "hardwareRenderingGlobals"
+    valid_aa = (1, 2, 4, 8, 16)
+    clamped_aa = min(valid_aa, key=lambda s: abs(s - int(aa_samples))) if enable_aa else 1
+    clamped_tq = max(0.0, min(1.0, float(transparency_quality)))
+    if cmds.objExists(hw):
+        settings = [
+            ("transparencyAlgorithm", 3),  # Depth Peeling
+            ("transparencyQuality", clamped_tq),
+            ("floatingPointRTEnable", True),
+            ("ssaoEnable", bool(enable_ao)),
+            ("multiSampleEnable", bool(enable_aa)),
+            ("lineAAEnable", bool(enable_aa)),
+            ("transparentShadow", bool(enable_shadows)),
+        ]
+        if enable_ao:
+            settings.extend([
+                ("ssaoAmount", 0.65),
+                ("ssaoRadius", 16),
+                ("ssaoFilterRadius", 16),
+                ("ssaoSamples", 16),
+            ])
+        if enable_aa:
+            settings.append(("multiSampleCount", clamped_aa))
+        for attr, val in settings:
+            if _set_attr_safe(hw, attr, val):
+                applied_attrs[attr] = val
+
+    panels_updated = 0
+    for panel in cmds.getPanel(type="modelPanel") or []:
+        try:
+            cmds.modelEditor(
+                panel,
+                edit=True,
+                displayAppearance="smoothShaded",
+                displayTextures=True,
+                displayLights="all",
+                shadows=bool(enable_shadows),
+            )
+            panels_updated += 1
+        except Exception:
+            pass
+
+    return {
+        "ao": bool(enable_ao),
+        "aa": bool(enable_aa),
+        "aa_samples": clamped_aa,
+        "transparency_quality": clamped_tq,
+        "shadows": bool(enable_shadows),
+        "transparency": "depth_peeling",
+        "panels_updated": panels_updated,
+        "applied_attrs": applied_attrs,
+        "prev_state": prev_state,
+    }

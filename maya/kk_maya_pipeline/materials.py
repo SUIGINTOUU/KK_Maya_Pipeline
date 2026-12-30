@@ -188,12 +188,16 @@ def sanitize_maya_name(name: str, fallback: str = "node") -> str:
     return clean
 
 
-def setup_anime_viewport(transparency_algo: int = 3) -> None:
+def setup_anime_viewport(transparency_algo: int = 3, transparency_quality: float = 1.0) -> None:
     """Configure Maya Viewport 2.0 for crisp anime rendering (Depth Peeling + Textured)."""
     try:
         if cmds.objExists("hardwareRenderingGlobals"):
             cmds.setAttr("hardwareRenderingGlobals.transparencyAlgorithm", int(transparency_algo))
+            if cmds.attributeQuery("transparencyQuality", node="hardwareRenderingGlobals", exists=True):
+                cmds.setAttr("hardwareRenderingGlobals.transparencyQuality", max(0.0, min(1.0, float(transparency_quality))))
             cmds.setAttr("hardwareRenderingGlobals.multiSampleEnable", 1)
+            if cmds.attributeQuery("lineAAEnable", node="hardwareRenderingGlobals", exists=True):
+                cmds.setAttr("hardwareRenderingGlobals.lineAAEnable", 1)
     except Exception:
         pass
     try:
@@ -201,6 +205,372 @@ def setup_anime_viewport(transparency_algo: int = 3) -> None:
             cmds.modelEditor(panel, edit=True, displayAppearance="smoothShaded", displayTextures=True)
     except Exception:
         pass
+
+
+EYE_OVERLAY_ROLES: Tuple[str, ...] = ("kage", "eyeline", "eyelash", "mayuge", "namida")
+
+EYE_OVERLAY_SORT_CONTRACT: Dict[str, Dict[str, object]] = {
+    "sirome": {"sort_order": 10, "alpha_mode": "opaque", "filter_type": 3, "filter_size": 1.0, "casts_shadows": True, "receive_shadows": False, "outline_exclude": True},
+    "hitomi": {"sort_order": 20, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "kage": {"sort_order": 30, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "noseline": {"sort_order": 35, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "eyeline": {"sort_order": 40, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "eyelash": {"sort_order": 50, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "mayuge": {"sort_order": 60, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "gageye": {"sort_order": 65, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "namida": {"sort_order": 70, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+}
+
+_KNOWN_STANDARD_SHADER_PREFIXES: Tuple[str, ...] = (
+    "shader forge/",
+    "xukmi/",
+    "kkuts",
+    "koikatsu",
+    "standard",
+    "unlit",
+    "unity",
+    "universal render pipeline/",
+    "urp/",
+    "sprites/",
+)
+
+_BAKED_TEX_SLOTS: Tuple[str, ...] = (
+    "_BakedMainTex",
+    "_VP2MainTex",
+    "_BakedAlbedo",
+    "bakedMainTex",
+    "vp2MainTex",
+    "bakedAlbedo",
+    "_CompositeTex",
+)
+
+_LAST_FALLBACK_LEDGER: List[dict] = []
+
+
+def get_eye_overlay_sort_contract() -> Dict[str, Dict[str, object]]:
+    """Return a copy of the eye-overlay back-to-front sorting & shadow contract."""
+    return {k: dict(v) for k, v in EYE_OVERLAY_SORT_CONTRACT.items()}
+
+
+def get_last_fallback_ledger() -> List[dict]:
+    """Return a copy of the fallback ledger recorded by the latest `build_materials` call."""
+    out: List[dict] = []
+    for item in _LAST_FALLBACK_LEDGER:
+        cp = dict(item)
+        if isinstance(cp.get("detail"), dict):
+            cp["detail"] = dict(cp["detail"])
+        out.append(cp)
+    return out
+
+
+_VALID_ALPHA_MODES: Tuple[str, ...] = ("opaque", "cutout_soft", "mask", "blend")
+
+_FALLBACK_CODE_SPECS: Dict[str, Tuple[str, str, str]] = {
+    "nonstandard_shader": ("MAT_NONSTANDARD_SHADER", "warn", "非标 Mod Shader，已自动回退为主贴图与透明通道基础显示"),
+    "missing_texture_file": ("MAT_MISSING_TEXTURE_FILE", "warn", "清单声明的贴图文件在磁盘上缺失"),
+    "missing_maintex": ("MAT_MISSING_MAINTEX", "info", "材质缺少主贴图（_MainTex）"),
+    "corrupt_texture": ("MAT_CORRUPT_TEXTURE", "warn", "贴图文件损坏或无法解码"),
+    "missing_alpha_channel": ("MAT_MISSING_ALPHA", "warn", "期望透明但贴图不含有效 Alpha 通道"),
+    "invalid_textures_slot": ("MAT_INVALID_SLOT_TYPE", "warn", "材质 textures 槽位字段类型异常"),
+    "build_exception": ("MAT_BUILD_EXCEPTION", "error", "单材质构建异常，已启用隔离兜底材质防止中断导入"),
+}
+
+
+def _resolve_alpha_mask_slot(textures: dict, base_dir: str, is_body_skin: bool) -> Tuple[str, str]:
+    if is_body_skin or not isinstance(textures, dict):
+        return "", ""
+    for slot in ("_AlphaMask", "_AlphaTex"):
+        rel = textures.get(slot, "")
+        if isinstance(rel, str) and rel:
+            full = os.path.join(base_dir, rel.replace("/", os.sep))
+            if os.path.isfile(full):
+                return slot, full
+    return "", ""
+
+
+def _inspect_tex_alpha_meta(mat: dict, slot: str) -> Tuple[Optional[bool], str]:
+    """Return `(has_non_opaque_alpha_or_None, alpha_channel)` from v5.0.0 `texMeta` / `alphaTextureSlots`."""
+    if not slot:
+        return None, "none"
+    tex_meta = mat.get("texMeta")
+    slot_meta = tex_meta.get(slot) if isinstance(tex_meta, dict) else None
+
+    channel = ""
+    if isinstance(slot_meta, dict):
+        ac = str(slot_meta.get("alphaChannel") or "").strip()
+        if ac in ("R", "A", "none"):
+            channel = ac
+        elif str(slot_meta.get("channelPacking") or "").strip() == "R_mask":
+            channel = "R"
+    if not channel:
+        channel = "R" if slot in ("_AlphaMask", "_AlphaTex") else "A"
+
+    if isinstance(slot_meta, dict):
+        if isinstance(slot_meta.get("hasNonOpaqueAlpha"), bool):
+            return bool(slot_meta["hasNonOpaqueAlpha"]), channel
+        if channel == "none":
+            return False, "none"
+        if channel == "R" and slot_meta.get("minMaskR") is not None:
+            return int(slot_meta["minMaskR"]) < 254, "R"
+        if channel == "A":
+            if slot_meta.get("hasAlphaChannel") is False:
+                return False, "A"
+            if slot_meta.get("minAlpha") is not None:
+                return int(slot_meta["minAlpha"]) < 254, "A"
+
+    alpha_slots = mat.get("alphaTextureSlots")
+    if isinstance(alpha_slots, list):
+        return (slot in alpha_slots), channel
+    return None, channel
+
+
+def _resolve_cutoff_ref(mat: dict, kk_props: dict) -> float:
+    atr = _safe_float(mat.get("alphaTestRef", -1.0), -1.0)
+    if atr > 0.0:
+        return atr
+    cut = _safe_float(mat.get("cutoff", -1.0), -1.0)
+    if cut > 0.0:
+        return cut
+    kk_cut = _safe_float(kk_props.get("_Cutoff", -1.0), -1.0)
+    return kk_cut if kk_cut > 0.0 else 0.5
+
+
+def _file_alpha_plug(fnode: str, channel: str) -> str:
+    return f"{fnode}.outColorR" if channel == "R" else f"{fnode}.outAlpha"
+
+
+def _is_zero_byte_file(full_path: str) -> bool:
+    try:
+        return bool(full_path) and os.path.isfile(full_path) and os.path.getsize(full_path) == 0
+    except Exception:
+        return False
+
+
+def _strip_instance_suffix(name: str) -> str:
+    return re.sub(r"(?:\s*\(instance\))+", "", str(name or ""), flags=re.I).strip(" _")
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except Exception:
+        return float(default)
+
+
+def _safe_rgba(val: object, default: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)) -> List[float]:
+    if isinstance(val, (list, tuple)) and len(val) >= 3:
+        try:
+            r = float(val[0])
+            g = float(val[1])
+            b = float(val[2])
+            a = float(val[3]) if len(val) >= 4 else float(default[3])
+            return [r, g, b, a]
+        except Exception:
+            pass
+    return [float(default[0]), float(default[1]), float(default[2]), float(default[3])]
+
+
+def _shader_matches_prefix(node_name: str, prefix: Optional[str]) -> bool:
+    if not prefix:
+        return True
+    if prefix.endswith(":"):
+        return node_name.startswith(prefix)
+    if ":" in prefix:
+        return node_name.startswith(f"{prefix}_") or node_name.startswith(f"{prefix}:")
+    if not node_name.startswith(f"{prefix}_"):
+        return False
+    return not bool(re.match(rf"^{re.escape(prefix)}_\d+_\d{{3}}_", node_name))
+
+
+def _classify_eye_overlay_role(raw_name: str, shader_str: str, mat: dict) -> str:
+    explicit = str(mat.get("overlayRole") or "").strip().lower()
+    if explicit in EYE_OVERLAY_SORT_CONTRACT:
+        return explicit
+    clean = _strip_instance_suffix(raw_name).lower()
+    if "sirome" in clean:
+        return "sirome"
+    if ("toon_eye_lod" in shader_str) or ("kkutseye" in shader_str) or ("hitomi" in clean):
+        return "hitomi"
+    if re.search(r"(eyeline_kage|eye_kage|face_kage|(?:^|_)cf_m_kage|(?:^|_)cm_m_kage|(?:^|_)kage(?:_\d+)?$)", clean):
+        return "kage"
+    if ("namida" in clean) or bool(re.search(r"(?:^|_)tears?(?:_\d+)?$", clean)):
+        return "namida"
+    if ("eyelash" in clean) or bool(re.search(r"(?:^|_)lash(?:es)?(?:_\d+)?$", clean)):
+        return "eyelash"
+    if "eyeline" in clean:
+        return "eyeline"
+    if ("mayuge" in clean) or bool(re.search(r"(?:^|_)(?:eye)?brows?(?:_\d+)?$", clean)):
+        return "mayuge"
+    if "gageye" in clean:
+        return "gageye"
+    if ("toon_nose" in shader_str) or ("noseline" in clean):
+        return "noseline"
+    return ""
+
+
+def _is_known_standard_shader(shader_str: str) -> bool:
+    s = (shader_str or "").strip().lower()
+    return any(s.startswith(pfx) for pfx in _KNOWN_STANDARD_SHADER_PREFIXES)
+
+
+def _resolve_baked_texture(mat: dict, base_dir: str) -> Tuple[str, str]:
+    textures = mat.get("textures")
+    if isinstance(textures, dict):
+        for slot in _BAKED_TEX_SLOTS:
+            rel = textures.get(slot, "")
+            if isinstance(rel, str) and rel:
+                full = os.path.join(base_dir, rel.replace("/", os.sep))
+                if os.path.isfile(full):
+                    return slot, full
+    baked_map = mat.get("bakedTextures")
+    if isinstance(baked_map, dict):
+        for slot in ("main", "albedo", "_MainTex", "_BakedMainTex"):
+            rel = baked_map.get(slot, "")
+            if isinstance(rel, str) and rel:
+                full = os.path.join(base_dir, rel.replace("/", os.sep))
+                if os.path.isfile(full):
+                    return f"bakedTextures.{slot}", full
+    return "", ""
+
+
+def _set_file_filter(fnode: Optional[str], filter_type: int, filter_size: float) -> None:
+    if not fnode or not cmds.objExists(fnode):
+        return
+    if cmds.attributeQuery("filterType", node=fnode, exists=True):
+        cmds.setAttr(f"{fnode}.filterType", int(filter_type))
+    if cmds.attributeQuery("filter", node=fnode, exists=True):
+        cmds.setAttr(f"{fnode}.filter", float(filter_size))
+
+
+def _build_soft_cutout_alpha_plug(alpha_plug: str, shd_name: str, cutoff_ref: float = 0.5) -> str:
+    low = max(0.08, min(0.25, float(cutoff_ref) * 0.30))
+    high = max(low + 0.15, min(0.70, float(cutoff_ref)))
+    sr = cmds.shadingNode("setRange", asUtility=True, name=sanitize_maya_name(f"{shd_name}_cutoutSR"))
+    cmds.setAttr(f"{sr}.oldMinX", low)
+    cmds.setAttr(f"{sr}.oldMaxX", high)
+    cmds.setAttr(f"{sr}.minX", 0.0)
+    cmds.setAttr(f"{sr}.maxX", 1.0)
+    cmds.connectAttr(alpha_plug, f"{sr}.valueX", force=True)
+    return f"{sr}.outValueX"
+
+
+def _register_overlay_material_group(prefix: str, role: str, shader: str) -> str:
+    root_name = sanitize_maya_name(f"{prefix}_KK_EyeOverlayMatGroups")
+    if not cmds.objExists(root_name):
+        cmds.sets(empty=True, name=root_name)
+    grp_name = sanitize_maya_name(f"{prefix}_KK_MatGrp_{role}")
+    if not cmds.objExists(grp_name):
+        cmds.sets(empty=True, name=grp_name)
+        cmds.sets(grp_name, addElement=root_name)
+    if not cmds.attributeQuery("kkOverlayGroupRole", node=grp_name, exists=True):
+        cmds.addAttr(grp_name, longName="kkOverlayGroupRole", dataType="string")
+    cmds.setAttr(f"{grp_name}.kkOverlayGroupRole", role, type="string")
+    if not cmds.attributeQuery("kkOverlayGroupPrefix", node=grp_name, exists=True):
+        cmds.addAttr(grp_name, longName="kkOverlayGroupPrefix", dataType="string")
+    cmds.setAttr(f"{grp_name}.kkOverlayGroupPrefix", prefix, type="string")
+    cmds.sets(shader, addElement=grp_name)
+    return grp_name
+
+
+def _append_fallback_entry(
+    ledger: List[dict],
+    idx: int,
+    name: str,
+    shader_name: str,
+    reason: str,
+    fallback_mode: str,
+    detail: str = "",
+    missing_slots: Optional[List[str]] = None,
+) -> None:
+    code, severity, default_msg = _FALLBACK_CODE_SPECS.get(
+        reason, ("MAT_FALLBACK", "warn", f"材质触发降级（{reason}）")
+    )
+    if code == "MAT_MISSING_ALPHA":
+        target_str = str(name)
+        if any(e.get("code") == "MAT_MISSING_ALPHA" and e.get("target") == target_str for e in ledger):
+            return
+    msg = f"{default_msg}: {detail}" if detail else default_msg
+    detail_dict: Dict[str, object] = {
+        "index": int(idx),
+        "shader": str(shader_name),
+        "reason": str(reason),
+    }
+    if detail:
+        detail_dict["info"] = str(detail)
+    if missing_slots:
+        detail_dict["missing_slots"] = list(missing_slots)
+    ledger.append({
+        "code": code,
+        "severity": severity,
+        "stage": "material",
+        "target": str(name),
+        "message": msg,
+        "fallbackAction": str(fallback_mode),
+        "recoverable": True,
+        "detail": detail_dict,
+    })
+
+
+def parse_material_summary(material_summary: Optional[dict]) -> dict:
+    """Parse v5.0.0 `manifest.materialSummary` into lightweight index/role maps.
+
+    Safe on legacy manifests missing `materialSummary` (returns empty collections).
+    """
+    empty = {
+        "material_file": "",
+        "material_count": 0,
+        "overlay_groups": {},
+        "transparent_indices": [],
+        "cutout_indices": [],
+        "alpha_slots_by_index": {},
+        "baked_indices": [],
+    }
+    if not isinstance(material_summary, dict):
+        return empty
+    items = material_summary.get("materials")
+    if not isinstance(items, list):
+        return {
+            **empty,
+            "material_file": str(material_summary.get("materialsFile") or ""),
+            "material_count": int(_safe_float(material_summary.get("materialCount", 0), 0)),
+        }
+
+    overlay_groups: Dict[str, List[int]] = {}
+    transparent_indices: List[int] = []
+    cutout_indices: List[int] = []
+    alpha_slots_by_index: Dict[int, List[str]] = {}
+    baked_indices: List[int] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        idx = int(_safe_float(item.get("index", -1), -1))
+        if idx < 0:
+            continue
+        role = str(item.get("overlayRole") or "").strip().lower()
+        if role:
+            overlay_groups.setdefault(role, []).append(idx)
+        am = str(item.get("alphaMode") or "").strip().lower()
+        if am in ("cutout_soft", "mask"):
+            cutout_indices.append(idx)
+        if bool(item.get("transparent", False)) or am in ("cutout_soft", "mask", "blend"):
+            transparent_indices.append(idx)
+        alpha_slots = item.get("alphaTextureSlots")
+        if isinstance(alpha_slots, list) and alpha_slots:
+            alpha_slots_by_index[idx] = [str(s) for s in alpha_slots if s]
+        tex_slots = item.get("textureSlots")
+        if isinstance(tex_slots, list) and any(s in _BAKED_TEX_SLOTS for s in tex_slots):
+            baked_indices.append(idx)
+
+    return {
+        "material_file": str(material_summary.get("materialsFile") or ""),
+        "material_count": int(_safe_float(material_summary.get("materialCount", len(items)), len(items))),
+        "overlay_groups": overlay_groups,
+        "transparent_indices": transparent_indices,
+        "cutout_indices": cutout_indices,
+        "alpha_slots_by_index": alpha_slots_by_index,
+        "baked_indices": baked_indices,
+    }
 
 
 def _create_file_node(
@@ -317,23 +687,18 @@ def _probe_image_alpha_stats(full_path: str, channel: str = "A") -> Tuple[float,
     return op_pct, zr_pct, sm_pct
 
 
-def _probe_image_alpha_and_bg(
+def _probe_image_alpha_and_bg_checked(
     full_path: str,
     channel: str = "A",
     max_samples: int = 16000,
-) -> Tuple[float, float, float, float]:
-    """Return (opaque_pct, zero_pct, semi_pct, dom_zero_rgb_pct) in [0..100] for a PNG channel.
-
-    `dom_zero_rgb_pct` measures how uniform RGB values are across fully transparent pixels
-    (quantized to 32 levels per channel) so stylized sparse overlays with white/uniform bleed
-    are separated cleanly from opaque-queue cloth textures with random hidden RGB noise.
-    """
+) -> Tuple[bool, float, float, float, float, str]:
+    """Probe PNG channel stats, returning `(ok, opaque_pct, zero_pct, semi_pct, dom_zero_rgb_pct, err)`."""
     try:
         img = om2.MImage()
         img.readFromFile(full_path)
         w, h = img.getSize()
         if w <= 0 or h <= 0:
-            return 100.0, 0.0, 0.0, 0.0
+            return False, 100.0, 0.0, 0.0, 0.0, "empty_image_dimensions"
         buf = (ctypes.c_ubyte * (w * h * 4)).from_address(int(img.pixels()))
         ch_off = {"R": 0, "G": 1, "B": 2, "A": 3}.get(channel.upper(), 3)
         step = max(1, (w * h) // max(1, int(max_samples)))
@@ -353,9 +718,72 @@ def _probe_image_alpha_and_bg(
             cnt += 1
         d = float(max(1, cnt))
         dom_pct = (100.0 * zero_buckets.most_common(1)[0][1] / float(zr)) if (zr > 0 and zero_buckets) else 0.0
-        return (100.0 * op / d), (100.0 * zr / d), (100.0 * sm / d), dom_pct
-    except Exception:
-        return 100.0, 0.0, 0.0, 0.0
+        return True, (100.0 * op / d), (100.0 * zr / d), (100.0 * sm / d), dom_pct, ""
+    except Exception as exc:
+        return False, 100.0, 0.0, 0.0, 0.0, str(exc)
+
+
+def _probe_image_alpha_and_bg(
+    full_path: str,
+    channel: str = "A",
+    max_samples: int = 16000,
+) -> Tuple[float, float, float, float]:
+    """Return (opaque_pct, zero_pct, semi_pct, dom_zero_rgb_pct) in [0..100] for a PNG channel."""
+    _, op_pct, zr_pct, sm_pct, dom_pct, _ = _probe_image_alpha_and_bg_checked(
+        full_path, channel=channel, max_samples=max_samples
+    )
+    return op_pct, zr_pct, sm_pct, dom_pct
+
+
+def _build_emergency_fallback_material(
+    mat: dict,
+    base_dir: str,
+    prefix: str,
+    use_std: bool,
+    idx: int,
+    raw_name: str,
+    shader_str: str,
+    err_detail: str,
+    ledger: List[dict],
+) -> Tuple[str, str]:
+    """Create a minimal safe VP2 material when unexpected build errors occur."""
+    shd_name = sanitize_maya_name(f"{prefix}_{idx:03d}_{raw_name}_fb")
+    node_type = "standardSurface" if use_std else "lambert"
+    shader = cmds.shadingNode(node_type, asShader=True, name=shd_name)
+    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=shader + "_SG")
+    cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader", force=True)
+
+    color = _safe_rgba(mat.get("color") if isinstance(mat, dict) else None)
+    color_attr = "baseColor" if use_std else "color"
+    cmds.setAttr(f"{shader}.{color_attr}", color[0], color[1], color[2], type="double3")
+
+    if isinstance(mat, dict) and isinstance(mat.get("textures"), dict):
+        rel = mat["textures"].get("_MainTex", "")
+        if isinstance(rel, str) and rel:
+            full = os.path.join(base_dir, rel.replace("/", os.sep))
+            if os.path.isfile(full):
+                try:
+                    fnode, _ = _create_file_node(full, f"{shd_name}_albedo", color_space="sRGB")
+                    cmds.connectAttr(f"{fnode}.outColor", f"{shader}.{color_attr}", force=True)
+                    if bool(mat.get("transparent", False)):
+                        ok_img, op_pct, _, sm_pct, _, _ = _probe_image_alpha_and_bg_checked(full, channel="A")
+                        if ok_img and not (op_pct >= 99.5 and sm_pct < 0.5):
+                            _connect_opacity_plug(shader, f"{fnode}.outAlpha", use_std)
+                except Exception:
+                    pass
+
+    if use_std:
+        cmds.setAttr(f"{shader}.base", 0.78)
+        cmds.setAttr(f"{shader}.specular", 0.08)
+        cmds.setAttr(f"{shader}.specularRoughness", 0.55)
+
+    if not cmds.attributeQuery("kkFallbackReason", node=shader, exists=True):
+        cmds.addAttr(shader, longName="kkFallbackReason", dataType="string")
+    cmds.setAttr(f"{shader}.kkFallbackReason", "build_exception", type="string")
+    _append_fallback_entry(
+        ledger, idx, raw_name, shader_str, "build_exception", "emergency_basic", detail=err_detail
+    )
+    return sg, shader
 
 
 def build_materials(
@@ -366,500 +794,836 @@ def build_materials(
     use_normal_maps: bool = True,
     out_uv_links: Optional[Dict[int, List[Tuple[str, str]]]] = None,
     hoho_aka_rate: float = 0.0,
+    out_fallback_ledger: Optional[List[dict]] = None,
 ) -> Tuple[Dict[int, str], Dict[int, str]]:
     """Build Maya ShadingGroups for all exported materials.
 
     Args:
         out_uv_links: optional output dict populated with {mat_idx: [(file_node, uv_role), ...]}
                       where uv_role is 'nipple' (uv2), 'underhair' (uv3), or 'uv4'.
+        out_fallback_ledger: optional output list populated with fallback records for
+                             non-standard shaders, missing/corrupt textures, or missing alpha.
     """
     sg_map: Dict[int, str] = {}
     shader_map: Dict[int, str] = {}
+    _LAST_FALLBACK_LEDGER.clear()
+    ledger: List[dict] = out_fallback_ledger if out_fallback_ledger is not None else []
 
     has_std = "standardSurface" in cmds.allNodeTypes()
     is_anime = (shader_type == "animeToon") and has_std
     use_std = (shader_type in ("animeToon", "standardSurface")) and has_std
 
     for mat in materials_data:
+        if not isinstance(mat, dict):
+            continue
         idx = int(mat.get("index", -1))
         if idx < 0:
             continue
 
         raw_name = str(mat.get("name", f"mat_{idx}"))
-        shader_str = str(mat.get("shader", "")).lower()
+        shader_raw = str(mat.get("shader", ""))
+        shader_str = shader_raw.lower()
         name_low = raw_name.lower()
 
-        shd_name = sanitize_maya_name(f"{prefix}_{idx:03d}_{raw_name}")
-        node_type = "standardSurface" if use_std else "lambert"
-        shader = cmds.shadingNode(node_type, asShader=True, name=shd_name)
-        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=shader + "_SG")
-        cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader", force=True)
+        try:
+            shd_name = sanitize_maya_name(f"{prefix}_{idx:03d}_{raw_name}")
+            node_type = "standardSurface" if use_std else "lambert"
+            shader = cmds.shadingNode(node_type, asShader=True, name=shd_name)
+            sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=shader + "_SG")
+            cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader", force=True)
 
-        is_skin = ("main_skin" in shader_str) or ("skin" in shader_str) or ("cf_m_body" in name_low) or ("cm_m_body" in name_low) or ("cf_m_face" in name_low) or ("cm_m_face" in name_low)
-        is_body_skin = (is_skin and ("body" in name_low)) or ("cf_m_body" in name_low) or ("cm_m_body" in name_low)
-        is_face_skin = is_skin and (not is_body_skin)
-        is_eye_iris = ("toon_eye_lod" in shader_str) or ("kkutseye" in shader_str) or ("hitomi" in name_low)
-        is_eyeline_or_brow = any(k in name_low for k in ("eyeline", "mayuge", "lash", "brow"))
-        # Narrow sclera check to explicit `sirome` so accessories borrowing `toon_eyew_lod0` keep alpha!
-        is_eye_white = "sirome" in name_low
-        is_eye = is_eye_iris or is_eye_white or is_eyeline_or_brow
-        is_noseline = ("toon_nose" in shader_str) or ("noseline" in name_low)
-        is_hair = ("hair" in shader_str) or ("toufa" in name_low) or ("kami" in name_low) or ("hair" in name_low)
+            is_skin = ("main_skin" in shader_str) or ("skin" in shader_str) or ("cf_m_body" in name_low) or ("cm_m_body" in name_low) or ("cf_m_face" in name_low) or ("cm_m_face" in name_low)
+            is_body_skin = (is_skin and ("body" in name_low)) or ("cf_m_body" in name_low) or ("cm_m_body" in name_low)
+            is_face_skin = is_skin and (not is_body_skin)
+            overlay_role = _classify_eye_overlay_role(raw_name, shader_str, mat)
+            is_eye_iris = (overlay_role == "hitomi")
+            is_eye_white = (overlay_role == "sirome")
+            is_eye_overlay = (overlay_role in EYE_OVERLAY_ROLES)
+            is_noseline = (overlay_role == "noseline")
+            is_gageye = (overlay_role == "gageye")
+            is_eye = is_eye_iris or is_eye_white or is_eye_overlay
+            is_hair = ("hair" in shader_str) or ("toufa" in name_low) or ("kami" in name_low) or ("hair" in name_low)
+            is_nonstandard_shader = (
+                (not _is_known_standard_shader(shader_str))
+                and (not is_skin)
+                and (not is_eye)
+                and (not is_noseline)
+                and (not is_gageye)
+            )
 
-        color = mat.get("color", [1.0, 1.0, 1.0, 1.0])
-        r, g, b = float(color[0]), float(color[1]), float(color[2])
-        overcol1 = mat.get("overcolor1", [1.0, 1.0, 1.0, 1.0])
-        overcol2 = mat.get("overcolor2", [1.0, 1.0, 1.0, 1.0])
-        overcol3 = mat.get("overcolor3", [1.0, 1.0, 1.0, 1.0])
-        line_col = mat.get("lineColor", [0.76, 0.54, 0.52, 1.0])
-        shadow_col = mat.get("shadowColor", [0.88, 0.75, 0.76, 1.0])
-        sr, sg_c, sb = float(shadow_col[0]), float(shadow_col[1]), float(shadow_col[2])
-        if sr + sg_c + sb < 0.35:
-            sr, sg_c, sb = 0.88, 0.76, 0.78
+            color = _safe_rgba(mat.get("color"))
+            r, g, b = color[0], color[1], color[2]
+            overcol1 = _safe_rgba(mat.get("overcolor1"))
+            overcol2 = _safe_rgba(mat.get("overcolor2"))
+            overcol3 = _safe_rgba(mat.get("overcolor3"))
+            line_col = _safe_rgba(mat.get("lineColor"), (0.76, 0.54, 0.52, 1.0))
+            shadow_col = _safe_rgba(mat.get("shadowColor"), (0.88, 0.75, 0.76, 1.0))
+            sr, sg_c, sb = shadow_col[0], shadow_col[1], shadow_col[2]
+            if sr + sg_c + sb < 0.35:
+                sr, sg_c, sb = 0.88, 0.76, 0.78
 
-        nip_size = float(mat.get("nipsize", 0.5))
-        nip_spec = float(mat.get("nipSpecular", 0.5))
-        spec_pow = float(mat.get("specularPower", 0.2))
+            nip_size = _safe_float(mat.get("nipsize", 0.5), 0.5)
+            nip_spec = _safe_float(mat.get("nipSpecular", 0.5), 0.5)
+            spec_pow = _safe_float(mat.get("specularPower", 0.2), 0.2)
 
-        is_tinted = (abs(r - 1.0) > 0.02 or abs(g - 1.0) > 0.02 or abs(b - 1.0) > 0.02)
-        apply_tint = is_tinted and (not is_skin) and ((r + g + b) > 0.15)
+            is_tinted = (abs(r - 1.0) > 0.02 or abs(g - 1.0) > 0.02 or abs(b - 1.0) > 0.02)
+            apply_tint = is_tinted and (not is_skin) and ((r + g + b) > 0.15)
 
-        textures = mat.get("textures", {}) or {}
-        st_map = mat.get("texScaleOffset", {}) or {}
-
-        def _tex_path(prop: str) -> str:
-            rel = textures.get(prop, "")
-            if not rel:
-                return ""
-            full = os.path.join(base_dir, rel.replace("/", os.sep))
-            return full if os.path.isfile(full) else ""
-
-        main_full = _tex_path("_MainTex")
-        main_file = None
-
-        color_attr = "baseColor" if use_std else "color"
-        albedo_plug = None
-
-        if main_full:
-            main_file, _ = _create_file_node(main_full, f"{shd_name}_albedo", color_space="sRGB", scale_offset=st_map.get("_MainTex"))
-            if apply_tint:
-                albedo_plug = _tint_plug(f"{main_file}.outColor", [r, g, b], f"{shd_name}_tint")
+            raw_textures = mat.get("textures")
+            if raw_textures is None:
+                textures: dict = {}
+            elif not isinstance(raw_textures, dict):
+                _append_fallback_entry(
+                    ledger, idx, raw_name, shader_raw, "invalid_textures_slot", "solid_color_basic",
+                    detail=f"textures type={type(raw_textures).__name__}",
+                )
+                textures = {}
             else:
-                albedo_plug = f"{main_file}.outColor"
+                textures = raw_textures
 
-        kk_props = mat.get("kkShaderProps") or {}
-        matcap_flag = float(kk_props.get("_MatCap", 0.0) or 0.0)
-        matcap_full = _tex_path("_MatCap_Sampler") or _tex_path("_MatCap")
-        matcap_mask_full = _tex_path("_Set_MatcapMask") or _tex_path("_MatCapMask")
-        matcap_col = kk_props.get("_MatCapColor") or [1.0, 1.0, 1.0, 1.0]
-        matcap_blend_add = float(kk_props.get("_Is_BlendAddToMatCap", 1.0) or 1.0)
-        emissive_flag = float(kk_props.get("_EMISSIVE", 0.0) or 0.0)
-        emissive_full = _tex_path("_Emissive_Tex") or _tex_path("_EmissionMap")
-        emissive_col = kk_props.get("_Emissive_Color") or mat.get("emissionColor") or [0.0, 0.0, 0.0, 1.0]
-        high_col = kk_props.get("_HighColor") or mat.get("specColor") or [1.0, 1.0, 1.0, 1.0]
-        rim_col = kk_props.get("_RimLightColor") or [1.0, 1.0, 1.0, 1.0]
+            raw_st = mat.get("texScaleOffset")
+            st_map: dict = raw_st if isinstance(raw_st, dict) else {}
+            raw_kk = mat.get("kkShaderProps")
+            kk_props: dict = raw_kk if isinstance(raw_kk, dict) else {}
 
-        is_dark_maintex = False
-        if main_full and ("kkuts" in shader_str or matcap_full or emissive_full):
-            mr, mg, mb, _ = _probe_image_rgba(main_full)
-            is_dark_maintex = (mr + mg + mb) < 36.0
-        matcap_active = bool(matcap_full and (matcap_flag > 0.5 or is_dark_maintex))
-        matcap_plug = None
-        if matcap_active:
-            mc_file, _, _ = _create_matcap_uv_file_node(matcap_full, shd_name)
-            matcap_plug = _tint_plug(f"{mc_file}.outColor", matcap_col[:3], f"{shd_name}_mcTint")
-            if matcap_mask_full:
-                mc_mask, _ = _create_file_node(matcap_mask_full, f"{shd_name}_mcMask", color_space="Raw")
-                mc_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_mcMaskMD")
-                cmds.connectAttr(matcap_plug, f"{mc_mul}.input1", force=True)
-                for ch in ("X", "Y", "Z"):
-                    cmds.connectAttr(f"{mc_mask}.outColorR", f"{mc_mul}.input2{ch}", force=True)
-                matcap_plug = f"{mc_mul}.output"
-            if is_dark_maintex:
-                albedo_plug = matcap_plug
-            elif matcap_blend_add < 0.5 and albedo_plug:
-                bc_mc = cmds.shadingNode("blendColors", asUtility=True, name=f"{shd_name}_mcMulBC")
-                cmds.connectAttr(matcap_plug, f"{bc_mc}.color1", force=True)
-                cmds.connectAttr(albedo_plug, f"{bc_mc}.color2", force=True)
-                cmds.setAttr(f"{bc_mc}.blender", 0.45)
-                albedo_plug = f"{bc_mc}.output"
-        elif is_dark_maintex and ("kkuts" in shader_str):
-            # Legacy export fallback (e.g. v4.5 without _MatCap_Sampler): build Fresnel crystal ramp from card colors
-            c_hint = None
-            for cand in (emissive_col, matcap_col, rim_col, kk_props.get("_Color2"), shadow_col):
-                if cand and len(cand) >= 3 and (float(cand[0]) + float(cand[1]) + float(cand[2])) > 0.15:
-                    if not (abs(cand[0] - 1.0) < 0.02 and abs(cand[1] - 1.0) < 0.02 and abs(cand[2] - 1.0) < 0.02):
-                        c_hint = (float(cand[0]), float(cand[1]), float(cand[2]))
-                        break
-            c_core = c_hint or (0.28, 0.46, 0.85)
-            c_rim = (min(1.0, c_core[0] * 0.65 + 0.35), min(1.0, c_core[1] * 0.65 + 0.35), min(1.0, c_core[2] * 0.55 + 0.45))
-            c_si = cmds.shadingNode("samplerInfo", asUtility=True, name=f"{shd_name}_gemSI")
-            c_rmp = cmds.shadingNode("ramp", asTexture=True, name=f"{shd_name}_gemRamp")
-            cmds.setAttr(f"{c_rmp}.type", 0)
-            cmds.setAttr(f"{c_rmp}.colorEntryList[0].position", 0.0)
-            cmds.setAttr(f"{c_rmp}.colorEntryList[0].color", c_rim[0], c_rim[1], c_rim[2], type="double3")
-            cmds.setAttr(f"{c_rmp}.colorEntryList[1].position", 0.72)
-            cmds.setAttr(f"{c_rmp}.colorEntryList[1].color", c_core[0], c_core[1], c_core[2], type="double3")
-            cmds.connectAttr(f"{c_si}.facingRatio", f"{c_rmp}.vCoord", force=True)
-            albedo_plug = f"{c_rmp}.outColor"
-            matcap_plug = albedo_plug
+            raw_alpha_slots = mat.get("alphaTextureSlots")
+            declared_alpha_slots = set(str(s) for s in raw_alpha_slots if s) if isinstance(raw_alpha_slots, list) else set()
+            missing_slots: List[str] = []
+            for slot_k, rel_v in textures.items():
+                if isinstance(rel_v, str) and rel_v:
+                    cand_p = os.path.join(base_dir, rel_v.replace("/", os.sep))
+                    if not os.path.isfile(cand_p):
+                        missing_slots.append(str(slot_k))
+            missing_alpha_slots = [s for s in missing_slots if s in declared_alpha_slots]
+            if missing_slots:
+                _append_fallback_entry(
+                    ledger, idx, raw_name, shader_raw, "missing_texture_file", "skip_missing_slots",
+                    detail=", ".join(missing_slots), missing_slots=missing_slots,
+                )
 
-        # --- Multi-layer Albedo Compositing for Koikatsu Body/Face Skin & Eyes (Highlights) ---
-        ot1_full = _tex_path("_overtex1") or _tex_path("_OverTex1")
-        ot2_full = _tex_path("_overtex2") or _tex_path("_OverTex2")
-        ot3_full = _tex_path("_overtex3") or _tex_path("_OverTex3")
-        line_full = _tex_path("_LineMask") if is_body_skin else ""
-        nip_alpha_plug = None
-        skin_params = None
-        eye_params = None
+            def _tex_path(prop: str) -> str:
+                rel = textures.get(prop, "")
+                if not isinstance(rel, str) or not rel:
+                    return ""
+                full = os.path.join(base_dir, rel.replace("/", os.sep))
+                return full if os.path.isfile(full) else ""
 
-        if is_body_skin or is_face_skin:
-            skin_params = cmds.createNode("network", name=f"{shd_name}_skinParams")
-            if is_body_skin:
-                cmds.addAttr(skin_params, longName="NippleOpacity", niceName="乳头透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
-                cmds.addAttr(skin_params, longName="PubicHairOpacity", niceName="阴毛透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
-                cmds.addAttr(skin_params, longName="SkinLineOpacity", niceName="肌肤线条", attributeType="double", min=0.0, max=1.0, defaultValue=0.22, keyable=True)
-            blush_def = max(0.0, min(1.0, float(hoho_aka_rate))) if is_face_skin else 0.0
-            cmds.addAttr(skin_params, longName="BlushIntensity", niceName="脸红强度", attributeType="double", min=0.0, max=1.0, defaultValue=blush_def, keyable=True)
-            cmds.addAttr(skin_params, longName="SweatGloss", niceName="汗湿油光", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+            baked_slot, baked_full = _resolve_baked_texture(mat, base_dir)
+            used_baked_tex = bool(baked_full)
+            main_full = _tex_path("_MainTex")
+            base_tex_full = baked_full or main_full
+            main_file = None
 
-        if albedo_plug and (is_body_skin or is_face_skin or is_eye_iris):
-            layers: List[Tuple[str, Optional[str], int, Optional[Tuple[float, float, float]]]] = []
+            color_attr = "baseColor" if use_std else "color"
+            albedo_plug = None
 
-            if is_body_skin and skin_params is not None:
-                if ot3_full:
-                    f3, _ = _create_file_node(ot3_full, f"{shd_name}_ot3", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex3"))
-                    c3 = _tint_plug(f"{f3}.outColor", overcol3, f"{shd_name}_ot3Tint")
-                    layers.append((c3, f"{f3}.outAlpha", 1, None))
-                    if out_uv_links is not None:
-                        out_uv_links.setdefault(idx, []).append((f3, "uv4"))
-
-                if ot2_full:
-                    # Pubic hair / Underhair (_overtex2 on uv3, wrap=True to prevent out-of-bounds defaultColor=(0,0,0) alpha=1.0 darkening)
-                    f2, _ = _create_file_node(ot2_full, f"{shd_name}_underhair", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
-                    c2 = _tint_plug(f"{f2}.outColor", overcol2, f"{shd_name}_uhTint")
-                    a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_uhAlphaMD")
-                    cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
-                    cmds.connectAttr(f"{skin_params}.PubicHairOpacity", f"{a2_md}.input2X", force=True)
-                    layers.append((c2, f"{a2_md}.outputX", 1, None))
-                    if out_uv_links is not None:
-                        out_uv_links.setdefault(idx, []).append((f2, "underhair"))
-
-                if ot1_full:
-                    # Nipples (_overtex1 on uv2, wrap=True to prevent out-of-bounds defaultColor=(0,0,0) alpha=1.0 darkening)
-                    f1, p2d1 = _create_file_node(ot1_full, f"{shd_name}_nipple", color_space="sRGB", wrap=True)
-                    nip_rep = max(0.70, min(1.08, 1.35 - 0.55 * nip_size))
-                    nip_off = 0.5 * (1.0 - nip_rep)
-                    cmds.setAttr(f"{p2d1}.repeatU", nip_rep)
-                    cmds.setAttr(f"{p2d1}.repeatV", nip_rep)
-                    cmds.setAttr(f"{p2d1}.offsetU", nip_off)
-                    cmds.setAttr(f"{p2d1}.offsetV", nip_off)
-
-                    c1 = _tint_plug(f"{f1}.outColor", overcol1, f"{shd_name}_nipTint")
-                    a1_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_nipAlphaMD")
-                    cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
-                    cmds.connectAttr(f"{skin_params}.NippleOpacity", f"{a1_md}.input2X", force=True)
-                    nip_alpha_plug = f"{a1_md}.outputX"
-                    layers.append((c1, nip_alpha_plug, 1, None))
-                    if out_uv_links is not None:
-                        out_uv_links.setdefault(idx, []).append((f1, "nipple"))
-
-                if line_full:
-                    f_ln, _ = _create_file_node(line_full, f"{shd_name}_lineMask", color_space="Raw")
-                    mean_r, _, mean_b, _ = _probe_image_rgba(line_full)
-                    a_ln = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_lineAlphaMD")
-                    if mean_r < 3.0 and mean_b > 5.0:
-                        cmds.connectAttr(f"{f_ln}.outColorB", f"{a_ln}.input1X", force=True)
-                    elif mean_r > 128.0:
-                        rev_ln = cmds.shadingNode("reverse", asUtility=True, name=f"{shd_name}_lineRev")
-                        cmds.connectAttr(f"{f_ln}.outColorR", f"{rev_ln}.inputX", force=True)
-                        cmds.connectAttr(f"{rev_ln}.outputX", f"{a_ln}.input1X", force=True)
-                    else:
-                        cmds.connectAttr(f"{f_ln}.outColorR", f"{a_ln}.input1X", force=True)
-                    cmds.connectAttr(f"{skin_params}.SkinLineOpacity", f"{a_ln}.input2X", force=True)
-                    lr = max(0.35, min(0.85, float(line_col[0])))
-                    lg = max(0.25, min(0.68, float(line_col[1])))
-                    lb = max(0.25, min(0.68, float(line_col[2])))
-                    layers.append(("", f"{a_ln}.outputX", 1, (lr, lg, lb)))
-
-            elif is_face_skin and skin_params is not None:
-                if ot3_full and len(overcol3) >= 4 and float(overcol3[3]) > 0.01:
-                    f3, _ = _create_file_node(ot3_full, f"{shd_name}_eyeshadow", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex3"))
-                    c3 = _tint_plug(f"{f3}.outColor", overcol3, f"{shd_name}_esTint")
-                    a3_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_esAlphaMD")
-                    cmds.connectAttr(f"{f3}.outAlpha", f"{a3_md}.input1X", force=True)
-                    cmds.setAttr(f"{a3_md}.input2X", float(overcol3[3]))
-                    layers.append((c3, f"{a3_md}.outputX", 1, None))
-
-                if ot2_full:
-                    f2, _ = _create_file_node(ot2_full, f"{shd_name}_blush", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
-                    bcol = overcol2 if (sum(overcol2[:3]) > 0.1 and sum(overcol2[:3]) < 2.95) else [1.0, 0.58, 0.62, 1.0]
-                    c2 = _tint_plug(f"{f2}.outColor", bcol, f"{shd_name}_blushTint")
-                    a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_blushAlphaMD")
-                    cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
-                    cmds.connectAttr(f"{skin_params}.BlushIntensity", f"{a2_md}.input2X", force=True)
-                    layers.append((c2, f"{a2_md}.outputX", 1, None))
+            if base_tex_full:
+                st_key = baked_slot if (used_baked_tex and baked_slot in st_map) else "_MainTex"
+                node_tag = f"{shd_name}_bakedAlbedo" if used_baked_tex else f"{shd_name}_albedo"
+                main_file, _ = _create_file_node(base_tex_full, node_tag, color_space="sRGB", scale_offset=st_map.get(st_key))
+                if apply_tint and not used_baked_tex:
+                    albedo_plug = _tint_plug(f"{main_file}.outColor", [r, g, b], f"{shd_name}_tint")
                 else:
-                    a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_blushFallbackMD")
-                    cmds.connectAttr(f"{skin_params}.BlushIntensity", f"{a2_md}.input1X", force=True)
-                    cmds.setAttr(f"{a2_md}.input2X", 0.25)
-                    layers.append(("", f"{a2_md}.outputX", 1, (1.0, 0.72, 0.74)))
+                    albedo_plug = f"{main_file}.outColor"
+            elif not is_noseline and not is_gageye:
+                _append_fallback_entry(
+                    ledger, idx, raw_name, shader_raw, "missing_maintex", "solid_color_basic",
+                    detail="No _MainTex or baked texture available",
+                )
 
-            elif is_eye_iris and (ot1_full or ot2_full):
-                eye_params = cmds.createNode("network", name=f"{shd_name}_eyeParams")
-                cmds.addAttr(eye_params, longName="EyeHighlightOpacity", niceName="眼神光透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
-                cmds.addAttr(eye_params, longName="EyeHighlightOffsetU", niceName="眼神光偏移U", attributeType="double", min=-0.5, max=0.5, defaultValue=0.0, keyable=True)
-                cmds.addAttr(eye_params, longName="EyeHighlightOffsetV", niceName="眼神光偏移V", attributeType="double", min=-0.5, max=0.5, defaultValue=0.0, keyable=True)
+            fallback_reason = "nonstandard_shader" if is_nonstandard_shader else ""
+            explicit_alpha_mode = str(mat.get("alphaMode") or "").strip().lower()
+            if explicit_alpha_mode not in _VALID_ALPHA_MODES:
+                explicit_alpha_mode = ""
+            cutoff_ref = _resolve_cutoff_ref(mat, kk_props)
+            base_tex_slot = baked_slot if used_baked_tex else "_MainTex"
+            alpha_slot, alpha_full = _resolve_alpha_mask_slot(textures, base_dir, is_body_skin)
+            alpha_meta_has, alpha_meta_ch = _inspect_tex_alpha_meta(mat, alpha_slot) if alpha_slot else (None, "R")
+            main_meta_has, main_meta_ch = _inspect_tex_alpha_meta(mat, base_tex_slot) if base_tex_full else (None, "A")
 
-                def _wire_hl_p2d(p2d_node: str, st_key: str, tag_hl: str) -> None:
-                    so = st_map.get(st_key) or [1.0, 1.0, 0.0, 0.0]
-                    base_ou = float(so[2]) if len(so) >= 4 else 0.0
-                    base_ov = float(so[3]) if len(so) >= 4 else 0.0
-                    pma_u = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_{tag_hl}_offU")
-                    cmds.setAttr(f"{pma_u}.input1D[0]", base_ou)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOffsetU", f"{pma_u}.input1D[1]", force=True)
-                    cmds.connectAttr(f"{pma_u}.output1D", f"{p2d_node}.offsetU", force=True)
+            # --- Safe Fallback Path for Non-Standard Mod Shaders (e.g. KKUSS, custom shaders) ---
+            if is_nonstandard_shader:
+                if albedo_plug:
+                    cmds.connectAttr(albedo_plug, f"{shader}.{color_attr}", force=True)
+                else:
+                    cmds.setAttr(f"{shader}.{color_attr}", r, g, b, type="double3")
 
-                    pma_v = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_{tag_hl}_offV")
-                    cmds.setAttr(f"{pma_v}.input1D[0]", base_ov)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOffsetV", f"{pma_v}.input1D[1]", force=True)
-                    cmds.connectAttr(f"{pma_v}.output1D", f"{p2d_node}.offsetV", force=True)
+                is_transparent = bool(mat.get("transparent", False))
+                opacity_alpha_plug = None
+                ns_alpha_mode = explicit_alpha_mode or "opaque"
 
-                if ot2_full:
-                    f2, p2d2 = _create_file_node(ot2_full, f"{shd_name}_eyeHLDown", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
-                    _wire_hl_p2d(p2d2, "_overtex2", "hlD")
-                    c2 = _tint_plug(f"{f2}.outColor", overcol2, f"{shd_name}_hlDownTint")
-                    a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlDAlphaMD")
-                    cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a2_md}.input2X", force=True)
-                    layers.append((c2, f"{a2_md}.outputX", 1, None))
-                if ot1_full:
-                    f1, p2d1 = _create_file_node(ot1_full, f"{shd_name}_eyeHLUp", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex1"))
-                    _wire_hl_p2d(p2d1, "_overtex1", "hlU")
-                    c1 = _tint_plug(f"{f1}.outColor", overcol1, f"{shd_name}_hlUpTint")
-                    a1_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlUAlphaMD")
-                    cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a1_md}.input2X", force=True)
-                    layers.append((c1, f"{a1_md}.outputX", 1, None))
-
-            if layers:
-                # Use blendColors cascade instead of layeredTexture (VP2 OGS-safe)
-                cur_plug = albedo_plug
-                for li, (c_plug, a_plug, _bmode, const_rgb) in enumerate(reversed(layers)):
-                    bc = cmds.shadingNode("blendColors", asUtility=True, name=f"{shd_name}_blend{li}")
-                    cmds.connectAttr(cur_plug, f"{bc}.color2", force=True)
-                    if c_plug:
-                        cmds.connectAttr(c_plug, f"{bc}.color1", force=True)
-                    elif const_rgb:
-                        cmds.setAttr(f"{bc}.color1", const_rgb[0], const_rgb[1], const_rgb[2], type="double3")
-                    if a_plug:
-                        cmds.connectAttr(a_plug, f"{bc}.blender", force=True)
+                if alpha_full and alpha_meta_has is not False:
+                    if alpha_meta_has is True and not _is_zero_byte_file(alpha_full):
+                        alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                        raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                        ns_alpha_mode = explicit_alpha_mode if explicit_alpha_mode in ("cutout_soft", "mask", "blend") else "mask"
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if ns_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
                     else:
-                        cmds.setAttr(f"{bc}.blender", 1.0)
-                    cur_plug = f"{bc}.output"
-                albedo_plug = cur_plug
+                        ok_a, _, z_pct, s_pct, _, err_a = _probe_image_alpha_and_bg_checked(alpha_full, channel=alpha_meta_ch)
+                        if not ok_a:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_a)
+                        elif z_pct >= 0.5 or s_pct >= 0.5:
+                            alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                            raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                            ns_alpha_mode = explicit_alpha_mode if explicit_alpha_mode in ("cutout_soft", "mask", "blend") else "mask"
+                            opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if ns_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                            _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                elif main_file is not None:
+                    rq_raw = mat.get("renderQueue")
+                    render_q = int(rq_raw) if rq_raw is not None else -1
+                    if explicit_alpha_mode in ("cutout_soft", "mask", "blend"):
+                        if main_meta_has is False:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "maintex_opaque_basic")
+                            ns_alpha_mode = "opaque"
+                        elif main_meta_has is True and not _is_zero_byte_file(base_tex_full):
+                            raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                            opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if explicit_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                            _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                        else:
+                            ok_m, op_pct, _, sm_pct, _, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
+                            if not ok_m:
+                                _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "maintex_opaque_basic", detail=err_m)
+                            elif op_pct >= 99.5 and sm_pct < 0.5:
+                                _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "maintex_opaque_basic")
+                                ns_alpha_mode = "opaque"
+                            else:
+                                raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                                opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if explicit_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                                _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                    elif main_meta_has is False:
+                        if is_transparent:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "maintex_opaque_basic")
+                        ns_alpha_mode = "opaque"
+                    elif explicit_alpha_mode == "opaque" and render_q < 2400:
+                        ns_alpha_mode = "opaque"
+                    else:
+                        ok_m, op_pct, z_pct, sm_pct, dom_zrgb_pct, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
+                        if not ok_m:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "maintex_opaque_basic", detail=err_m)
+                        else:
+                            cutoff_raw = mat.get("cutoff")
+                            kk_cutoff_raw = kk_props.get("_Cutoff")
+                            has_cutoff = (
+                                (cutoff_raw is not None and _safe_float(cutoff_raw) > 0.0)
+                                or (kk_cutoff_raw is not None and _safe_float(kk_cutoff_raw) > 0.0)
+                            )
+                            is_cutout_q = (render_q >= 2451) and has_cutoff and (z_pct >= 5.0)
+                            is_sparse_q = (render_q >= 2400) and (z_pct > 90.0) and (dom_zrgb_pct >= 90.0)
+                            has_valid_alpha = not (op_pct >= 98.5 and sm_pct < 0.5)
+                            if (is_transparent and has_valid_alpha) or is_cutout_q or is_sparse_q:
+                                opacity_alpha_plug = _file_alpha_plug(main_file, main_meta_ch)
+                                ns_alpha_mode = "mask" if is_cutout_q else "blend"
+                                _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                            elif is_transparent and not has_valid_alpha:
+                                _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "maintex_opaque_basic")
+                elif is_transparent:
+                    _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "solid_color_basic")
 
-        if albedo_plug:
-            cmds.connectAttr(albedo_plug, f"{shader}.{color_attr}", force=True)
-        else:
-            cmds.setAttr(f"{shader}.{color_attr}", r, g, b, type="double3")
+                if use_std:
+                    cmds.setAttr(f"{shader}.base", 0.78)
+                    cmds.setAttr(f"{shader}.specular", 0.08)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.52)
+                    cmds.setAttr(f"{shader}.emission", 0.28)
+                    if albedo_plug:
+                        em_rgb_plug = albedo_plug
+                        if opacity_alpha_plug:
+                            em_mask = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_emitAlphaMask")
+                            cmds.connectAttr(em_rgb_plug, f"{em_mask}.input1", force=True)
+                            for ch in ("X", "Y", "Z"):
+                                cmds.connectAttr(opacity_alpha_plug, f"{em_mask}.input2{ch}", force=True)
+                            em_rgb_plug = f"{em_mask}.output"
+                        cmds.connectAttr(em_rgb_plug, f"{shader}.emissionColor", force=True)
+                    else:
+                        cmds.setAttr(f"{shader}.emissionColor", r * sr, g * sg_c, b * sb, type="double3")
+                else:
+                    cmds.setAttr(f"{shader}.ambientColor", 0.25, 0.25, 0.25, type="double3")
 
-        # --- Determine Transparency / Alpha Plug BEFORE Emission so Emission is 100% Alpha-Masked! ---
-        is_transparent = bool(mat.get("transparent", False))
-        # Guard against opaque toon_eyew_lod0 mistakenly flagged transparent in older v3.0 exports
-        if is_eye_white and not _tex_path("_AlphaMask"):
-            is_transparent = False
-        if is_eyeline_or_brow and main_full and not is_eye_white:
-            _, _, _, mean_a = _probe_image_rgba(main_full)
-            if mean_a < 250.0:
-                is_transparent = True
+                if missing_alpha_slots and opacity_alpha_plug is None:
+                    _append_fallback_entry(
+                        ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "maintex_opaque_basic",
+                        detail=", ".join(missing_alpha_slots), missing_slots=missing_alpha_slots,
+                    )
+                _append_fallback_entry(
+                    ledger, idx, raw_name, shader_raw, "nonstandard_shader", "maintex_alpha_basic",
+                    detail=f"Fallback applied for shader '{shader_raw}'",
+                )
+                _store_kk_material_metadata(
+                    shader, mat, base_dir, (sr, sg_c, sb),
+                    overlay_role=overlay_role,
+                    alpha_mode=ns_alpha_mode if opacity_alpha_plug else "opaque",
+                    outline_exclude=bool(opacity_alpha_plug),
+                    used_baked_tex=used_baked_tex,
+                    baked_tex_path=baked_full,
+                    fallback_reason=fallback_reason,
+                )
+                sg_map[idx] = sg
+                shader_map[idx] = shader
+                continue
 
-        alpha_full = "" if is_body_skin else _tex_path("_AlphaMask")
-        opacity_alpha_plug = None
+            matcap_flag = float(kk_props.get("_MatCap", 0.0) or 0.0)
+            matcap_full = _tex_path("_MatCap_Sampler") or _tex_path("_MatCap")
+            matcap_mask_full = _tex_path("_Set_MatcapMask") or _tex_path("_MatCapMask")
+            matcap_col = kk_props.get("_MatCapColor") or [1.0, 1.0, 1.0, 1.0]
+            matcap_blend_add = float(kk_props.get("_Is_BlendAddToMatCap", 1.0) or 1.0)
+            emissive_flag = float(kk_props.get("_EMISSIVE", 0.0) or 0.0)
+            emissive_full = _tex_path("_Emissive_Tex") or _tex_path("_EmissionMap")
+            emissive_col = kk_props.get("_Emissive_Color") or mat.get("emissionColor") or [0.0, 0.0, 0.0, 1.0]
+            high_col = kk_props.get("_HighColor") or mat.get("specColor") or [1.0, 1.0, 1.0, 1.0]
+            rim_col = kk_props.get("_RimLightColor") or [1.0, 1.0, 1.0, 1.0]
 
-        if alpha_full:
-            _, z_pct, s_pct = _probe_image_alpha_stats(alpha_full, channel="R")
-            if z_pct >= 0.5 or s_pct >= 0.5:
-                alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
-                opacity_alpha_plug = f"{alpha_file}.outColorR"
-                _connect_opacity(shader, alpha_file, "outColorR", use_std)
-        elif is_transparent and main_file is not None:
-            # Skip connecting opacity on solid MOD clothes/hair mistakenly exported as transparent
-            op_pct, _, sm_pct = _probe_image_alpha_stats(main_full, channel="A")
-            if op_pct >= 98.5 and sm_pct < 0.5 and not is_eye:
-                is_transparent = False
+            is_dark_maintex = False
+            if main_full and (not used_baked_tex) and ("kkuts" in shader_str or matcap_full or emissive_full):
+                mr, mg, mb, _ = _probe_image_rgba(main_full)
+                is_dark_maintex = (mr + mg + mb) < 36.0
+            matcap_active = bool(matcap_full and (matcap_flag > 0.5 or is_dark_maintex))
+            matcap_plug = None
+            if matcap_active:
+                mc_file, _, _ = _create_matcap_uv_file_node(matcap_full, shd_name)
+                matcap_plug = _tint_plug(f"{mc_file}.outColor", matcap_col[:3], f"{shd_name}_mcTint")
+                if matcap_mask_full:
+                    mc_mask, _ = _create_file_node(matcap_mask_full, f"{shd_name}_mcMask", color_space="Raw")
+                    mc_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_mcMaskMD")
+                    cmds.connectAttr(matcap_plug, f"{mc_mul}.input1", force=True)
+                    for ch in ("X", "Y", "Z"):
+                        cmds.connectAttr(f"{mc_mask}.outColorR", f"{mc_mul}.input2{ch}", force=True)
+                    matcap_plug = f"{mc_mul}.output"
+                if is_dark_maintex:
+                    albedo_plug = matcap_plug
+                elif matcap_blend_add < 0.5 and albedo_plug:
+                    bc_mc = cmds.shadingNode("blendColors", asUtility=True, name=f"{shd_name}_mcMulBC")
+                    cmds.connectAttr(matcap_plug, f"{bc_mc}.color1", force=True)
+                    cmds.connectAttr(albedo_plug, f"{bc_mc}.color2", force=True)
+                    cmds.setAttr(f"{bc_mc}.blender", 0.45)
+                    albedo_plug = f"{bc_mc}.output"
+            elif is_dark_maintex and ("kkuts" in shader_str):
+                # Legacy export fallback (e.g. v4.5 without _MatCap_Sampler): build Fresnel crystal ramp from card colors
+                c_hint = None
+                for cand in (emissive_col, matcap_col, rim_col, kk_props.get("_Color2"), shadow_col):
+                    if cand and len(cand) >= 3 and (float(cand[0]) + float(cand[1]) + float(cand[2])) > 0.15:
+                        if not (abs(cand[0] - 1.0) < 0.02 and abs(cand[1] - 1.0) < 0.02 and abs(cand[2] - 1.0) < 0.02):
+                            c_hint = (float(cand[0]), float(cand[1]), float(cand[2]))
+                            break
+                c_core = c_hint or (0.28, 0.46, 0.85)
+                c_rim = (min(1.0, c_core[0] * 0.65 + 0.35), min(1.0, c_core[1] * 0.65 + 0.35), min(1.0, c_core[2] * 0.55 + 0.45))
+                c_si = cmds.shadingNode("samplerInfo", asUtility=True, name=f"{shd_name}_gemSI")
+                c_rmp = cmds.shadingNode("ramp", asTexture=True, name=f"{shd_name}_gemRamp")
+                cmds.setAttr(f"{c_rmp}.type", 0)
+                cmds.setAttr(f"{c_rmp}.colorEntryList[0].position", 0.0)
+                cmds.setAttr(f"{c_rmp}.colorEntryList[0].color", c_rim[0], c_rim[1], c_rim[2], type="double3")
+                cmds.setAttr(f"{c_rmp}.colorEntryList[1].position", 0.72)
+                cmds.setAttr(f"{c_rmp}.colorEntryList[1].color", c_core[0], c_core[1], c_core[2], type="double3")
+                cmds.connectAttr(f"{c_si}.facingRatio", f"{c_rmp}.vCoord", force=True)
+                albedo_plug = f"{c_rmp}.outColor"
+                matcap_plug = albedo_plug
+
+            # --- Multi-layer Albedo Compositing for Koikatsu Body/Face Skin & Eyes (Highlights) ---
+            ot1_full = _tex_path("_overtex1") or _tex_path("_OverTex1")
+            ot2_full = _tex_path("_overtex2") or _tex_path("_OverTex2")
+            ot3_full = _tex_path("_overtex3") or _tex_path("_OverTex3")
+            line_full = _tex_path("_LineMask") if is_body_skin else ""
+            nip_alpha_plug = None
+            skin_params = None
+            eye_params = None
+
+            if is_body_skin or is_face_skin:
+                skin_params = cmds.createNode("network", name=f"{shd_name}_skinParams")
+                if is_body_skin:
+                    cmds.addAttr(skin_params, longName="NippleOpacity", niceName="乳头透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
+                    cmds.addAttr(skin_params, longName="PubicHairOpacity", niceName="阴毛透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
+                    cmds.addAttr(skin_params, longName="SkinLineOpacity", niceName="肌肤线条", attributeType="double", min=0.0, max=1.0, defaultValue=0.22, keyable=True)
+                blush_def = max(0.0, min(1.0, float(hoho_aka_rate))) if is_face_skin else 0.0
+                cmds.addAttr(skin_params, longName="BlushIntensity", niceName="脸红强度", attributeType="double", min=0.0, max=1.0, defaultValue=blush_def, keyable=True)
+                cmds.addAttr(skin_params, longName="SweatGloss", niceName="汗湿油光", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+
+            if albedo_plug and ((is_body_skin and not used_baked_tex) or (is_face_skin and not used_baked_tex) or is_eye_iris):
+                layers: List[Tuple[str, Optional[str], int, Optional[Tuple[float, float, float]]]] = []
+
+                if is_body_skin and skin_params is not None:
+                    if ot3_full:
+                        f3, _ = _create_file_node(ot3_full, f"{shd_name}_ot3", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex3"))
+                        c3 = _tint_plug(f"{f3}.outColor", overcol3, f"{shd_name}_ot3Tint")
+                        layers.append((c3, f"{f3}.outAlpha", 1, None))
+                        if out_uv_links is not None:
+                            out_uv_links.setdefault(idx, []).append((f3, "uv4"))
+
+                    if ot2_full:
+                        # Pubic hair / Underhair (_overtex2 on uv3, wrap=True to prevent out-of-bounds defaultColor=(0,0,0) alpha=1.0 darkening)
+                        f2, _ = _create_file_node(ot2_full, f"{shd_name}_underhair", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
+                        c2 = _tint_plug(f"{f2}.outColor", overcol2, f"{shd_name}_uhTint")
+                        a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_uhAlphaMD")
+                        cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
+                        cmds.connectAttr(f"{skin_params}.PubicHairOpacity", f"{a2_md}.input2X", force=True)
+                        layers.append((c2, f"{a2_md}.outputX", 1, None))
+                        if out_uv_links is not None:
+                            out_uv_links.setdefault(idx, []).append((f2, "underhair"))
+
+                    if ot1_full:
+                        # Nipples (_overtex1 on uv2, wrap=True to prevent out-of-bounds defaultColor=(0,0,0) alpha=1.0 darkening)
+                        f1, p2d1 = _create_file_node(ot1_full, f"{shd_name}_nipple", color_space="sRGB", wrap=True)
+                        nip_rep = max(0.70, min(1.08, 1.35 - 0.55 * nip_size))
+                        nip_off = 0.5 * (1.0 - nip_rep)
+                        cmds.setAttr(f"{p2d1}.repeatU", nip_rep)
+                        cmds.setAttr(f"{p2d1}.repeatV", nip_rep)
+                        cmds.setAttr(f"{p2d1}.offsetU", nip_off)
+                        cmds.setAttr(f"{p2d1}.offsetV", nip_off)
+
+                        c1 = _tint_plug(f"{f1}.outColor", overcol1, f"{shd_name}_nipTint")
+                        a1_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_nipAlphaMD")
+                        cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
+                        cmds.connectAttr(f"{skin_params}.NippleOpacity", f"{a1_md}.input2X", force=True)
+                        nip_alpha_plug = f"{a1_md}.outputX"
+                        layers.append((c1, nip_alpha_plug, 1, None))
+                        if out_uv_links is not None:
+                            out_uv_links.setdefault(idx, []).append((f1, "nipple"))
+
+                    if line_full:
+                        f_ln, _ = _create_file_node(line_full, f"{shd_name}_lineMask", color_space="Raw")
+                        mean_r, _, mean_b, _ = _probe_image_rgba(line_full)
+                        a_ln = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_lineAlphaMD")
+                        if mean_r < 3.0 and mean_b > 5.0:
+                            cmds.connectAttr(f"{f_ln}.outColorB", f"{a_ln}.input1X", force=True)
+                        elif mean_r > 128.0:
+                            rev_ln = cmds.shadingNode("reverse", asUtility=True, name=f"{shd_name}_lineRev")
+                            cmds.connectAttr(f"{f_ln}.outColorR", f"{rev_ln}.inputX", force=True)
+                            cmds.connectAttr(f"{rev_ln}.outputX", f"{a_ln}.input1X", force=True)
+                        else:
+                            cmds.connectAttr(f"{f_ln}.outColorR", f"{a_ln}.input1X", force=True)
+                        cmds.connectAttr(f"{skin_params}.SkinLineOpacity", f"{a_ln}.input2X", force=True)
+                        lr = max(0.35, min(0.85, float(line_col[0])))
+                        lg = max(0.25, min(0.68, float(line_col[1])))
+                        lb = max(0.25, min(0.68, float(line_col[2])))
+                        layers.append(("", f"{a_ln}.outputX", 1, (lr, lg, lb)))
+
+                elif is_face_skin and skin_params is not None:
+                    if ot3_full and len(overcol3) >= 4 and float(overcol3[3]) > 0.01:
+                        f3, _ = _create_file_node(ot3_full, f"{shd_name}_eyeshadow", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex3"))
+                        c3 = _tint_plug(f"{f3}.outColor", overcol3, f"{shd_name}_esTint")
+                        a3_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_esAlphaMD")
+                        cmds.connectAttr(f"{f3}.outAlpha", f"{a3_md}.input1X", force=True)
+                        cmds.setAttr(f"{a3_md}.input2X", float(overcol3[3]))
+                        layers.append((c3, f"{a3_md}.outputX", 1, None))
+
+                    if ot2_full:
+                        f2, _ = _create_file_node(ot2_full, f"{shd_name}_blush", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
+                        bcol = overcol2 if (sum(overcol2[:3]) > 0.1 and sum(overcol2[:3]) < 2.95) else [1.0, 0.58, 0.62, 1.0]
+                        c2 = _tint_plug(f"{f2}.outColor", bcol, f"{shd_name}_blushTint")
+                        a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_blushAlphaMD")
+                        cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
+                        cmds.connectAttr(f"{skin_params}.BlushIntensity", f"{a2_md}.input2X", force=True)
+                        layers.append((c2, f"{a2_md}.outputX", 1, None))
+                    else:
+                        a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_blushFallbackMD")
+                        cmds.connectAttr(f"{skin_params}.BlushIntensity", f"{a2_md}.input1X", force=True)
+                        cmds.setAttr(f"{a2_md}.input2X", 0.25)
+                        layers.append(("", f"{a2_md}.outputX", 1, (1.0, 0.72, 0.74)))
+
+                elif is_eye_iris and (ot1_full or ot2_full):
+                    eye_params = cmds.createNode("network", name=f"{shd_name}_eyeParams")
+                    cmds.addAttr(eye_params, longName="EyeHighlightOpacity", niceName="眼神光透明度", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
+                    cmds.addAttr(eye_params, longName="EyeHighlightOffsetU", niceName="眼神光偏移U", attributeType="double", min=-0.5, max=0.5, defaultValue=0.0, keyable=True)
+                    cmds.addAttr(eye_params, longName="EyeHighlightOffsetV", niceName="眼神光偏移V", attributeType="double", min=-0.5, max=0.5, defaultValue=0.0, keyable=True)
+
+                    def _wire_hl_p2d(p2d_node: str, st_key: str, tag_hl: str) -> None:
+                        so = st_map.get(st_key) or [1.0, 1.0, 0.0, 0.0]
+                        base_ou = float(so[2]) if len(so) >= 4 else 0.0
+                        base_ov = float(so[3]) if len(so) >= 4 else 0.0
+                        pma_u = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_{tag_hl}_offU")
+                        cmds.setAttr(f"{pma_u}.input1D[0]", base_ou)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOffsetU", f"{pma_u}.input1D[1]", force=True)
+                        cmds.connectAttr(f"{pma_u}.output1D", f"{p2d_node}.offsetU", force=True)
+
+                        pma_v = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_{tag_hl}_offV")
+                        cmds.setAttr(f"{pma_v}.input1D[0]", base_ov)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOffsetV", f"{pma_v}.input1D[1]", force=True)
+                        cmds.connectAttr(f"{pma_v}.output1D", f"{p2d_node}.offsetV", force=True)
+
+                    if ot2_full:
+                        f2, p2d2 = _create_file_node(ot2_full, f"{shd_name}_eyeHLDown", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex2"))
+                        _wire_hl_p2d(p2d2, "_overtex2", "hlD")
+                        c2 = _tint_plug(f"{f2}.outColor", overcol2, f"{shd_name}_hlDownTint")
+                        a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlDAlphaMD")
+                        cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a2_md}.input2X", force=True)
+                        layers.append((c2, f"{a2_md}.outputX", 1, None))
+                    if ot1_full:
+                        f1, p2d1 = _create_file_node(ot1_full, f"{shd_name}_eyeHLUp", color_space="sRGB", wrap=True, scale_offset=st_map.get("_overtex1"))
+                        _wire_hl_p2d(p2d1, "_overtex1", "hlU")
+                        c1 = _tint_plug(f"{f1}.outColor", overcol1, f"{shd_name}_hlUpTint")
+                        a1_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlUAlphaMD")
+                        cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a1_md}.input2X", force=True)
+                        layers.append((c1, f"{a1_md}.outputX", 1, None))
+
+                if layers:
+                    # Use blendColors cascade instead of layeredTexture (VP2 OGS-safe)
+                    cur_plug = albedo_plug
+                    for li, (c_plug, a_plug, _bmode, const_rgb) in enumerate(reversed(layers)):
+                        bc = cmds.shadingNode("blendColors", asUtility=True, name=f"{shd_name}_blend{li}")
+                        cmds.connectAttr(cur_plug, f"{bc}.color2", force=True)
+                        if c_plug:
+                            cmds.connectAttr(c_plug, f"{bc}.color1", force=True)
+                        elif const_rgb:
+                            cmds.setAttr(f"{bc}.color1", const_rgb[0], const_rgb[1], const_rgb[2], type="double3")
+                        if a_plug:
+                            cmds.connectAttr(a_plug, f"{bc}.blender", force=True)
+                        else:
+                            cmds.setAttr(f"{bc}.blender", 1.0)
+                        cur_plug = f"{bc}.output"
+                    albedo_plug = cur_plug
+
+            if albedo_plug:
+                cmds.connectAttr(albedo_plug, f"{shader}.{color_attr}", force=True)
             else:
-                opacity_alpha_plug = f"{main_file}.outAlpha"
-                _connect_opacity(shader, main_file, "outAlpha", use_std)
-        elif (not is_transparent) and main_file is not None and (not is_body_skin) and (not is_eye_white):
-            # Auto-wire transparency for unflagged eye/cutout/sparse stylized overlays (e.g. Nisha
-            # `mf_m_primmaterial` borrowing toon_eyew_lod0, HK416 `KKUTSeye` hitomi), WITHOUT punching
-            # holes in opaque-queue clothing like Nisha `pants` (MainOpaquePlus, q=2450, random RGB).
-            _, z_pct, _, dom_zrgb_pct = _probe_image_alpha_and_bg(main_full, channel="A", max_samples=16000)
-            if z_pct >= 5.0:
+                cmds.setAttr(f"{shader}.{color_attr}", r, g, b, type="double3")
+
+            # --- Determine Transparency / Alpha Plug BEFORE Emission so Emission is 100% Alpha-Masked! ---
+            is_transparent = bool(mat.get("transparent", False))
+            # Guard against opaque toon_eyew_lod0 mistakenly flagged transparent in older v3.0 exports
+            if is_eye_white and not alpha_slot:
+                is_transparent = False
+
+            opacity_alpha_plug = None
+            resolved_alpha_mode = "opaque"
+
+            if is_eye_overlay:
+                contract = EYE_OVERLAY_SORT_CONTRACT[overlay_role]
+                _set_file_filter(main_file, int(contract["filter_type"]), float(contract["filter_size"]))
+                resolved_alpha_mode = explicit_alpha_mode or str(contract["alpha_mode"])
+
+                if alpha_full and alpha_meta_has is not False:
+                    if alpha_meta_has is True and not _is_zero_byte_file(alpha_full):
+                        alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                        _set_file_filter(alpha_file, int(contract["filter_type"]), float(contract["filter_size"]))
+                        is_transparent = True
+                        raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                    else:
+                        ok_a, _, z_pct, s_pct, _, err_a = _probe_image_alpha_and_bg_checked(alpha_full, channel=alpha_meta_ch)
+                        if not ok_a:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "overlay_opaque", detail=err_a)
+                        elif z_pct >= 0.5 or s_pct >= 0.5:
+                            alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                            _set_file_filter(alpha_file, int(contract["filter_type"]), float(contract["filter_size"]))
+                            is_transparent = True
+                            raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                            opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                            _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                elif main_file is not None:
+                    if main_meta_has is False:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "overlay_opaque")
+                        resolved_alpha_mode = "opaque"
+                    elif main_meta_has is True and not _is_zero_byte_file(base_tex_full):
+                        is_transparent = True
+                        raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                    else:
+                        ok_m, op_pct, _, sm_pct, _, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
+                        if not ok_m:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "overlay_opaque", detail=err_m)
+                        elif op_pct >= 99.5 and sm_pct < 0.5:
+                            _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "overlay_opaque")
+                        else:
+                            is_transparent = True
+                            raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                            if resolved_alpha_mode in ("cutout_soft", "mask") and op_pct >= 0.2:
+                                opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref)
+                            else:
+                                opacity_alpha_plug = raw_plug
+                            _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+            elif alpha_full and alpha_meta_has is not False:
+                if alpha_meta_has is True and not _is_zero_byte_file(alpha_full):
+                    alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                    raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                    resolved_alpha_mode = explicit_alpha_mode if explicit_alpha_mode in ("cutout_soft", "mask", "blend") else "mask"
+                    opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode == "cutout_soft" else raw_plug
+                    _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                else:
+                    ok_a, _, z_pct, s_pct, _, err_a = _probe_image_alpha_and_bg_checked(alpha_full, channel=alpha_meta_ch)
+                    if not ok_a:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_a)
+                    elif z_pct >= 0.5 or s_pct >= 0.5:
+                        alpha_file, _ = _create_file_node(alpha_full, f"{shd_name}_alpha", color_space="Raw")
+                        raw_plug = _file_alpha_plug(alpha_file, alpha_meta_ch)
+                        resolved_alpha_mode = explicit_alpha_mode if explicit_alpha_mode in ("cutout_soft", "mask", "blend") else "mask"
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode == "cutout_soft" else raw_plug
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+            elif explicit_alpha_mode in ("cutout_soft", "mask", "blend") and main_file is not None and (not is_body_skin) and (not is_eye_white):
+                if main_meta_has is False:
+                    _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "opaque_basic")
+                    resolved_alpha_mode = "opaque"
+                elif main_meta_has is True and not _is_zero_byte_file(base_tex_full):
+                    is_transparent = True
+                    raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                    resolved_alpha_mode = explicit_alpha_mode
+                    opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                    _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                else:
+                    ok_m, op_pct, _, sm_pct, _, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
+                    if not ok_m:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_m)
+                    elif op_pct >= 99.5 and sm_pct < 0.5 and not is_eye:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "opaque_basic")
+                    else:
+                        is_transparent = True
+                        raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                        resolved_alpha_mode = explicit_alpha_mode
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+            elif is_transparent and main_file is not None:
+                if main_meta_has is False:
+                    is_transparent = False
+                    resolved_alpha_mode = "opaque"
+                elif main_meta_has is True and not _is_zero_byte_file(base_tex_full):
+                    opacity_alpha_plug = _file_alpha_plug(main_file, main_meta_ch)
+                    resolved_alpha_mode = "blend"
+                    _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+                else:
+                    # Skip connecting opacity on solid MOD clothes/hair mistakenly exported as transparent
+                    ok_m, op_pct, _, sm_pct, _, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
+                    if not ok_m:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_m)
+                        is_transparent = False
+                    elif op_pct >= 98.5 and sm_pct < 0.5 and not is_eye:
+                        is_transparent = False
+                    else:
+                        opacity_alpha_plug = _file_alpha_plug(main_file, main_meta_ch)
+                        resolved_alpha_mode = "blend"
+                        _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+            elif (not is_transparent) and main_file is not None and (not is_body_skin) and (not is_eye_white):
                 rq_raw = mat.get("renderQueue")
                 render_q = int(rq_raw) if rq_raw is not None else -1
-                cutoff_raw = mat.get("cutoff")
-                kk_cutoff_raw = kk_props.get("_Cutoff")
-                has_cutoff = (
-                    (cutoff_raw is not None and float(cutoff_raw) > 0.0)
-                    or (kk_cutoff_raw is not None and float(kk_cutoff_raw) > 0.0)
-                )
-                is_cutout_queue = (render_q >= 2451) and has_cutoff
-                is_sparse_overlay = (z_pct > 90.0) and (dom_zrgb_pct >= 90.0)
-                if is_eye_iris or is_eyeline_or_brow or is_cutout_queue or is_sparse_overlay:
-                    is_transparent = True
-                    opacity_alpha_plug = f"{main_file}.outAlpha"
-                    _connect_opacity(shader, main_file, "outAlpha", use_std)
-        elif is_noseline and main_file is None and (r + g + b) < 0.05:
-            # Untextured pure-black noseline mesh card would show as solid black bar across nose -> hide cleanly
-            if use_std:
-                cmds.setAttr(f"{shader}.opacity", 0.0, 0.0, 0.0, type="double3")
-            else:
-                cmds.setAttr(f"{shader}.transparency", 1.0, 1.0, 1.0, type="double3")
-
-        # --- Configure Koikatsu Anime Surface Shading ---
-        if is_anime:
-            if is_eye_iris:
-                cmds.setAttr(f"{shader}.base", 0.52)
-                cmds.setAttr(f"{shader}.specular", 0.30)
-                cmds.setAttr(f"{shader}.specularRoughness", 0.14)
-                cmds.setAttr(f"{shader}.coat", 0.35)
-                cmds.setAttr(f"{shader}.coatRoughness", 0.08)
-                emit_weight = 0.58
-                if eye_params is not None:
-                    sr_eye = cmds.shadingNode("setRange", asUtility=True, name=f"{shd_name}_eyeGlowSR")
-                    cmds.setAttr(f"{sr_eye}.oldMinX", 0.0); cmds.setAttr(f"{sr_eye}.oldMaxX", 1.0)
-                    cmds.setAttr(f"{sr_eye}.minX", 0.04); cmds.setAttr(f"{sr_eye}.maxX", 0.35)
-                    cmds.setAttr(f"{sr_eye}.oldMinY", 0.0); cmds.setAttr(f"{sr_eye}.oldMaxY", 1.0)
-                    cmds.setAttr(f"{sr_eye}.minY", 0.26); cmds.setAttr(f"{sr_eye}.maxY", 0.58)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{sr_eye}.valueX", force=True)
-                    cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{sr_eye}.valueY", force=True)
-                    cmds.connectAttr(f"{sr_eye}.outValueX", f"{shader}.coat", force=True)
-                    cmds.connectAttr(f"{sr_eye}.outValueY", f"{shader}.emission", force=True)
-            elif is_eye:
-                cmds.setAttr(f"{shader}.base", 0.65)
-                cmds.setAttr(f"{shader}.specular", 0.12)
-                cmds.setAttr(f"{shader}.specularRoughness", 0.35)
-                emit_weight = 0.42
-            elif is_skin:
-                # Bright, luminous, silky Koikatsu anime skin (VP2-safe: NO dark VP2 SSS and NO broken DXT5nm bump2d!)
-                base_rough = max(0.34, min(0.50, 0.45 - 0.12 * spec_pow))
-                base_coat = (0.06 + 0.08 * max(0.0, min(1.0, nip_spec))) if is_body_skin else 0.04
-                cmds.setAttr(f"{shader}.base", 0.88)
-                cmds.setAttr(f"{shader}.diffuseRoughness", 0.0)
-                cmds.setAttr(f"{shader}.specular", 0.16)
-                cmds.setAttr(f"{shader}.specularRoughness", base_rough)
-                cmds.setAttr(f"{shader}.subsurface", 0.0)
-                cmds.setAttr(f"{shader}.coat", base_coat)
-                cmds.setAttr(f"{shader}.coatRoughness", 0.32)
-                emit_weight = 0.40
-                if skin_params is not None:
-                    sr_sw = cmds.shadingNode("setRange", asUtility=True, name=f"{shd_name}_sweatSR")
-                    cmds.setAttr(f"{sr_sw}.oldMin", 0.0, 0.0, 0.0, type="double3")
-                    cmds.setAttr(f"{sr_sw}.oldMax", 1.0, 1.0, 1.0, type="double3")
-                    cmds.setAttr(f"{sr_sw}.min", base_rough, base_coat, 0.32, type="double3")
-                    cmds.setAttr(f"{sr_sw}.max", 0.14, 0.68, 0.08, type="double3")
-                    for ax in ("X", "Y", "Z"):
-                        cmds.connectAttr(f"{skin_params}.SweatGloss", f"{sr_sw}.value{ax}", force=True)
-                    cmds.connectAttr(f"{sr_sw}.outValueX", f"{shader}.specularRoughness", force=True)
-                    cmds.connectAttr(f"{sr_sw}.outValueY", f"{shader}.coat", force=True)
-                    cmds.connectAttr(f"{sr_sw}.outValueZ", f"{shader}.coatRoughness", force=True)
-            elif is_hair:
-                cmds.setAttr(f"{shader}.base", 0.72)
-                cmds.setAttr(f"{shader}.specular", 0.18)
-                cmds.setAttr(f"{shader}.specularRoughness", 0.32)
-                emit_weight = 0.30
-            elif is_dark_maintex and matcap_plug is not None:
-                cmds.setAttr(f"{shader}.base", 0.60)
-                cmds.setAttr(f"{shader}.specular", 0.78)
-                cmds.setAttr(f"{shader}.specularRoughness", 0.12)
-                cmds.setAttr(f"{shader}.coat", 0.85)
-                cmds.setAttr(f"{shader}.coatRoughness", 0.06)
-                if sum(float(x) for x in high_col[:3]) > 0.05:
-                    cmds.setAttr(f"{shader}.specularColor", float(high_col[0]), float(high_col[1]), float(high_col[2]), type="double3")
-                emit_weight = 0.75
-            else:
-                cmds.setAttr(f"{shader}.base", 0.74)
-                cmds.setAttr(f"{shader}.specular", 0.08)
-                cmds.setAttr(f"{shader}.specularRoughness", 0.58)
-                emit_weight = 0.28
-
-            if not cmds.listConnections(f"{shader}.emission", s=True, d=False):
-                cmds.setAttr(f"{shader}.emission", emit_weight)
-            emit_rgb_plug = None
-            if albedo_plug:
-                if is_skin:
-                    # Warm peach facingRatio rim/shadow tint (gives authentic Koikatsu studio skin glow!)
-                    si = cmds.shadingNode("samplerInfo", asUtility=True, name=f"{shd_name}_rimSI")
-                    rmp = cmds.shadingNode("ramp", asTexture=True, name=f"{shd_name}_skinRimRamp")
-                    cmds.setAttr(f"{rmp}.type", 0)  # V ramp
-                    cmds.setAttr(f"{rmp}.colorEntryList[0].position", 0.0)
-                    cmds.setAttr(f"{rmp}.colorEntryList[0].color", 1.0, 0.86, 0.84, type="double3")  # grazing peach rim
-                    cmds.setAttr(f"{rmp}.colorEntryList[1].position", 0.55)
-                    cmds.setAttr(f"{rmp}.colorEntryList[1].color", max(0.76, sr), max(0.68, sg_c), max(0.66, sb), type="double3")
-                    cmds.connectAttr(f"{si}.facingRatio", f"{rmp}.vCoord", force=True)
-
-                    em_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_animeFill")
-                    cmds.connectAttr(albedo_plug, f"{em_mul}.input1", force=True)
-                    cmds.connectAttr(f"{rmp}.outColor", f"{em_mul}.input2", force=True)
-                    emit_rgb_plug = f"{em_mul}.output"
+                if main_meta_has is False:
+                    resolved_alpha_mode = "opaque"
+                elif explicit_alpha_mode == "opaque" and (not is_eye_iris) and render_q < 2400:
+                    resolved_alpha_mode = "opaque"
                 else:
-                    em_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_animeFill")
-                    cmds.connectAttr(albedo_plug, f"{em_mul}.input1", force=True)
-                    cmds.setAttr(f"{em_mul}.input2", max(0.68, sr), max(0.68, sg_c), max(0.68, sb), type="double3")
-                    emit_rgb_plug = f"{em_mul}.output"
+                    # Auto-wire transparency for unflagged eye/cutout/sparse stylized overlays (e.g. Nisha
+                    # `mf_m_primmaterial` borrowing toon_eyew_lod0, HK416 `KKUTSeye` hitomi), WITHOUT punching
+                    # holes in opaque-queue clothing like Nisha `pants` (MainOpaquePlus, q=2450, random RGB).
+                    ok_m, _, z_pct, _, dom_zrgb_pct, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch, max_samples=16000)
+                    if not ok_m:
+                        _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_m)
+                    elif z_pct >= 5.0:
+                        cutoff_raw = mat.get("cutoff")
+                        kk_cutoff_raw = kk_props.get("_Cutoff")
+                        has_cutoff = (
+                            (cutoff_raw is not None and _safe_float(cutoff_raw) > 0.0)
+                            or (kk_cutoff_raw is not None and _safe_float(kk_cutoff_raw) > 0.0)
+                        )
+                        is_cutout_queue = (render_q >= 2451) and has_cutoff
+                        is_sparse_overlay = (z_pct > 90.0) and (dom_zrgb_pct >= 90.0)
+                        if is_eye_iris or is_cutout_queue or is_sparse_overlay:
+                            is_transparent = True
+                            opacity_alpha_plug = _file_alpha_plug(main_file, main_meta_ch)
+                            resolved_alpha_mode = "mask" if is_cutout_queue else "blend"
+                            _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
+            elif (is_noseline and main_file is None and (r + g + b) < 0.05) or (is_gageye and main_file is None):
+                # Untextured noseline or empty gageye card -> hide cleanly in VP2 and log
+                if use_std:
+                    cmds.setAttr(f"{shader}.opacity", 0.0, 0.0, 0.0, type="double3")
+                else:
+                    cmds.setAttr(f"{shader}.transparency", 1.0, 1.0, 1.0, type="double3")
+                resolved_alpha_mode = "blend"
+                _append_fallback_entry(ledger, idx, raw_name, shader_raw, "missing_maintex", "hidden_empty_card")
 
-                if matcap_plug is not None and not is_dark_maintex and matcap_blend_add >= 0.5:
-                    mc_sc = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_mcAddScale")
-                    cmds.connectAttr(matcap_plug, f"{mc_sc}.input1", force=True)
-                    cmds.setAttr(f"{mc_sc}.input2", 0.45, 0.45, 0.45, type="double3")
-                    pma_mc = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_mcAddSum")
-                    cmds.setAttr(f"{pma_mc}.operation", 1)
-                    cmds.connectAttr(emit_rgb_plug, f"{pma_mc}.input3D[0]", force=True)
-                    cmds.connectAttr(f"{mc_sc}.output", f"{pma_mc}.input3D[1]", force=True)
-                    emit_rgb_plug = f"{pma_mc}.output3D"
+            if is_eye_iris and main_file is not None:
+                _set_file_filter(main_file, 1, 0.35)
 
-                # CRITICAL: Mask emissionColor by alpha on ALL transparent shaders so Viewport 2.0
-                # NEVER renders bright opaque squares over eyes / lace / tears!
-                if opacity_alpha_plug:
-                    em_mask = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_emitAlphaMask")
-                    cmds.connectAttr(emit_rgb_plug, f"{em_mask}.input1", force=True)
-                    for ch in ("X", "Y", "Z"):
-                        cmds.connectAttr(opacity_alpha_plug, f"{em_mask}.input2{ch}", force=True)
-                    emit_rgb_plug = f"{em_mask}.output"
+            if missing_alpha_slots and opacity_alpha_plug is None:
+                _append_fallback_entry(
+                    ledger, idx, raw_name, shader_raw, "missing_alpha_channel", "opaque_basic",
+                    detail=", ".join(missing_alpha_slots), missing_slots=missing_alpha_slots,
+                )
 
-                cmds.connectAttr(emit_rgb_plug, f"{shader}.emissionColor", force=True)
+            # --- Configure Koikatsu Anime Surface Shading ---
+            if is_anime:
+                if is_eye_iris:
+                    cmds.setAttr(f"{shader}.base", 0.52)
+                    cmds.setAttr(f"{shader}.specular", 0.30)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.14)
+                    cmds.setAttr(f"{shader}.coat", 0.35)
+                    cmds.setAttr(f"{shader}.coatRoughness", 0.08)
+                    emit_weight = 0.58
+                    if eye_params is not None:
+                        sr_eye = cmds.shadingNode("setRange", asUtility=True, name=f"{shd_name}_eyeGlowSR")
+                        cmds.setAttr(f"{sr_eye}.oldMinX", 0.0); cmds.setAttr(f"{sr_eye}.oldMaxX", 1.0)
+                        cmds.setAttr(f"{sr_eye}.minX", 0.04); cmds.setAttr(f"{sr_eye}.maxX", 0.35)
+                        cmds.setAttr(f"{sr_eye}.oldMinY", 0.0); cmds.setAttr(f"{sr_eye}.oldMaxY", 1.0)
+                        cmds.setAttr(f"{sr_eye}.minY", 0.26); cmds.setAttr(f"{sr_eye}.maxY", 0.58)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{sr_eye}.valueX", force=True)
+                        cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{sr_eye}.valueY", force=True)
+                        cmds.connectAttr(f"{sr_eye}.outValueX", f"{shader}.coat", force=True)
+                        cmds.connectAttr(f"{sr_eye}.outValueY", f"{shader}.emission", force=True)
+                elif overlay_role == "namida":
+                    cmds.setAttr(f"{shader}.base", 0.55)
+                    cmds.setAttr(f"{shader}.specular", 0.38)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.10)
+                    cmds.setAttr(f"{shader}.coat", 0.40)
+                    cmds.setAttr(f"{shader}.coatRoughness", 0.06)
+                    emit_weight = 0.32
+                elif overlay_role == "kage":
+                    cmds.setAttr(f"{shader}.base", 0.85)
+                    cmds.setAttr(f"{shader}.specular", 0.0)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.95)
+                    cmds.setAttr(f"{shader}.coat", 0.0)
+                    emit_weight = 0.12
+                elif overlay_role in ("eyeline", "eyelash"):
+                    cmds.setAttr(f"{shader}.base", 0.78)
+                    cmds.setAttr(f"{shader}.specular", 0.0)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.95)
+                    cmds.setAttr(f"{shader}.coat", 0.0)
+                    emit_weight = 0.25
+                elif overlay_role == "mayuge":
+                    cmds.setAttr(f"{shader}.base", 0.78)
+                    cmds.setAttr(f"{shader}.specular", 0.0)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.95)
+                    cmds.setAttr(f"{shader}.coat", 0.0)
+                    emit_weight = 0.28
+                elif is_eye:
+                    cmds.setAttr(f"{shader}.base", 0.65)
+                    cmds.setAttr(f"{shader}.specular", 0.12)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.35)
+                    emit_weight = 0.42
+                elif is_skin:
+                    # Bright, luminous, silky Koikatsu anime skin (VP2-safe: NO dark VP2 SSS and NO broken DXT5nm bump2d!)
+                    base_rough = max(0.34, min(0.50, 0.45 - 0.12 * spec_pow))
+                    base_coat = (0.06 + 0.08 * max(0.0, min(1.0, nip_spec))) if is_body_skin else 0.04
+                    cmds.setAttr(f"{shader}.base", 0.88)
+                    cmds.setAttr(f"{shader}.diffuseRoughness", 0.0)
+                    cmds.setAttr(f"{shader}.specular", 0.16)
+                    cmds.setAttr(f"{shader}.specularRoughness", base_rough)
+                    cmds.setAttr(f"{shader}.subsurface", 0.0)
+                    cmds.setAttr(f"{shader}.coat", base_coat)
+                    cmds.setAttr(f"{shader}.coatRoughness", 0.32)
+                    emit_weight = 0.40
+                    if skin_params is not None:
+                        sr_sw = cmds.shadingNode("setRange", asUtility=True, name=f"{shd_name}_sweatSR")
+                        cmds.setAttr(f"{sr_sw}.oldMin", 0.0, 0.0, 0.0, type="double3")
+                        cmds.setAttr(f"{sr_sw}.oldMax", 1.0, 1.0, 1.0, type="double3")
+                        cmds.setAttr(f"{sr_sw}.min", base_rough, base_coat, 0.32, type="double3")
+                        cmds.setAttr(f"{sr_sw}.max", 0.14, 0.68, 0.08, type="double3")
+                        for ax in ("X", "Y", "Z"):
+                            cmds.connectAttr(f"{skin_params}.SweatGloss", f"{sr_sw}.value{ax}", force=True)
+                        cmds.connectAttr(f"{sr_sw}.outValueX", f"{shader}.specularRoughness", force=True)
+                        cmds.connectAttr(f"{sr_sw}.outValueY", f"{shader}.coat", force=True)
+                        cmds.connectAttr(f"{sr_sw}.outValueZ", f"{shader}.coatRoughness", force=True)
+                elif is_hair:
+                    cmds.setAttr(f"{shader}.base", 0.72)
+                    cmds.setAttr(f"{shader}.specular", 0.18)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.32)
+                    emit_weight = 0.30
+                elif is_dark_maintex and matcap_plug is not None:
+                    cmds.setAttr(f"{shader}.base", 0.60)
+                    cmds.setAttr(f"{shader}.specular", 0.78)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.12)
+                    cmds.setAttr(f"{shader}.coat", 0.85)
+                    cmds.setAttr(f"{shader}.coatRoughness", 0.06)
+                    if sum(float(x) for x in high_col[:3]) > 0.05:
+                        cmds.setAttr(f"{shader}.specularColor", float(high_col[0]), float(high_col[1]), float(high_col[2]), type="double3")
+                    emit_weight = 0.75
+                else:
+                    cmds.setAttr(f"{shader}.base", 0.74)
+                    cmds.setAttr(f"{shader}.specular", 0.08)
+                    cmds.setAttr(f"{shader}.specularRoughness", 0.58)
+                    emit_weight = 0.28
+
+                if not cmds.listConnections(f"{shader}.emission", s=True, d=False):
+                    cmds.setAttr(f"{shader}.emission", emit_weight)
+                emit_rgb_plug = None
+                if albedo_plug:
+                    if is_skin:
+                        # Warm peach facingRatio rim/shadow tint (gives authentic Koikatsu studio skin glow!)
+                        si = cmds.shadingNode("samplerInfo", asUtility=True, name=f"{shd_name}_rimSI")
+                        rmp = cmds.shadingNode("ramp", asTexture=True, name=f"{shd_name}_skinRimRamp")
+                        cmds.setAttr(f"{rmp}.type", 0)  # V ramp
+                        cmds.setAttr(f"{rmp}.colorEntryList[0].position", 0.0)
+                        cmds.setAttr(f"{rmp}.colorEntryList[0].color", 1.0, 0.86, 0.84, type="double3")  # grazing peach rim
+                        cmds.setAttr(f"{rmp}.colorEntryList[1].position", 0.55)
+                        cmds.setAttr(f"{rmp}.colorEntryList[1].color", max(0.76, sr), max(0.68, sg_c), max(0.66, sb), type="double3")
+                        cmds.connectAttr(f"{si}.facingRatio", f"{rmp}.vCoord", force=True)
+
+                        em_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_animeFill")
+                        cmds.connectAttr(albedo_plug, f"{em_mul}.input1", force=True)
+                        cmds.connectAttr(f"{rmp}.outColor", f"{em_mul}.input2", force=True)
+                        emit_rgb_plug = f"{em_mul}.output"
+                    else:
+                        em_mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_animeFill")
+                        cmds.connectAttr(albedo_plug, f"{em_mul}.input1", force=True)
+                        cmds.setAttr(f"{em_mul}.input2", max(0.68, sr), max(0.68, sg_c), max(0.68, sb), type="double3")
+                        emit_rgb_plug = f"{em_mul}.output"
+
+                    if matcap_plug is not None and not is_dark_maintex and matcap_blend_add >= 0.5:
+                        mc_sc = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_mcAddScale")
+                        cmds.connectAttr(matcap_plug, f"{mc_sc}.input1", force=True)
+                        cmds.setAttr(f"{mc_sc}.input2", 0.45, 0.45, 0.45, type="double3")
+                        pma_mc = cmds.shadingNode("plusMinusAverage", asUtility=True, name=f"{shd_name}_mcAddSum")
+                        cmds.setAttr(f"{pma_mc}.operation", 1)
+                        cmds.connectAttr(emit_rgb_plug, f"{pma_mc}.input3D[0]", force=True)
+                        cmds.connectAttr(f"{mc_sc}.output", f"{pma_mc}.input3D[1]", force=True)
+                        emit_rgb_plug = f"{pma_mc}.output3D"
+
+                    # CRITICAL: Mask emissionColor by alpha on ALL transparent shaders so Viewport 2.0
+                    # NEVER renders bright opaque squares over eyes / lace / tears!
+                    if opacity_alpha_plug:
+                        em_mask = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_emitAlphaMask")
+                        cmds.connectAttr(emit_rgb_plug, f"{em_mask}.input1", force=True)
+                        for ch in ("X", "Y", "Z"):
+                            cmds.connectAttr(opacity_alpha_plug, f"{em_mask}.input2{ch}", force=True)
+                        emit_rgb_plug = f"{em_mask}.output"
+
+                    cmds.connectAttr(emit_rgb_plug, f"{shader}.emissionColor", force=True)
+                else:
+                    cmds.setAttr(f"{shader}.emissionColor", r * sr, g * sg_c, b * sb, type="double3")
+            elif use_std:
+                cmds.setAttr(f"{shader}.base", 1.0)
+                cmds.setAttr(f"{shader}.specular", 0.12)
+                cmds.setAttr(f"{shader}.specularRoughness", 0.55)
             else:
-                cmds.setAttr(f"{shader}.emissionColor", r * sr, g * sg_c, b * sb, type="double3")
-        elif use_std:
-            cmds.setAttr(f"{shader}.base", 1.0)
-            cmds.setAttr(f"{shader}.specular", 0.12)
-            cmds.setAttr(f"{shader}.specularRoughness", 0.55)
-        else:
-            cmds.setAttr(f"{shader}.ambientColor", 0.25, 0.25, 0.25, type="double3")
+                cmds.setAttr(f"{shader}.ambientColor", 0.25, 0.25, 0.25, type="double3")
 
-        # NOTE: Do NOT feed Unity DXT5nm _NormalMap.outAlpha into bump2d(bumpInterp=1) on anime skin!
-        # Unity's DXT5nm stores X in Alpha and Y in Green (with B=0.25), and feeding scalar outAlpha into
-        # Tangent Space bump2d bends every body normal ~90 deg sideways -> pitch-black skin in Maya Viewport 2.0!
+            # NOTE: Do NOT feed Unity DXT5nm _NormalMap.outAlpha into bump2d(bumpInterp=1) on anime skin!
+            # Unity's DXT5nm stores X in Alpha and Y in Green (with B=0.25), and feeding scalar outAlpha into
+            # Tangent Space bump2d bends every body normal ~90 deg sideways -> pitch-black skin in Maya Viewport 2.0!
 
-        _store_kk_material_metadata(
-            shader, mat, base_dir, (sr, sg_c, sb),
-            matcap_enabled=matcap_active,
-            matcap_path=matcap_full,
-            matcap_mask_path=matcap_mask_full,
-            matcap_col=matcap_col,
-            matcap_blend_add=matcap_blend_add,
-            is_dark_maintex=is_dark_maintex,
-            emissive_path=emissive_full,
-            emissive_col=emissive_col,
-            rim_col=rim_col,
-            high_col=high_col,
-        )
+            if is_eye_overlay:
+                _register_overlay_material_group(prefix, overlay_role, shader)
 
-        sg_map[idx] = sg
-        shader_map[idx] = shader
+            _store_kk_material_metadata(
+                shader, mat, base_dir, (sr, sg_c, sb),
+                matcap_enabled=matcap_active,
+                matcap_path=matcap_full,
+                matcap_mask_path=matcap_mask_full,
+                matcap_col=matcap_col,
+                matcap_blend_add=matcap_blend_add,
+                is_dark_maintex=is_dark_maintex,
+                emissive_path=emissive_full,
+                emissive_col=emissive_col,
+                rim_col=rim_col,
+                high_col=high_col,
+                overlay_role=overlay_role,
+                alpha_mode=resolved_alpha_mode,
+                outline_exclude=bool(is_eye or is_noseline or is_gageye or opacity_alpha_plug),
+                used_baked_tex=used_baked_tex,
+                baked_tex_path=baked_full,
+                fallback_reason=fallback_reason,
+            )
 
+            sg_map[idx] = sg
+            shader_map[idx] = shader
+        except Exception as exc:
+            fb_sg, fb_shd = _build_emergency_fallback_material(
+                mat, base_dir, prefix, use_std, idx, raw_name, shader_raw, str(exc), ledger
+            )
+            sg_map[idx] = fb_sg
+            shader_map[idx] = fb_shd
+
+    _LAST_FALLBACK_LEDGER[:] = [
+        {**item, "detail": dict(item["detail"])} if isinstance(item.get("detail"), dict) else dict(item)
+        for item in ledger
+    ]
     return sg_map, shader_map
 
 
@@ -878,14 +1642,20 @@ def _store_kk_material_metadata(
     emissive_col: Optional[List[float]] = None,
     rim_col: Optional[List[float]] = None,
     high_col: Optional[List[float]] = None,
+    overlay_role: str = "",
+    alpha_mode: str = "opaque",
+    outline_exclude: bool = False,
+    used_baked_tex: bool = False,
+    baked_tex_path: str = "",
+    fallback_reason: str = "",
 ) -> None:
     """Persist original Koikatsu shader/PBR properties on the shader node for auto Arnold profiling.
 
     Forward-compatible with future exporter fields: `metallic`, `smoothness`,
     `textures._MetallicGlossMap`, and `textures._SpecGlossMap`.
     """
-    spec_col = mat.get("specColor", [1.0, 1.0, 1.0, 1.0]) or [1.0, 1.0, 1.0]
-    textures = mat.get("textures", {}) or {}
+    spec_col = _safe_rgba(mat.get("specColor"))
+    textures = mat.get("textures") if isinstance(mat.get("textures"), dict) else {}
 
     def _add_str(attr: str, val: str) -> None:
         if not cmds.attributeQuery(attr, node=shader, exists=True):
@@ -906,19 +1676,19 @@ def _store_kk_material_metadata(
 
     def _resolve_tex(key: str) -> str:
         rel = textures.get(key, "")
-        if not rel:
+        if not isinstance(rel, str) or not rel:
             return ""
         full = os.path.join(base_dir, rel.replace("/", os.sep))
         return full.replace("\\", "/") if os.path.isfile(full) else ""
 
     _add_str("kkShader", str(mat.get("shader", "")))
-    _add_dbl("kkSpecularPower", float(mat.get("specularPower", 0.2)))
-    _add_dbl("kkGloss", float(mat.get("gloss", 0.5)))
-    _add_dbl("kkRimPower", float(mat.get("rimPower", 0.0)))
+    _add_dbl("kkSpecularPower", _safe_float(mat.get("specularPower", 0.2), 0.2))
+    _add_dbl("kkGloss", _safe_float(mat.get("gloss", 0.5), 0.5))
+    _add_dbl("kkRimPower", _safe_float(mat.get("rimPower", 0.0), 0.0))
     _add_rgb("kkShadowColor", shadow_rgb)
-    _add_rgb("kkSpecColor", (float(spec_col[0]), float(spec_col[1]), float(spec_col[2])))
-    _add_dbl("kkMetallic", float(mat["metallic"]) if mat.get("metallic") is not None else -1.0)
-    _add_dbl("kkSmoothness", float(mat["smoothness"]) if mat.get("smoothness") is not None else -1.0)
+    _add_rgb("kkSpecColor", (spec_col[0], spec_col[1], spec_col[2]))
+    _add_dbl("kkMetallic", _safe_float(mat.get("metallic"), -1.0) if mat.get("metallic") is not None else -1.0)
+    _add_dbl("kkSmoothness", _safe_float(mat.get("smoothness"), -1.0) if mat.get("smoothness") is not None else -1.0)
     _add_str("kkMetallicMapPath", _resolve_tex("_MetallicGlossMap"))
     _add_str("kkSpecGlossMapPath", _resolve_tex("_SpecGlossMap"))
     _add_dbl("kkMatCapEnabled", 1.0 if matcap_enabled else 0.0)
@@ -935,19 +1705,41 @@ def _store_kk_material_metadata(
     _add_rgb("kkRimLightColor", (float(rm_c[0]), float(rm_c[1]), float(rm_c[2])))
     hi_c = high_col or [1.0, 1.0, 1.0]
     _add_rgb("kkHighColor", (float(hi_c[0]), float(hi_c[1]), float(hi_c[2])))
+    contract_info = EYE_OVERLAY_SORT_CONTRACT.get(overlay_role, {})
+    _add_str("kkOverlayRole", overlay_role)
+    _add_dbl("kkSortOrder", float(contract_info.get("sort_order", 0)))
+    _add_str("kkAlphaMode", alpha_mode)
+    _add_dbl("kkOutlineExclude", 1.0 if outline_exclude else 0.0)
+    _add_dbl("kkUsedBakedTex", 1.0 if used_baked_tex else 0.0)
+    _add_str("kkBakedTexPath", baked_tex_path.replace("\\", "/") if baked_tex_path else "")
+    _add_str("kkFallbackReason", fallback_reason)
+    lc = _safe_rgba(mat.get("lineColor"), (0.12, 0.08, 0.10, 1.0))
+    _add_rgb("kkLineColor", (lc[0], lc[1], lc[2]))
+    _add_dbl("kkLineWidth", _safe_float(mat.get("lineWidth", -1.0), -1.0))
+    kw_list = mat.get("shaderKeywords") or []
+    has_outline_kw = isinstance(kw_list, (list, tuple)) and ("_OUTLINE_ON" in kw_list)
+    _add_dbl("kkOutlineOn", 1.0 if has_outline_kw else -1.0)
+    cull_val = _safe_float(mat.get("cull", -1.0), -1.0)
+    _add_dbl("kkCull", cull_val)
+    _add_dbl("kkDoubleSided", 1.0 if (bool(mat.get("doubleSided", False)) or cull_val == 0.0) else 0.0)
+    _add_dbl("kkAlphaTestRef", _safe_float(mat.get("alphaTestRef", -1.0), -1.0))
 
 
-def _connect_opacity(shader: str, file_node: str, channel: str, use_std: bool) -> None:
+def _connect_opacity_plug(shader: str, alpha_plug: str, use_std: bool) -> None:
     if use_std:
-        cmds.connectAttr(f"{file_node}.{channel}", f"{shader}.opacityR", force=True)
-        cmds.connectAttr(f"{file_node}.{channel}", f"{shader}.opacityG", force=True)
-        cmds.connectAttr(f"{file_node}.{channel}", f"{shader}.opacityB", force=True)
+        cmds.connectAttr(alpha_plug, f"{shader}.opacityR", force=True)
+        cmds.connectAttr(alpha_plug, f"{shader}.opacityG", force=True)
+        cmds.connectAttr(alpha_plug, f"{shader}.opacityB", force=True)
     else:
         rev = cmds.shadingNode("reverse", asUtility=True, name=f"{shader}_alphaRev")
-        cmds.connectAttr(f"{file_node}.{channel}", f"{rev}.inputX", force=True)
+        cmds.connectAttr(alpha_plug, f"{rev}.inputX", force=True)
         cmds.connectAttr(f"{rev}.outputX", f"{shader}.transparencyR", force=True)
         cmds.connectAttr(f"{rev}.outputX", f"{shader}.transparencyG", force=True)
         cmds.connectAttr(f"{rev}.outputX", f"{shader}.transparencyB", force=True)
+
+
+def _connect_opacity(shader: str, file_node: str, channel: str, use_std: bool) -> None:
+    _connect_opacity_plug(shader, f"{file_node}.{channel}", use_std)
 
 
 def wire_body_alpha_mask_switcher(
@@ -1138,3 +1930,440 @@ def switch_skin_render_preset(prefix: Optional[str] = None, mode: str = "arnold"
         except Exception:
             pass
     return count
+
+
+def apply_eye_overlay_sort_contract(
+    prefix: Optional[str] = None,
+    shader_map: Optional[Dict[int, str]] = None,
+    configure_vp2: bool = True,
+) -> dict:
+    """Apply eye-overlay shadow/reflection isolation and VP2 Depth Peeling sorting contract."""
+    candidates: List[str] = []
+    if isinstance(shader_map, dict) and shader_map:
+        candidates = [s for s in shader_map.values() if s and cmds.objExists(s)]
+    else:
+        candidates = cmds.ls("*.kkOverlayRole", objectsOnly=True) or []
+
+    role_counts: Dict[str, int] = {}
+    shapes_updated = 0
+    seen_shapes: set = set()
+
+    for shd in candidates:
+        if not _shader_matches_prefix(shd, prefix):
+            continue
+        if not cmds.attributeQuery("kkOverlayRole", node=shd, exists=True):
+            continue
+        role = str(cmds.getAttr(f"{shd}.kkOverlayRole") or "").strip().lower()
+        if role not in EYE_OVERLAY_SORT_CONTRACT:
+            continue
+        role_counts[role] = role_counts.get(role, 0) + 1
+        contract = EYE_OVERLAY_SORT_CONTRACT[role]
+        if bool(contract.get("casts_shadows", True)):
+            continue
+        for sg in cmds.listConnections(f"{shd}.outColor", s=False, d=True, type="shadingEngine") or []:
+            for member in cmds.sets(sg, q=True) or []:
+                base = member.split(".f[")[0]
+                if not cmds.objExists(base):
+                    continue
+                shapes = [base] if cmds.nodeType(base) == "mesh" else (cmds.listRelatives(base, shapes=True, fullPath=True) or [])
+                for shp in shapes:
+                    if shp in seen_shapes or cmds.nodeType(shp) != "mesh":
+                        continue
+                    seen_shapes.add(shp)
+                    for attr, val in (
+                        ("castsShadows", 0),
+                        ("receiveShadows", 0),
+                        ("visibleInReflections", 0),
+                        ("visibleInRefractions", 0),
+                        ("aiOpaque", 0),
+                    ):
+                        if cmds.attributeQuery(attr, node=shp, exists=True):
+                            try:
+                                cmds.setAttr(f"{shp}.{attr}", val)
+                            except Exception:
+                                pass
+                    shapes_updated += 1
+
+    if configure_vp2:
+        setup_anime_viewport(transparency_algo=3, transparency_quality=1.0)
+
+    sorted_roles = sorted(EYE_OVERLAY_SORT_CONTRACT.items(), key=lambda kv: int(kv[1]["sort_order"]))
+    return {
+        "roles": role_counts,
+        "shapes_updated": shapes_updated,
+        "sort_order": [r for r, _ in sorted_roles],
+    }
+
+
+def _tag_vp2_outline_node(node: str, prefix: str) -> None:
+    if not cmds.attributeQuery("kkVp2OutlineOwned", node=node, exists=True):
+        cmds.addAttr(node, longName="kkVp2OutlineOwned", attributeType="bool", defaultValue=True)
+    cmds.setAttr(f"{node}.kkVp2OutlineOwned", True)
+    if not cmds.attributeQuery("kkVp2OutlinePrefix", node=node, exists=True):
+        cmds.addAttr(node, longName="kkVp2OutlinePrefix", dataType="string")
+    cmds.setAttr(f"{node}.kkVp2OutlinePrefix", prefix, type="string")
+
+
+def remove_vp2_toon_outlines(prefix: Optional[str] = None) -> int:
+    """Remove VP2 inverted-hull outline nodes, strictly scoped to `prefix` when provided."""
+    nodes = cmds.ls("*.kkVp2OutlineOwned", objectsOnly=True, long=True) or []
+    targets: List[str] = []
+    for n in nodes:
+        if not cmds.objExists(n):
+            continue
+        if prefix is not None:
+            if not cmds.attributeQuery("kkVp2OutlinePrefix", node=n, exists=True):
+                continue
+            if str(cmds.getAttr(f"{n}.kkVp2OutlinePrefix") or "") != prefix:
+                continue
+        targets.append(n)
+    if not targets:
+        return 0
+    # Delete deepest DAG paths first, then DG nodes
+    targets.sort(key=lambda p: p.count("|"), reverse=True)
+    deleted = 0
+    for n in targets:
+        if cmds.objExists(n):
+            try:
+                cmds.delete(n)
+                deleted += 1
+            except Exception:
+                pass
+    return deleted
+
+
+def _build_flipped_token_set(winding_flipped_meshes: Optional[List[str]]) -> set:
+    tokens = set()
+    for fm in winding_flipped_meshes or []:
+        if not fm:
+            continue
+        s = str(fm)
+        tokens.add(s)
+        short = s.split("|")[-1]
+        tokens.add(short)
+        tokens.add(short.split(":")[-1])
+    return tokens
+
+
+def _shape_matches_flipped(src_shape: str, parent_xform: str, flipped_tokens: set) -> bool:
+    if not flipped_tokens:
+        return False
+    for cand in (src_shape, parent_xform):
+        if not cand:
+            continue
+        short = cand.split("|")[-1]
+        if cand in flipped_tokens or short in flipped_tokens or short.split(":")[-1] in flipped_tokens:
+            return True
+    return False
+
+
+def _is_shader_transparent_or_cutout(shd: str) -> bool:
+    if cmds.attributeQuery("kkAlphaMode", node=shd, exists=True):
+        am = str(cmds.getAttr(f"{shd}.kkAlphaMode") or "").strip().lower()
+        if am in ("cutout_soft", "mask", "blend"):
+            return True
+    return any(
+        cmds.listConnections(f"{shd}.{p}", s=True, d=False)
+        for p in ("opacity", "opacityR", "transparency", "transparencyR")
+        if cmds.attributeQuery(p, node=shd, exists=True)
+    )
+
+
+def apply_material_cull_flags(
+    prefix: Optional[str] = None,
+    shader_map: Optional[Dict[int, str]] = None,
+    winding_flipped_meshes: Optional[List[str]] = None,
+) -> dict:
+    """Sync Unity `CullMode` (`0=Off/doubleSided`, `1=Front`, `2=Back/singleSided`) to mesh shapes.
+
+    - `kkDoubleSided == 1` or `kkCull == 0` always enables `doubleSided=1`.
+    - `kkCull == 2` only disables `doubleSided` on non-overlay, non-transparent, non-flipped meshes.
+    - Resolves targets via `shadingEngine` membership (safe with Maya `:` namespaces).
+    """
+    candidates: List[str] = []
+    if isinstance(shader_map, dict) and shader_map:
+        candidates = [s for s in shader_map.values() if s and cmds.objExists(s)]
+    else:
+        candidates = cmds.ls("*.kkCull", objectsOnly=True) or []
+
+    flipped_tokens = _build_flipped_token_set(winding_flipped_meshes)
+    force_double: set = set()
+    single_candidates: set = set()
+    skipped: Dict[str, int] = {"overlay": 0, "transparent": 0, "winding_flipped": 0, "multi_mat_double": 0}
+
+    for shd in candidates:
+        if (shader_map is None or not shader_map) and not _shader_matches_prefix(shd, prefix):
+            continue
+        if not cmds.objExists(shd):
+            continue
+        cull_val = int(round(_safe_float(cmds.getAttr(f"{shd}.kkCull"), -1.0))) if cmds.attributeQuery("kkCull", node=shd, exists=True) else -1
+        is_ds = (cmds.attributeQuery("kkDoubleSided", node=shd, exists=True) and _safe_float(cmds.getAttr(f"{shd}.kkDoubleSided"), 0.0) >= 0.5)
+        overlay_role = str(cmds.getAttr(f"{shd}.kkOverlayRole") or "").strip() if cmds.attributeQuery("kkOverlayRole", node=shd, exists=True) else ""
+        is_trans = _is_shader_transparent_or_cutout(shd)
+
+        if not (is_ds or cull_val == 0 or cull_val == 2):
+            continue
+
+        for sg in cmds.listConnections(f"{shd}.outColor", s=False, d=True, type="shadingEngine") or []:
+            for member in cmds.sets(sg, q=True) or []:
+                base = member.split(".f[")[0]
+                if not cmds.objExists(base):
+                    continue
+                shapes = [base] if cmds.nodeType(base) == "mesh" else (cmds.listRelatives(base, shapes=True, noIntermediate=True, fullPath=True) or [])
+                for shp in shapes:
+                    if cmds.nodeType(shp) != "mesh":
+                        continue
+                    if is_ds or cull_val == 0:
+                        force_double.add(shp)
+                    elif cull_val == 2:
+                        parent_xf = (cmds.listRelatives(shp, parent=True, fullPath=True) or [""])[0]
+                        is_opp = cmds.attributeQuery("opposite", node=shp, exists=True) and bool(cmds.getAttr(f"{shp}.opposite"))
+                        if overlay_role:
+                            skipped["overlay"] += 1
+                        elif is_trans:
+                            skipped["transparent"] += 1
+                        elif is_opp or _shape_matches_flipped(shp, parent_xf, flipped_tokens):
+                            skipped["winding_flipped"] += 1
+                        else:
+                            single_candidates.add(shp)
+
+    ds_count = 0
+    for shp in force_double:
+        try:
+            cmds.setAttr(f"{shp}.doubleSided", 1)
+            if cmds.attributeQuery("backfaceCulling", node=shp, exists=True):
+                cmds.setAttr(f"{shp}.backfaceCulling", 0)
+            ds_count += 1
+        except Exception:
+            pass
+
+    ss_count = 0
+    for shp in single_candidates:
+        if shp in force_double:
+            skipped["multi_mat_double"] += 1
+            continue
+        try:
+            cmds.setAttr(f"{shp}.doubleSided", 0)
+            if cmds.attributeQuery("backfaceCulling", node=shp, exists=True):
+                cmds.setAttr(f"{shp}.backfaceCulling", 3)
+            ss_count += 1
+        except Exception:
+            pass
+
+    return {"double_sided": ds_count, "single_sided": ss_count, "skipped": skipped}
+
+
+def build_vp2_toon_outlines(
+    prefix: str,
+    meshes: Optional[List[str]] = None,
+    thickness: float = 0.08,
+    color: Tuple[float, float, float] = (0.12, 0.08, 0.10),
+    respect_material_line: bool = True,
+    skip_transparent: bool = True,
+    skip_eye_overlays: bool = True,
+    skip_body_when_masked: bool = True,
+    winding_flipped_meshes: Optional[List[str]] = None,
+    shader_map: Optional[Dict[int, str]] = None,
+) -> dict:
+    """Build live-deforming VP2 inverted-hull outline shells for a character.
+
+    Skips eye overlays, transparent/alpha-cutout cards, masked body meshes, and
+    materials with explicit `kkLineWidth == 0.0`. Resolves targets via `shadingEngine`
+    membership (safe with Maya `:` namespaces).
+    """
+    remove_vp2_toon_outlines(prefix=prefix)
+    grp_name = sanitize_maya_name(f"{prefix}_KK_VP2Outlines_GRP")
+    grp = cmds.createNode("transform", name=grp_name)
+    _tag_vp2_outline_node(grp, prefix)
+    cmds.addAttr(grp, longName="outlineThickness", attributeType="double", min=0.0, defaultValue=max(0.0, float(thickness)), keyable=True)
+    cmds.addAttr(grp, longName="outlineEnabled", attributeType="bool", defaultValue=True, keyable=True)
+    cmds.connectAttr(f"{grp}.outlineEnabled", f"{grp}.visibility", force=True)
+
+    flipped_tokens = _build_flipped_token_set(winding_flipped_meshes)
+
+    candidate_shapes: List[str] = []
+    seen_shapes: set = set()
+    if meshes:
+        for m in meshes:
+            if not cmds.objExists(m):
+                continue
+            shps = [m] if cmds.nodeType(m) == "mesh" else (cmds.listRelatives(m, shapes=True, noIntermediate=True, fullPath=True) or [])
+            for s in shps:
+                if s not in seen_shapes and cmds.nodeType(s) == "mesh":
+                    seen_shapes.add(s)
+                    candidate_shapes.append(s)
+    else:
+        if isinstance(shader_map, dict) and shader_map:
+            shd_iter = [s for s in shader_map.values() if s and cmds.objExists(s)]
+        else:
+            shd_iter = [s for s in (cmds.ls(type=("standardSurface", "lambert")) or []) if _shader_matches_prefix(s, prefix)]
+        for shd in shd_iter:
+            for sg in cmds.listConnections(f"{shd}.outColor", s=False, d=True, type="shadingEngine") or []:
+                for member in cmds.sets(sg, q=True) or []:
+                    base = member.split(".f[")[0]
+                    if not cmds.objExists(base):
+                        continue
+                    shps = [base] if cmds.nodeType(base) == "mesh" else (cmds.listRelatives(base, shapes=True, noIntermediate=True, fullPath=True) or [])
+                    for s in shps:
+                        if s not in seen_shapes and cmds.nodeType(s) == "mesh":
+                            seen_shapes.add(s)
+                            candidate_shapes.append(s)
+
+    skipped: Dict[str, int] = {"owned": 0, "eye_overlay": 0, "transparent": 0, "masked_body": 0, "no_outline": 0}
+    outline_shaders: List[str] = []
+    created = 0
+
+    default_shd = cmds.shadingNode("surfaceShader", asShader=True, name=sanitize_maya_name(f"{prefix}_kkOutline_shd"))
+    cmds.setAttr(f"{default_shd}.outColor", float(color[0]), float(color[1]), float(color[2]), type="double3")
+    default_sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{default_shd}_SG")
+    cmds.connectAttr(f"{default_shd}.outColor", f"{default_sg}.surfaceShader", force=True)
+    _tag_vp2_outline_node(default_shd, prefix)
+    _tag_vp2_outline_node(default_sg, prefix)
+    outline_shaders.append(default_shd)
+    color_sg_cache: Dict[Tuple[float, float, float], str] = {}
+
+    def _get_outline_sg(rgb: Tuple[float, float, float]) -> str:
+        key = (round(rgb[0], 3), round(rgb[1], 3), round(rgb[2], 3))
+        if key in color_sg_cache:
+            return color_sg_cache[key]
+        shd = cmds.shadingNode("surfaceShader", asShader=True, name=sanitize_maya_name(f"{prefix}_kkOutline_c{len(color_sg_cache)}_shd"))
+        cmds.setAttr(f"{shd}.outColor", key[0], key[1], key[2], type="double3")
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{shd}_SG")
+        cmds.connectAttr(f"{shd}.outColor", f"{sg}.surfaceShader", force=True)
+        _tag_vp2_outline_node(shd, prefix)
+        _tag_vp2_outline_node(sg, prefix)
+        outline_shaders.append(shd)
+        color_sg_cache[key] = sg
+        return sg
+
+    for src_shape in candidate_shapes:
+        if cmds.attributeQuery("kkVp2OutlineOwned", node=src_shape, exists=True):
+            skipped["owned"] += 1
+            continue
+        if cmds.getAttr(f"{src_shape}.intermediateObject"):
+            continue
+
+        assigned_shds: List[str] = []
+        for sg in cmds.listConnections(src_shape, s=False, d=True, type="shadingEngine") or []:
+            for s in cmds.listConnections(f"{sg}.surfaceShader", s=True, d=False) or []:
+                if s not in assigned_shds:
+                    assigned_shds.append(s)
+
+        exclude_reason = ""
+        for s in assigned_shds:
+            if skip_eye_overlays and cmds.attributeQuery("kkOutlineExclude", node=s, exists=True):
+                if float(cmds.getAttr(f"{s}.kkOutlineExclude")) >= 0.5:
+                    exclude_reason = "eye_overlay"
+                    break
+            if skip_transparent:
+                if any(cmds.listConnections(f"{s}.{p}", s=True, d=False) for p in ("opacity", "opacityR", "transparency", "transparencyR") if cmds.attributeQuery(p, node=s, exists=True)):
+                    if skip_body_when_masked and any(k in s.lower() for k in ("cf_m_body", "cm_m_body")):
+                        exclude_reason = "masked_body"
+                    else:
+                        exclude_reason = "transparent"
+                    break
+        if exclude_reason:
+            skipped[exclude_reason] = skipped.get(exclude_reason, 0) + 1
+            continue
+
+        short_base = sanitize_maya_name(src_shape.split("|")[-1])
+        parent_xform = (cmds.listRelatives(src_shape, parent=True, fullPath=True) or [""])[0]
+        is_winding_flipped = _shape_matches_flipped(src_shape, parent_xform, flipped_tokens)
+        extrude_sign = -1.0 if is_winding_flipped else 1.0
+        thick_scale = 1.0
+        target_sg = default_sg
+        if respect_material_line and assigned_shds:
+            pri_shd = assigned_shds[0]
+            if cmds.attributeQuery("kkLineWidth", node=pri_shd, exists=True):
+                lw = float(cmds.getAttr(f"{pri_shd}.kkLineWidth"))
+                if 0.0 <= lw < 1e-6:
+                    skipped["no_outline"] = skipped.get("no_outline", 0) + 1
+                    continue
+                if lw > 0.0:
+                    thick_scale = max(0.25, min(3.0, lw / 0.005)) if lw <= 0.05 else max(0.25, min(3.0, lw))
+            if cmds.attributeQuery("kkLineColor", node=pri_shd, exists=True):
+                lc_vals = cmds.getAttr(f"{pri_shd}.kkLineColor")
+                if lc_vals and len(lc_vals[0]) >= 3:
+                    lr, lg, lb = float(lc_vals[0][0]), float(lc_vals[0][1]), float(lc_vals[0][2])
+                    if not (lr > 0.98 and lg > 0.98 and lb > 0.98):
+                        target_sg = _get_outline_sg((lr, lg, lb))
+
+        out_xform = cmds.createNode("transform", parent=grp, name=f"{short_base}_kkOutline")
+        out_shape = cmds.createNode("mesh", parent=out_xform, name=f"{short_base}_kkOutlineShape")
+        pmv = cmds.createNode("polyMoveVertex", name=f"{short_base}_kkOutlinePush")
+        cmds.setAttr(f"{pmv}.inputComponents", 1, "vtx[*]", type="componentList")
+
+        total_scale = extrude_sign * thick_scale
+        if abs(total_scale - 1.0) > 1e-4:
+            md_w = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{short_base}_kkOutlineWMD")
+            cmds.connectAttr(f"{grp}.outlineThickness", f"{md_w}.input1X", force=True)
+            cmds.setAttr(f"{md_w}.input2X", total_scale)
+            cmds.connectAttr(f"{md_w}.outputX", f"{pmv}.localTranslateZ", force=True)
+            _tag_vp2_outline_node(md_w, prefix)
+        else:
+            cmds.connectAttr(f"{grp}.outlineThickness", f"{pmv}.localTranslateZ", force=True)
+
+        cmds.connectAttr(f"{src_shape}.worldMesh[0]", f"{pmv}.inputPolymesh", force=True)
+        if is_winding_flipped:
+            cmds.connectAttr(f"{pmv}.output", f"{out_shape}.inMesh", force=True)
+            created_nodes = (out_xform, out_shape, pmv)
+        else:
+            pn = cmds.createNode("polyNormal", name=f"{short_base}_kkOutlineFlip")
+            cmds.setAttr(f"{pn}.inputComponents", 1, "f[*]", type="componentList")
+            cmds.setAttr(f"{pn}.normalMode", 0)
+            cmds.setAttr(f"{pn}.userNormalMode", 0)
+            cmds.connectAttr(f"{pmv}.output", f"{pn}.inputPolymesh", force=True)
+            cmds.connectAttr(f"{pn}.output", f"{out_shape}.inMesh", force=True)
+            created_nodes = (out_xform, out_shape, pmv, pn)
+
+        cmds.setAttr(f"{out_shape}.doubleSided", 0)
+        cmds.setAttr(f"{out_shape}.opposite", 0)
+        if cmds.attributeQuery("backfaceCulling", node=out_shape, exists=True):
+            cmds.setAttr(f"{out_shape}.backfaceCulling", 3)
+        for attr, val in (("castsShadows", 0), ("receiveShadows", 0), ("overrideEnabled", 1), ("overrideDisplayType", 2)):
+            if cmds.attributeQuery(attr, node=out_shape, exists=True):
+                cmds.setAttr(f"{out_shape}.{attr}", val)
+
+        cmds.sets(out_shape, edit=True, forceElement=target_sg)
+        for n in created_nodes:
+            _tag_vp2_outline_node(n, prefix)
+        created += 1
+
+    return {
+        "group": grp,
+        "created": created,
+        "skipped": skipped,
+        "thickness": float(thickness),
+        "shaders": outline_shaders,
+    }
+
+
+def set_vp2_outline_params(
+    prefix: str,
+    thickness: Optional[float] = None,
+    color: Optional[Tuple[float, float, float]] = None,
+    enabled: Optional[bool] = None,
+) -> dict:
+    """Update VP2 inverted-hull outline thickness, color, or visibility for `prefix`."""
+    grp = sanitize_maya_name(f"{prefix}_KK_VP2Outlines_GRP")
+    updated_grp = False
+    updated_shaders = 0
+    if cmds.objExists(grp):
+        if thickness is not None and cmds.attributeQuery("outlineThickness", node=grp, exists=True):
+            cmds.setAttr(f"{grp}.outlineThickness", max(0.0, float(thickness)))
+            updated_grp = True
+        if enabled is not None and cmds.attributeQuery("outlineEnabled", node=grp, exists=True):
+            cmds.setAttr(f"{grp}.outlineEnabled", bool(enabled))
+            updated_grp = True
+
+    if color is not None:
+        for n in cmds.ls("*.kkVp2OutlineOwned", objectsOnly=True, long=True) or []:
+            if cmds.nodeType(n) != "surfaceShader":
+                continue
+            if cmds.attributeQuery("kkVp2OutlinePrefix", node=n, exists=True):
+                if str(cmds.getAttr(f"{n}.kkVp2OutlinePrefix") or "") != prefix:
+                    continue
+                cmds.setAttr(f"{n}.outColor", float(color[0]), float(color[1]), float(color[2]), type="double3")
+                updated_shaders += 1
+
+    return {"group": grp, "updated_group": updated_grp, "updated_shaders": updated_shaders}

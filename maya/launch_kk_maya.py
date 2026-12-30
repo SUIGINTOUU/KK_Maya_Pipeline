@@ -1,4 +1,4 @@
-"""Direct launcher script for Maya Script Editor (v4.5.0).
+"""Direct launcher script for Maya Script Editor (v5.0.2).
 
 Run in Maya Script Editor (Python tab):
     exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())
@@ -16,9 +16,9 @@ import kk_maya_pipeline
 import kk_maya_pipeline.kmesh_io
 import kk_maya_pipeline.materials
 import kk_maya_pipeline.render_arnold
+import kk_maya_pipeline.cam_playblast
 import kk_maya_pipeline.rig_sizing
-import kk_maya_pipeline.rig_hik
-import kk_maya_pipeline.rig_adv
+import kk_maya_pipeline.heel_fix
 import kk_maya_pipeline.rig_adv_style
 import kk_maya_pipeline.rig_prop
 import kk_maya_pipeline.live_bridge
@@ -27,20 +27,28 @@ import kk_maya_pipeline.auto_skin
 import kk_maya_pipeline.canal_builder
 import kk_maya_pipeline.ctrl_outfit
 import kk_maya_pipeline.ctrl_intimate
+import kk_maya_pipeline.face_contract_v5
+import kk_maya_pipeline.face_adv_panel
 import kk_maya_pipeline.ctrl_face
 import kk_maya_pipeline.ctrl_master
 import kk_maya_pipeline.controllers
 import kk_maya_pipeline.physics
+import kk_maya_pipeline.shot_sculpt
+import kk_maya_pipeline.contact_squish
+import kk_maya_pipeline.cloth_undress
+import kk_maya_pipeline.overlap_baker
+import kk_maya_pipeline.anim_snap
 import kk_maya_pipeline.importer
+import kk_maya_pipeline.ui_animator_tools
 import kk_maya_pipeline.ui
 
 for _mod in (
     kk_maya_pipeline.kmesh_io,
     kk_maya_pipeline.materials,
     kk_maya_pipeline.render_arnold,
+    kk_maya_pipeline.cam_playblast,
     kk_maya_pipeline.rig_sizing,
-    kk_maya_pipeline.rig_hik,
-    kk_maya_pipeline.rig_adv,
+    kk_maya_pipeline.heel_fix,
     kk_maya_pipeline.rig_adv_style,
     kk_maya_pipeline.rig_prop,
     kk_maya_pipeline.live_bridge,
@@ -49,11 +57,19 @@ for _mod in (
     kk_maya_pipeline.canal_builder,
     kk_maya_pipeline.ctrl_outfit,
     kk_maya_pipeline.ctrl_intimate,
+    kk_maya_pipeline.face_contract_v5,
+    kk_maya_pipeline.face_adv_panel,
     kk_maya_pipeline.ctrl_face,
     kk_maya_pipeline.ctrl_master,
     kk_maya_pipeline.controllers,
     kk_maya_pipeline.physics,
+    kk_maya_pipeline.shot_sculpt,
+    kk_maya_pipeline.contact_squish,
+    kk_maya_pipeline.cloth_undress,
+    kk_maya_pipeline.overlap_baker,
+    kk_maya_pipeline.anim_snap,
     kk_maya_pipeline.importer,
+    kk_maya_pipeline.ui_animator_tools,
     kk_maya_pipeline.ui,
     kk_maya_pipeline,
 ):

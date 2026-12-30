@@ -127,6 +127,18 @@ def _world_axis_rot_to_local_euler(node: str, world_rot_vec: Tuple[float, float,
         return (float(d_loc[0]), float(d_loc[1]), float(d_loc[2]))
 
 
+def _scene_fps() -> float:
+    """Return active Maya scene frame rate (FPS), safely falling back to 24.0."""
+    try:
+        import maya.mel as mel
+        fps = float(mel.eval("currentTimeUnitToFPS"))
+        if fps > 0.0:
+            return fps
+    except Exception:
+        pass
+    return 24.0
+
+
 def build_intimate_and_nipple_driver(
     bone_name_to_node: Dict[str, str],
     root_group: str,
@@ -351,12 +363,19 @@ def build_intimate_and_nipple_driver(
     cmds.addAttr(ctrl, longName="BreathPulse_Amp", niceName="呼吸蠕动幅度", attributeType="double", min=0.0, max=1.0, defaultValue=0.35, keyable=True)
     lip_pulse_plug: Optional[str] = None
     if "sin" in (cmds.allNodeTypes() or []):
+        # Maya `timeToUnitConversion` freezes connection-time FPS ticks per real second (verified 24/25/30/60fps
+        # both at build time and after later scene FPS changes), so divide by build-time `_scene_fps()` — NOT hardcoded 24.0!
+        md_psec = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_bpSecMD"))
+        cmds.setAttr(f"{md_psec}.operation", 2)
+        cmds.connectAttr("time1.outTime", f"{md_psec}.input1X", force=True)
+        cmds.setAttr(f"{md_psec}.input2X", _scene_fps())
         md_pf = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_bpFreqMD"))
-        cmds.connectAttr("time1.outTime", f"{md_pf}.input1X", force=True)
+        cmds.connectAttr(f"{md_psec}.outputX", f"{md_pf}.input1X", force=True)
         cmds.connectAttr(f"{ctrl}.BreathPulse_Rate", f"{md_pf}.input2X", force=True)
         md_pr = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_bpRadMD"))
         cmds.connectAttr(f"{md_pf}.outputX", f"{md_pr}.input1X", force=True)
-        cmds.setAttr(f"{md_pr}.input2X", 6.2831853)
+        # Maya `sin.input` is `doubleAngle` (inserts deg->rad unitConversion); feed degrees per cycle!
+        cmds.setAttr(f"{md_pr}.input2X", 360.0)
         sin_p = cmds.createNode("sin", name=sanitize_maya_name(f"{prefix}_bpSin"))
         cmds.connectAttr(f"{md_pr}.outputX", f"{sin_p}.input", force=True)
         pma_n = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_bpNormPMA"))

@@ -90,6 +90,7 @@ def build_humanik_rig(
     char_name: str,
     bone_name_to_node: Dict[str, str],
     create_control_rig: bool = True,
+    out_ledger: Optional[List[dict]] = None,
 ) -> Optional[str]:
     """Create and lock a Maya HumanIK Character Definition for the imported KK skeleton.
 
@@ -103,6 +104,13 @@ def build_humanik_rig(
     """
     if not _ensure_hik_loaded():
         cmds.warning("[KK_Maya] Failed to load mayaHIK plugin; skipping HumanIK setup.")
+        if out_ledger is not None:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(
+                "RIG_HIK_BUILD_FALLBACK", char_name,
+                "无法加载 mayaHIK 插件，跳过 HumanIK 绑定并保留变形骨", "keep_clean_deform_joints",
+                severity="warn", recoverable=True,
+            ))
         return None
 
     hik_name = sanitize_maya_name(char_name + "_HIK")
@@ -116,6 +124,13 @@ def build_humanik_rig(
         char_node = mel.eval(f'hikCreateCharacter("{hik_name}");')
     except Exception as exc:
         cmds.warning(f"[KK_Maya] hikCreateCharacter failed: {exc}")
+        if out_ledger is not None:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(
+                "RIG_HIK_BUILD_FALLBACK", char_name,
+                f"hikCreateCharacter 失败，保留变形骨：{exc}", "keep_clean_deform_joints",
+                severity="warn", recoverable=True,
+            ))
         return None
 
     mapped = 0
@@ -134,7 +149,19 @@ def build_humanik_rig(
 
     if mapped < 15:
         cmds.warning(f"[KK_Maya] Only mapped {mapped} HumanIK joints; skeleton may be incomplete.")
-        return char_node
+        try:
+            if cmds.objExists(char_node):
+                cmds.delete(char_node)
+        except Exception:
+            pass
+        if out_ledger is not None:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(
+                "RIG_HIK_BUILD_FALLBACK", char_name,
+                f"仅映射 {mapped} 根 HIK 骨骼（<15），已回滚 HIK 并保留变形骨", "keep_clean_deform_joints",
+                severity="warn", recoverable=True, detail={"mapped": mapped},
+            ))
+        return None
 
     # Set current HIK character & lock definition explicitly if unlocked
     try:

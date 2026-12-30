@@ -96,12 +96,11 @@ def _create_viewport_slider(
     for attr in ("tx", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"):
         cmds.setAttr(f"{handle}.{attr}", lock=True, keyable=False, channelBox=False)
 
-    md = cmds.createNode("multiplyDivide", name=f"{slider_name}_norm")
-    cmds.connectAttr(f"{handle}.translateY", f"{md}.input1X", force=True)
-    cmds.setAttr(f"{md}.input2X", 1.0 / rail_height)
+    from .face_adv_panel import create_remap_driver
+    out_plug = create_remap_driver(f"{handle}.translateY", 0.0, rail_height, 0.0, 1.0, f"{slider_name}_normRV")
 
     _add_template_label(label, (0.0, -0.85, 0.0), 0.28, base_grp, slider_name)
-    return handle, f"{md}.outputX"
+    return handle, out_plug
 
 
 def _find_matching_bs_plugs(
@@ -513,6 +512,7 @@ def _build_on_face_facial_controls(
     face_ctrl_layer: Optional[str],
     split_ctx: dict,
     fx_meshes: Optional[Dict[str, str]] = None,
+    brow_down_plugs: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[str, Dict[str, str]]:
     on_face_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_Lianbu_Kongzhiqi_GRP"), parent=root_group)
     on_face_grp = f"{root_group}|{on_face_grp.split('|')[-1]}"
@@ -551,6 +551,9 @@ def _build_on_face_facial_controls(
             group_slider_out_plugs[f"{grp_key}_R"].append(src_plug)
         for dp in dsts:
             target_drivers.setdefault(dp, []).append(src_plug)
+        if brow_down_plugs is not None and spec_id in ("Brow_Angry", "Brow_Sad"):
+            for s_key in (("L", "R") if side == "B" else (side,)):
+                brow_down_plugs.setdefault(s_key, []).append(src_plug)
 
     def _wrap_face_ctrl(crv: str, wpos: Tuple[float, float, float], color_idx: int) -> Tuple[str, str]:
         _set_color(crv, color_idx, line_width=1.9, on_top=True)
@@ -876,9 +879,37 @@ def build_facial_controller(
     geo_group: Optional[str] = None,
     out_on_face: Optional[dict] = None,
     char_name: str = "",
+    expression_summary: Optional[dict] = None,
+    part_meta_map: Optional[Dict[str, dict]] = None,
+    manifest: Optional[dict] = None,
 ) -> Tuple[Optional[str], Dict[str, str]]:
     """Build Commercial 3D Viewport Face GUI Board (`*_CTRL_Face`) + 15 Direct On-Face Controls."""
+    from .face_adv_panel import (
+        build_mod_fallback_and_ledger,
+        create_ctrlbox_2d_slider,
+        make_expr_ledger_entry,
+        measure_eye_brow_gap,
+        wire_eye_size_sliders,
+    )
+    from .face_contract_v5 import build_part_meta_map, dedup_ledger_entries, preflight_expression_summary
+
+    eff_summary = expression_summary if isinstance(expression_summary, dict) else (
+        manifest.get("expressionSummary") if isinstance(manifest, dict) else None
+    )
+    eff_meta_map = part_meta_map if part_meta_map is not None else build_part_meta_map(manifest, eff_summary)
+    preflight = preflight_expression_summary(eff_summary, eff_meta_map)
+    preflight_entries: List[dict] = [
+        make_expr_ledger_entry(
+            "EXPR_CORE_BS_MISSING", f"fbsAvailable.{grp}",
+            f"v5.0.1 预检显示 {grp} 通道 FBS 不可用，已安全跳过。",
+            "skip_missing_core_sliders", "warn", detail={"channel": grp, "source": "expressionSummary"},
+        )
+        for grp in preflight.get("disabled_groups") or []
+    ]
+
     if not part_id_to_bs:
+        if out_on_face is not None and preflight_entries:
+            out_on_face["fallback_ledger"] = dedup_ledger_entries(preflight_entries)
         return None, {}
 
     metrics = measure_character_metrics(bone_name_to_node, geo_group)
@@ -929,75 +960,57 @@ def build_facial_controller(
             cmds.connectAttr(f"{ctrl}.{attr_name}", f"{mnode}.visibility", force=True)
 
     def _create_2d_joystick(jname: str, lbl: str, pos_xy: Tuple[float, float], size: float, parent_ctrl: str, col_idx: int):
-        half = size * 0.5
-        frm = _make_rect_curve(f"{jname}_FRM", size, size, 16)
-        frm = cmds.ls(cmds.parent(frm, parent_ctrl)[0], long=True)[0]
-        cmds.setAttr(f"{frm}.translate", pos_xy[0], pos_xy[1], 0.0)
-        for shp in cmds.listRelatives(frm, shapes=True, fullPath=True) or []:
-            cmds.setAttr(f"{shp}.template", 1)
-        _add_template_label(lbl, (0.0, half + 0.55, 0.0), 0.28, frm, f"{jname}_lbl")
+        res = create_ctrlbox_2d_slider(jname, lbl, pos_xy, size, parent_ctrl, col_idx, mode="quad")
+        return res["handle"], res["pos_x"], res["neg_x"], res["pos_y"], res["neg_y"]
 
-        h_rad = max(0.38, size * 0.14)
-        hdl = cmds.circle(name=jname, normal=(0, 0, 1), radius=h_rad, ch=False)[0]
-        _set_color(hdl, col_idx, line_width=2.0, on_top=True)
-        hdl = cmds.ls(cmds.parent(hdl, frm)[0], long=True)[0]
-        cmds.setAttr(f"{hdl}.translate", 0.0, 0.0, 0.0)
-        cmds.transformLimits(hdl, tx=(-half, half), etx=(True, True), ty=(-half, half), ety=(True, True), tz=(0.0, 0.0), etz=(True, True))
-        for a in ("tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"):
-            cmds.setAttr(f"{hdl}.{a}", lock=True, keyable=False, channelBox=False)
-
-        sr = cmds.createNode("setRange", name=sanitize_maya_name(f"{jname}_sr"))
-        cmds.setAttr(f"{sr}.minX", 0.0); cmds.setAttr(f"{sr}.maxX", 1.0)
-        cmds.setAttr(f"{sr}.oldMinX", 0.0); cmds.setAttr(f"{sr}.oldMaxX", half)
-        cmds.connectAttr(f"{hdl}.translateX", f"{sr}.valueX", force=True)
-
-        cmds.setAttr(f"{sr}.minY", 0.0); cmds.setAttr(f"{sr}.maxY", 1.0)
-        cmds.setAttr(f"{sr}.oldMinY", 0.0); cmds.setAttr(f"{sr}.oldMaxY", half)
-        cmds.connectAttr(f"{hdl}.translateY", f"{sr}.valueY", force=True)
-
-        neg_md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{jname}_negMD"))
-        cmds.setAttr(f"{neg_md}.input2X", -1.0 / half)
-        cmds.setAttr(f"{neg_md}.input2Y", -1.0 / half)
-        cmds.connectAttr(f"{hdl}.translateX", f"{neg_md}.input1X", force=True)
-        cmds.connectAttr(f"{hdl}.translateY", f"{neg_md}.input1Y", force=True)
-        clp = cmds.createNode("clamp", name=sanitize_maya_name(f"{jname}_negClp"))
-        cmds.setAttr(f"{clp}.minR", 0.0); cmds.setAttr(f"{clp}.maxR", 1.0)
-        cmds.setAttr(f"{clp}.minG", 0.0); cmds.setAttr(f"{clp}.maxG", 1.0)
-        cmds.connectAttr(f"{neg_md}.outputX", f"{clp}.inputR", force=True)
-        cmds.connectAttr(f"{neg_md}.outputY", f"{clp}.inputG", force=True)
-        return hdl, f"{sr}.outValueX", f"{clp}.outputR", f"{sr}.outValueY", f"{clp}.outputG"
-
-    # LinkBOTW-style clean 3D facial board (CN_FaceMacros layout)
+    # LinkBOTW-style clean 3D facial board (ADV ctrlBox layout + EyeAim + EyeSize)
     _add_template_label("BROWS (L / R)", (0.0, 10.6, 0.0), 0.34, ctrl, f"{prefix}_lblBrows")
-    _add_template_label("EYES (L / R)", (0.0, 7.5, 0.0), 0.34, ctrl, f"{prefix}_lblEyes")
+    _add_template_label("EYES (L / R) & AIM", (0.0, 7.6, 0.0), 0.34, ctrl, f"{prefix}_lblEyes")
     _add_template_label("VOWEL SYNC", (0.0, -7.8, 0.0), 0.34, ctrl, f"{prefix}_lblVowels")
     _add_template_label("MOUTH & TONGUE", (0.0, -11.6, 0.0), 0.34, ctrl, f"{prefix}_lblMouth")
 
     rows_grouped: Dict[str, List[tuple]] = {"brow": [], "eye": [], "lip": [], "mouth": []}
     spec_to_plugs: Dict[str, List[str]] = {}
+    missing_core: List[str] = []
+    wired_bs_plugs: set = set()
+    disabled_grp_map = {"eyebrow": ("brow",), "eyes": ("eye",), "mouth": ("lip", "mouth")}
+    disabled_row_grps = {rg for dg in (preflight.get("disabled_groups") or []) for rg in disabled_grp_map.get(dg, ())}
     for spec in FACE_SLIDER_SPECS:
         sid, _, rgrp, _, tokens, fallbacks = spec
         rows_grouped[rgrp].append(spec)
         matched = _find_matching_bs_plugs(tokens, part_id_to_bs, row_group=rgrp, fallback_suffixes=fallbacks)
         if matched:
             spec_to_plugs[sid] = matched
+            wired_bs_plugs.update(matched)
+        elif rgrp not in disabled_row_grps:
+            missing_core.append(sid)
 
     target_drivers: Dict[str, List[str]] = {}
     slider_map: Dict[str, str] = {}
     split_ctx = _init_bs_lr_split_context(bone_name_to_node)
+    brow_down_plugs: Dict[str, List[str]] = {"L": [], "R": []}
     group_slider_out_plugs: Dict[str, List[str]] = {
         "eyebrow_L": [], "eyebrow_R": [],
         "eyes_L": [], "eyes_R": [],
         "mouth_L": [], "mouth_R": [],
     }
 
-    # Build 2D Joysticks on & under the smiley face
-    j_bl, bl_px, bl_nx, bl_py, bl_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Brow_L"), "BROW_L", (-3.2, 8.8), 2.2, ctrl, 6)
-    j_br, br_px, br_nx, br_py, br_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Brow_R"), "BROW_R", (3.2, 8.8), 2.2, ctrl, 13)
-    j_el, el_px, el_nx, el_py, el_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Eye_L"), "EYE_L", (-3.2, 5.8), 2.2, ctrl, 6)
-    j_er, er_px, er_nx, er_py, er_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Eye_R"), "EYE_R", (3.2, 5.8), 2.2, ctrl, 13)
+    # Build ADV ctrlBox 2D Joysticks (plus centered JOY_EyeAim & flanking SLD_EyeSize_L/R)
+    j_bl, bl_px, bl_nx, bl_py, bl_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Brow_L"), "BROW_L", (-4.2, 8.8), 2.2, ctrl, 6)
+    j_br, br_px, br_nx, br_py, br_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Brow_R"), "BROW_R", (4.2, 8.8), 2.2, ctrl, 13)
+    j_el, el_px, el_nx, el_py, el_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Eye_L"), "EYE_L", (-4.2, 5.8), 2.2, ctrl, 6)
+    j_er, er_px, er_nx, er_py, er_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Eye_R"), "EYE_R", (4.2, 5.8), 2.2, ctrl, 13)
+    eye_aim_box = create_ctrlbox_2d_slider(sanitize_maya_name(f"{prefix}_JOY_EyeAim"), "EYE AIM", (0.0, 5.8), 2.6, ctrl, 17, mode="signed_xy")
+    j_eye_aim = eye_aim_box["handle"]
     j_mood, mood_px, mood_nx, mood_py, mood_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Mood"), "MOOD (H/A/S/U)", (-5.8, -4.8), 5.2, ctrl, 17)
     j_mouth, mth_px, mth_nx, mth_py, mth_ny = _create_2d_joystick(sanitize_maya_name(f"{prefix}_JOY_Mouth"), "MOUTH", (4.2, -4.8), 5.2, ctrl, 20)
+
+    gap_info = measure_eye_brow_gap(bone_name_to_node, geo_group, part_meta_map=eff_meta_map)
+    eye_sz_map = wire_eye_size_sliders(
+        prefix, ctrl, (-9.2, 5.8, 0.0), (9.2, 5.8, 0.0),
+        bone_name_to_node, part_id_to_bs, gap_info, target_drivers,
+    )
+    slider_map.update(eye_sz_map)
 
     def _wire_spec_driver(spec_id: str, src_plug: str, grp_key: str, side: str = "B") -> None:
         raw_dsts = spec_to_plugs.get(spec_id) or []
@@ -1015,6 +1028,9 @@ def build_facial_controller(
             group_slider_out_plugs[f"{grp_key}_R"].append(src_plug)
         for dp in dsts:
             target_drivers.setdefault(dp, []).append(src_plug)
+        if spec_id in ("Brow_Angry", "Brow_Sad"):
+            for s_key in (("L", "R") if side == "B" else (side,)):
+                brow_down_plugs.setdefault(s_key, []).append(src_plug)
 
     _wire_spec_driver("Brow_Surp", bl_py, "eyebrow", "L")
     _wire_spec_driver("Brow_Angry", bl_ny, "eyebrow", "L")
@@ -1057,6 +1073,7 @@ def build_facial_controller(
     slider_map["JOY_Brow_R"] = j_br
     slider_map["JOY_Eye_L"] = j_el
     slider_map["JOY_Eye_R"] = j_er
+    slider_map["JOY_EyeAim"] = j_eye_aim
     slider_map["JOY_Mood"] = j_mood
     slider_map["JOY_Mouth"] = j_mouth
 
@@ -1130,6 +1147,7 @@ def build_facial_controller(
         face_ctrl_layer=face_ctrl_layer,
         split_ctx=split_ctx,
         fx_meshes=fx_meshes,
+        brow_down_plugs=brow_down_plugs,
     )
 
     def_fade_plugs: Dict[str, str] = {}
@@ -1162,6 +1180,7 @@ def build_facial_controller(
         ("mouth", "MouthPattern", "嘴巴预设", "MouthOpen", "嘴巴开合", 0.0),
     ]
 
+    dedup_stats = {"deduped": 0, "cross_prefix": 0}
     for key, ptn_attr, ptn_nice, open_attr, open_nice, default_open in groups:
         gdata = (expressions_data or {}).get(key) or {}
         patterns = gdata.get("patterns") or []
@@ -1230,23 +1249,35 @@ def build_facial_controller(
                 op_r, cl_r, sm_r = _mk_side_fade("R", fade_r)
 
             allowed_prefix = {"eyebrow": ("mayuge", "brow"), "eyes": ("eye_",), "mouth": ("kuti_",)}.get(key, ())
+            seen_tgts = set()
 
             for t in targets:
                 pid = t.get("partId", "")
                 mname = t.get("meshName", "")
+                raw_cl = t.get("closeShape", "") or ""
+                raw_op = t.get("openShape", "") or ""
+                t_key = (pid, mname, raw_cl, raw_op)
+                if t_key in seen_tgts:
+                    dedup_stats["deduped"] += 1
+                    continue
+                seen_tgts.add(t_key)
                 bs_entry = part_id_to_bs.get(pid) or mesh_name_to_bs.get(mname)
                 if not bs_entry:
                     continue
                 bs_node, name_map = bs_entry
-                raw_cl = t.get("closeShape", "") or ""
-                raw_op = t.get("openShape", "") or ""
                 if allowed_prefix:
                     if raw_cl and not raw_cl.lower().startswith(allowed_prefix):
+                        dedup_stats["cross_prefix"] += 1
                         raw_cl = ""
                     if raw_op and not raw_op.lower().startswith(allowed_prefix):
+                        dedup_stats["cross_prefix"] += 1
                         raw_op = ""
                 close_alias = name_map.get(raw_cl) if raw_cl else None
                 open_alias = name_map.get(raw_op) if raw_op else None
+                if close_alias:
+                    wired_bs_plugs.add(f"{bs_node}.{close_alias}")
+                if open_alias:
+                    wired_bs_plugs.add(f"{bs_node}.{open_alias}")
 
                 if sided_p0:
                     if close_alias and open_alias and close_alias == open_alias:
@@ -1305,6 +1336,23 @@ def build_facial_controller(
             except Exception:
                 pass
 
+    fallback_ctrl, ledger = build_mod_fallback_and_ledger(
+        prefix=prefix,
+        char_name=char_name,
+        ctrl=ctrl,
+        part_id_to_bs=part_id_to_bs,
+        spec_to_plugs=spec_to_plugs,
+        wired_bs_plugs=wired_bs_plugs,
+        missing_core=missing_core,
+        dedup_stats=dedup_stats,
+        gap_info=gap_info,
+        fallback_pos=(10.2, -14.2, 0.0),
+        part_meta_map=eff_meta_map,
+        preflight_info=preflight,
+        root_group=root_group,
+        extra_ledger_entries=preflight_entries,
+    )
+
     if out_on_face is not None:
         out_on_face["group"] = on_face_grp
         out_on_face["ctrls"] = on_face_ctrls
@@ -1313,10 +1361,19 @@ def build_facial_controller(
         out_on_face["target_pmas"] = target_pmas
         out_on_face["spec_to_plugs"] = spec_to_plugs
         out_on_face["split_ctx"] = split_ctx
+        out_on_face["face_ctrl"] = ctrl
+        out_on_face["joy_eye_aim"] = j_eye_aim
+        out_on_face["joy_eye_aim_half"] = eye_aim_box["half"]
+        out_on_face["brow_down_plugs"] = brow_down_plugs
+        out_on_face["eye_brow_gap"] = gap_info
+        out_on_face["fallback_ctrl"] = fallback_ctrl
+        out_on_face["bs_ledger"] = ledger
+        out_on_face["fallback_ledger"] = ledger.get("fallback_ledger", [])
 
     if face_ctrl_layer and cmds.objExists(face_ctrl_layer):
         try:
-            cmds.editDisplayLayerMembers(face_ctrl_layer, [ctrl] + list(slider_map.values()), noRecurse=True)
+            lyr_nodes = [ctrl] + list(slider_map.values()) + ([fallback_ctrl] if fallback_ctrl else [])
+            cmds.editDisplayLayerMembers(face_ctrl_layer, lyr_nodes, noRecurse=True)
         except Exception:
             pass
 
@@ -1392,20 +1449,15 @@ def wire_fleshy_eyes(
     cmds.connectAttr(f"{dm_rel}.outputTranslateY", f"{pma_dy}.input1D[0]", force=True)
     cmds.setAttr(f"{pma_dy}.input1D[1]", rest_y)
 
-    # Downward gaze (dy < 0) -> Blink_L/R; Upward gaze (dy > 0) -> Eye_Happy
-    sr_dn = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_fleshyDnSR"))
-    cmds.setAttr(f"{sr_dn}.oldMinX", -18.0); cmds.setAttr(f"{sr_dn}.oldMaxX", 0.0)
-    cmds.setAttr(f"{sr_dn}.minX", 0.75); cmds.setAttr(f"{sr_dn}.maxX", 0.0)
-    cmds.connectAttr(f"{pma_dy}.output1D", f"{sr_dn}.valueX", force=True)
+    from .face_adv_panel import create_remap_driver, wire_panel_eye_aim_and_anticlip
 
-    sr_up = cmds.createNode("setRange", name=sanitize_maya_name(f"{prefix}_fleshyUpSR"))
-    cmds.setAttr(f"{sr_up}.oldMinX", 0.0); cmds.setAttr(f"{sr_up}.oldMaxX", 18.0)
-    cmds.setAttr(f"{sr_up}.minX", 0.0); cmds.setAttr(f"{sr_up}.maxX", 0.40)
-    cmds.connectAttr(f"{pma_dy}.output1D", f"{sr_up}.valueX", force=True)
+    # Downward gaze (dy < 0) -> Blink_L/R; Upward gaze (dy > 0) -> Eye_Happy (via remapValue)
+    sr_dn_out = create_remap_driver(f"{pma_dy}.output1D", -18.0, 0.0, 0.75, 0.0, f"{prefix}_fleshyDnRV")
+    sr_up_out = create_remap_driver(f"{pma_dy}.output1D", 0.0, 18.0, 0.0, 0.40, f"{prefix}_fleshyUpRV")
 
     md_follow = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_fleshyFollowMD"))
-    cmds.connectAttr(f"{sr_dn}.outValueX", f"{md_follow}.input1X", force=True)
-    cmds.connectAttr(f"{sr_up}.outValueX", f"{md_follow}.input1Y", force=True)
+    cmds.connectAttr(sr_dn_out, f"{md_follow}.input1X", force=True)
+    cmds.connectAttr(sr_up_out, f"{md_follow}.input1Y", force=True)
     cmds.connectAttr(f"{aim_ctrl}.EyelidFollow", f"{md_follow}.input2X", force=True)
     cmds.connectAttr(f"{aim_ctrl}.EyelidFollow", f"{md_follow}.input2Y", force=True)
 
@@ -1418,8 +1470,6 @@ def wire_fleshy_eyes(
         for spec_id, side, src_p in (
             ("Blink_L", "L", f"{md_follow}.outputX"),
             ("Blink_R", "R", f"{md_follow}.outputX"),
-            ("Eye_Happy", "L", f"{md_follow}.outputY"),
-            ("Eye_Happy", "R", f"{md_follow}.outputY"),
         ):
             for dp in _get_sided_bs_plugs(spec_to_plugs.get(spec_id) or [], side, split_ctx):
                 _append_bs_driver(dp, src_p, target_pmas)
@@ -1427,6 +1477,26 @@ def wire_fleshy_eyes(
             if pma_ov and cmds.objExists(pma_ov):
                 ni = len(cmds.getAttr(f"{pma_ov}.input1D", multiIndices=True) or [])
                 cmds.connectAttr(src_p, f"{pma_ov}.input1D[{ni}]", force=True)
+
+        eye_happy_by_side = {
+            "L": _get_sided_bs_plugs(spec_to_plugs.get("Eye_Happy") or [], "L", split_ctx),
+            "R": _get_sided_bs_plugs(spec_to_plugs.get("Eye_Happy") or [], "R", split_ctx),
+        }
+        face_ctrl_node = face_info.get("face_ctrl") or ""
+        if face_ctrl_node and cmds.objExists(face_ctrl_node):
+            wire_panel_eye_aim_and_anticlip(
+                prefix=prefix,
+                face_ctrl=face_ctrl_node,
+                joy_eye_aim=face_info.get("joy_eye_aim"),
+                joy_half=float(face_info.get("joy_eye_aim_half") or 1.3),
+                aim_ctrl=aim_ctrl,
+                gap_info=face_info.get("eye_brow_gap") or {"L": 3.5, "R": 3.5, "ratio_L": 1.0, "ratio_R": 1.0},
+                brow_down_plugs=face_info.get("brow_down_plugs") or {"L": [], "R": []},
+                fleshy_up_plug=f"{md_follow}.outputY",
+                eye_happy_plugs_by_side=eye_happy_by_side,
+                target_pmas=target_pmas,
+                append_fn=_append_bs_driver,
+            )
 
     return aim_ctrl
 

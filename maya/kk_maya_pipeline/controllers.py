@@ -21,6 +21,7 @@ from .ctrl_outfit import (
     CLOTHES_ATTR_INFO,
     build_accessory_grabbable_controllers,
     build_outfit_controller,
+    build_tiered_prop_rig,
 )
 from .rig_sizing import (
     get_char_display_name,
@@ -37,6 +38,7 @@ __all__ = [
     "build_overhead_master_controller",
     "build_outfit_controller",
     "build_proxy_cage_rig",
+    "build_tiered_prop_rig",
     "get_char_display_name",
     "measure_character_metrics",
     "proxy_material_expr_attrs",

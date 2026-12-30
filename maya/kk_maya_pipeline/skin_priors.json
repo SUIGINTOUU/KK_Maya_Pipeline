@@ -1,5 +1,20 @@
 {
-  "version": "2.0",
+  "version": "2.1",
+  "rig_craft_v48": {
+    "deadzone_deg": {
+      "shoulder": 9.0,
+      "hip": 8.0,
+      "knee": 10.0,
+      "elbow": 10.0
+    },
+    "twist_ratios": {
+      "thigh": [-0.72, -0.36],
+      "arm": [-0.74, -0.37],
+      "forearm": [0.55]
+    },
+    "tq603_rigid_shell_max_verts": 220,
+    "tq603_rigid_shell_max_diag_cm": 6.5
+  },
   "source_meshes": 250,
   "calibration_meshes": 200,
   "dataset_dir": "C:\\Users\\a1044\\.gemini\\antigravity\\scratch\\KK_SkinDataset",

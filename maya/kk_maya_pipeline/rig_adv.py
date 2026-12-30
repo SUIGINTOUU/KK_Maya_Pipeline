@@ -250,10 +250,21 @@ def build_official_adv_rig(
     skel_group: str,
     extra_ctrls_to_parent: Optional[List[str]] = None,
     geo_group: Optional[str] = None,
+    out_ledger: Optional[List[dict]] = None,
 ) -> Optional[str]:
     """Auto-fit and build an official AdvancedSkeleton rig and bind Koikatsu skeleton to it."""
+    def _rec(code: str, msg: str, action: str = "fallback_to_adv_style", sev: str = "warn", detail: Optional[dict] = None) -> None:
+        if out_ledger is None:
+            return
+        try:
+            from .auto_skin import make_rig_ledger_entry
+            out_ledger.append(make_rig_ledger_entry(code, prefix, msg, action, severity=sev, recoverable=True, detail=detail))
+        except Exception:
+            pass
+
     adv_dir = find_adv_install_dir()
     if not adv_dir:
+        _rec("RIG_ADV_FALLBACK", "未检测到官方 AdvancedSkeleton 插件，回退内置 ADV 风格绑定", detail={"reason": "not_installed"})
         cmds.warning(
             "[KK_Maya] 未检测到官方 AdvancedSkeleton 插件。\n"
             "请安装官方 AdvancedSkeleton 后重试，或选择「ADV 风格内置绑定 (免插件)」。"
@@ -270,17 +281,20 @@ def build_official_adv_rig(
             sourced = True
             break
     if not sourced:
+        _rec("RIG_ADV_FALLBACK", f"在 {adv_dir} 中未找到 AdvancedSkeleton.mel，回退内置绑定", detail={"reason": "missing_mel"})
         cmds.warning(f"[KK_Maya] 在 {adv_dir} 中未找到 AdvancedSkeleton.mel")
         return None
 
     fit_file = _find_biped_fit_file(adv_dir)
     if not fit_file:
+        _rec("RIG_ADV_FALLBACK", f"在 {adv_dir} 中未找到 biped.ma FitSkeleton，回退内置绑定", detail={"reason": "missing_biped_ma"})
         cmds.warning(f"[KK_Maya] 找到 ADV 目录 ({adv_dir}) 但未找到 biped.ma FitSkeleton 模板。")
         return None
 
     # Official ADV v6.940 calls GUI-only commands (`scriptJob -ex`, `stringArrayIntersector`,
     # `checkBox -q -v`) during `asBuildAdvancedSkeleton`, so headless batch builds cannot succeed.
     if cmds.about(batch=True):
+        _rec("RIG_ADV_FALLBACK", "批处理无头模式下官方 ADV 构建依赖 GUI 命令，已跳过并回退内置绑定", detail={"reason": "headless_batch"})
         cmds.warning(
             "[KK_Maya] 当前为无头/批处理模式 (batch/mayapy)，官方 AdvancedSkeleton 构建流程"
             "依赖 GUI 命令 (scriptJob / stringArrayIntersector / checkBox)，已跳过构建且未残留任何节点。"
@@ -289,6 +303,7 @@ def build_official_adv_rig(
 
     _ensure_adv_plugins()
     if not _ensure_adv_ui_initialized():
+        _rec("RIG_ADV_FALLBACK", "官方 ADV UI 初始化失败，回退内置绑定", detail={"reason": "ui_init_failed"})
         return None
 
     # Clean any existing FitSkeleton; temporarily isolate any root-namespace "Group" so ADV doesn't clash
@@ -307,6 +322,7 @@ def build_official_adv_rig(
         cmds.file(fit_file, i=True, ignoreVersion=True, mergeNamespacesOnClash=False, options="v=0;")
         if not cmds.objExists("FitSkeleton") or not cmds.objExists("Root"):
             _rollback_new_nodes(before_uuids, skip_uuids=_skip_uuids, temp_existing_group=_temp_existing_group)
+            _rec("RIG_ADV_FALLBACK", "导入 biped.ma 后未找到 FitSkeleton/Root 节点，已清理并回退", detail={"reason": "missing_fit_root"})
             cmds.warning("[KK_Maya] 导入 biped.ma 后未找到 FitSkeleton/Root 节点，已清理残留节点。")
             return None
 
@@ -496,11 +512,13 @@ def build_official_adv_rig(
         if not cmds.objExists("Main") or not cmds.objExists("DeformationSystem"):
             detail = "; ".join(mel_errors[-5:]) or "asBuildAdvancedSkeleton 未生成 Main / DeformationSystem（可能被取消或中途报错）"
             cleaned = _rollback_new_nodes(before_uuids, skip_uuids=_skip_uuids, temp_existing_group=_temp_existing_group)
+            _rec("RIG_ADV_FALLBACK", f"asBuildAdvancedSkeleton 未完成构建，已回滚 {cleaned} 个节点并回退", detail={"mel_errors": detail, "rolled_back": cleaned})
             cmds.warning(f"[KK_Maya] asBuildAdvancedSkeleton 未完成构建，已回滚清理 {cleaned} 个残留节点: {detail}")
             return None
     except Exception as exc:
         detail = "; ".join(locals().get("mel_errors", [])[-5:]) or str(exc)
         cleaned = _rollback_new_nodes(before_uuids, skip_uuids=_skip_uuids, temp_existing_group=_temp_existing_group)
+        _rec("RIG_ADV_FALLBACK", f"asBuildAdvancedSkeleton 执行失败，已回滚 {cleaned} 个节点并回退", detail={"error": detail, "rolled_back": cleaned})
         cmds.warning(f"[KK_Maya] asBuildAdvancedSkeleton 执行失败，已回滚清理 {cleaned} 个残留节点: {detail}")
         return None
 
@@ -751,18 +769,19 @@ def build_official_adv_rig(
                     geo_group=geo_group,
                 )
             except Exception as exc:
+                _rec("RIG_ADV_POSTHOOK_WARN", f"官方 ADV UV 眼动接线失败（保持 Bone_3D）：{exc}", action="keep_bone_3d_eye")
                 print(f"[KK_Maya] 官方 ADV UV 眼动接线失败（保持 Bone_3D）: {exc}")
         try:
             from .rig_adv_style import wire_pose_corrective_drivers
             wire_pose_corrective_drivers(prefix, bone_name_to_node, adv_main)
-        except Exception:
-            pass
+        except Exception as exc:
+            _rec("RIG_ADV_POSTHOOK_WARN", f"官方 ADV 姿态矫正驱动接线警告：{exc}", action="skip_pose_corrective")
         if geo_group and cmds.objExists(geo_group):
             try:
                 from .auto_skin import upgrade_character_skin_deformation
-                upgrade_character_skin_deformation(geo_group, bone_name_to_node, prefix=prefix, main_ctrl=adv_main)
-            except Exception:
-                pass
+                upgrade_character_skin_deformation(geo_group, bone_name_to_node, prefix=prefix, main_ctrl=adv_main, add_joint_smooth=True)
+            except Exception as exc:
+                _rec("RIG_ADV_POSTHOOK_WARN", f"官方 ADV 蒙皮增强警告：{exc}", action="skip_skin_upgrade")
 
     cmds.setAttr(f"{skel_group}.visibility", 0)
     print(f"[KK_Maya] Official AdvancedSkeleton built & bound ({bound} KK joints driven by {adv_ns}:DeformationSystem, fit_side={fit_side}).")

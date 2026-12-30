@@ -192,7 +192,17 @@ def build_spline_ik_fk_chain(
             spc_t = cmds.group(empty=True, name=f"{prefix}_{cname}_End_SpaceGRP", parent=end_par)
             cmds.xform(spc_t, ws=True, matrix=m_end)
             cmds.parent(end_c, spc_t)
-            w_loc = cmds.group(empty=True, name=f"{prefix}_{cname}_End_WorldRef")
+            root_full = cmds.ls(root_group, long=True)[0]
+            ref_grp_short = f"{prefix}_StaticRefs_GRP"
+            ref_hits = cmds.ls(f"{root_full}|{ref_grp_short}", long=True) or []
+            if ref_hits:
+                ref_grp = ref_hits[0]
+            else:
+                ref_grp = cmds.group(empty=True, name=ref_grp_short, parent=root_full)
+                cmds.setAttr(f"{ref_grp}.inheritsTransform", 0)
+                cmds.setAttr(f"{ref_grp}.visibility", 0)
+            w_loc = cmds.group(empty=True, name=f"{prefix}_{cname}_End_WorldRef", parent=ref_grp)
+            cmds.setAttr(f"{w_loc}.inheritsTransform", 0)
             cmds.xform(w_loc, ws=True, matrix=m_end)
             pc_spc = cmds.parentConstraint(grp, w_loc, ext_t, spc_t, name=f"{prefix}_{cname}_EndSpacePC", maintainOffset=True)[0]
             cmds.setAttr(f"{pc_spc}.interpType", 2)
@@ -223,15 +233,37 @@ def build_spline_ik_fk_chain(
         except Exception:
             pass
 
-    # Blend FK & IK into original joints
+    # Blend FK (1.0) & IK (VolumePreserve non-axis scale) directly into original skin joints (avoids scaleConstraint SSC compounding)
     rev = cmds.shadingNode("reverse", asUtility=True, name=f"{prefix}_{cname}_SWRev")
     cmds.connectAttr(f"{sw_ctrl}.IKFK_Switch", f"{rev}.inputX", force=True)
-    for j, fj, ij in zip(joints, fk_joints, ik_joints):
+    bl_sc = cmds.shadingNode("blendColors", asUtility=True, name=f"{prefix}_{cname}_VolSWBL")
+    cmds.connectAttr(f"{sw_ctrl}.IKFK_Switch", f"{bl_sc}.blender", force=True)
+    cmds.connectAttr(f"{bl_vp}.outputR", f"{bl_sc}.color1R", force=True)
+    cmds.setAttr(f"{bl_sc}.color2R", 1.0)
+    for idx_j, (j, fj, ij) in enumerate(zip(joints, fk_joints, ik_joints)):
         pc = cmds.parentConstraint(fj, ij, j, maintainOffset=True)[0]
         w_attrs = cmds.parentConstraint(pc, q=True, weightAliasList=True) or []
         if len(w_attrs) >= 2:
             cmds.connectAttr(f"{rev}.outputX", f"{pc}.{w_attrs[0]}", force=True)
             cmds.connectAttr(f"{sw_ctrl}.IKFK_Switch", f"{pc}.{w_attrs[1]}", force=True)
+        if idx_j == 0:
+            continue
+        scale_locked = any(cmds.getAttr(f"{j}.{a}", lock=True) for a in ("sx", "sz"))
+        scale_driven = any(cmds.listConnections(f"{j}.{a}", s=True, d=False) for a in ("scale", "sx", "sz"))
+        if scale_locked or scale_driven:
+            continue
+        # With SSC=0, applying vp on every joint would compound (vp^k); apply only on joint[1] in that case
+        par_ssc = cmds.getAttr(f"{j}.segmentScaleCompensate") if cmds.attributeQuery("segmentScaleCompensate", node=j, exists=True) else True
+        if not par_ssc and idx_j > 1:
+            continue
+        rest_s = cmds.getAttr(f"{j}.scale")[0]
+        md_js = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{prefix}_{cname}_JVol_{idx_j}")
+        cmds.connectAttr(f"{bl_sc}.outputR", f"{md_js}.input1X", force=True)
+        cmds.connectAttr(f"{bl_sc}.outputR", f"{md_js}.input1Z", force=True)
+        cmds.setAttr(f"{md_js}.input2X", float(rest_s[0]))
+        cmds.setAttr(f"{md_js}.input2Z", float(rest_s[2]))
+        cmds.connectAttr(f"{md_js}.outputX", f"{j}.scaleX", force=True)
+        cmds.connectAttr(f"{md_js}.outputZ", f"{j}.scaleZ", force=True)
 
     for fc in fk_ctrls:
         cmds.connectAttr(f"{rev}.outputX", f"{fc}.visibility", force=True)

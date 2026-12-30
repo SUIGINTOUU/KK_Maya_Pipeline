@@ -34,6 +34,36 @@ OPTION_VAR_EXPORT_DIR = "KK_Maya_ExportDir"
 WINDOW_OBJECT_NAME = "KKMayaPipelineWindow"
 SLIDER_RAIL_HEIGHT = 2.6
 
+
+def list_scene_character_prefixes() -> List[Dict[str, object]]:
+    """Return sorted scene KK character prefixes including namespaced Reference characters."""
+    seen = set()
+    items: List[Dict[str, object]] = []
+    for pat, suf in (
+        (("*_Skeleton_GRP", "*:*_Skeleton_GRP", "*:*:*_Skeleton_GRP"), "_Skeleton_GRP"),
+        (("*_Main", "*:*_Main", "*:*:*_Main"), "_Main"),
+    ):
+        for grp in sorted(cmds.ls(*pat, type="transform") or []):
+            short = grp.split("|")[-1]
+            if not short.endswith(suf) or short.endswith("_ADV:Main"):
+                continue
+            pref = short[:-len(suf)]
+            if not pref or pref in seen:
+                continue
+            seen.add(pref)
+            is_ref = False
+            try:
+                is_ref = bool(cmds.referenceQuery(grp, isNodeReferenced=True))
+            except Exception:
+                pass
+            items.append({
+                "prefix": pref,
+                "label": f"[Ref] {pref}" if is_ref else pref,
+                "is_referenced": is_ref,
+            })
+    items.sort(key=lambda d: str(d["prefix"]))
+    return items
+
 # Commercial Quick Mood Presets -> {control_id: value_or_tuple}
 # Supports: JOY_*=(nx, ny) in [-1..1], _SLD_*=0..1, or CTRL_Face attrs
 MOOD_PRESETS: List[tuple] = [
@@ -91,7 +121,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or _get_maya_main_window())
         self.setObjectName(WINDOW_OBJECT_NAME)
-        self.setWindowTitle("KK -> Maya 商用级 ADV 绑定与控制面板 v4.7.0")
+        self.setWindowTitle("KK -> Maya ADV-Style 绑定与控制面板 v5.0.2")
         self.resize(575, 810)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
@@ -99,6 +129,8 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self._slot_checkboxes: List[tuple] = []
         self._pose_entries: List[dict] = []
         self._all_anime_items: List[dict] = []
+        self._shot_sculpt_entries: List[dict] = []
+        self._squish_ctrls: List[str] = []
         self._updating_ui = False
         self._local_dyn_checks: Dict[str, QtWidgets.QCheckBox] = {}
         self._acc_checks: Dict[str, QtWidgets.QCheckBox] = {}
@@ -141,6 +173,8 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self._build_overhead_master_tab()
         self._build_prop_bay_tab()
         self._build_pose_library_tab()
+        from .ui_animator_tools import build_animator_tools_tab
+        build_animator_tools_tab(self)
 
     # =========================================================================
     # Tab 1: Import & Rig
@@ -200,7 +234,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         slot_v.addWidget(self.slot_scroll)
         lay.addWidget(slot_grp)
 
-        opt_grp = QtWidgets.QGroupBox("商用级自动绑定选项")
+        opt_grp = QtWidgets.QGroupBox("自动绑定选项")
         opt_lay = QtWidgets.QVBoxLayout(opt_grp)
 
         row_rig = QtWidgets.QHBoxLayout()
@@ -219,9 +253,9 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
 
         self.chk_outfit_ctrl = QtWidgets.QCheckBox("创建服装槽位与穿/半/脱控制器 (CTRL_Outfit)")
         self.chk_outfit_ctrl.setChecked(True)
-        self.chk_face_ctrl = QtWidgets.QCheckBox("创建商用 3D 视口表情滑块板 + 原生表情预设 (CTRL_Face)")
+        self.chk_face_ctrl = QtWidgets.QCheckBox("创建 3D 视口表情滑块板 + 原生表情预设 (CTRL_Face)")
         self.chk_face_ctrl.setChecked(True)
-        self.chk_sec_fk = QtWidgets.QCheckBox("为头发/饰品/裙摆/飘带/胸臀创建商用 FK 控制链 (含整体弯曲总控)")
+        self.chk_sec_fk = QtWidgets.QCheckBox("为头发/饰品/裙摆/飘带/胸臀创建 FK 控制链 (含整体弯曲总控)")
         self.chk_sec_fk.setChecked(True)
         self.chk_cloth_dyn = QtWidgets.QCheckBox("额外为【仅服装与饰品】叠加无损 nHair 物理层 (默认关闭，支持单链局部开关)")
         self.chk_cloth_dyn.setChecked(True)
@@ -246,7 +280,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         lay.addWidget(opt_grp)
 
         btn_row = QtWidgets.QHBoxLayout()
-        self.btn_import = QtWidgets.QPushButton("一键导入角色并按商用标准绑定")
+        self.btn_import = QtWidgets.QPushButton("一键导入角色并自动绑定")
         self.btn_import.setMinimumHeight(38)
         self.btn_import.clicked.connect(self._on_run_import)
         btn_vp = QtWidgets.QPushButton("优化动漫视口")
@@ -317,7 +351,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             for pkey, pcfg in ARNOLD_PRESETS.items():
                 self.cmb_arnold_preset.addItem(f"{pkey} - {pcfg.get('label', pkey)}", pkey)
         except Exception:
-            for pkey in ("toon_draft", "toon_gpu", "toon_final", "sss_gpu"):
+            for pkey in ("toon_draft", "toon_gpu", "toon_gpu_contour", "toon_final", "sss_gpu"):
                 self.cmb_arnold_preset.addItem(pkey, pkey)
         idx_def = self.cmb_arnold_preset.findData("toon_final")
         if idx_def >= 0:
@@ -383,6 +417,11 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         r_rp.addWidget(btn_lb_rp)
         r_rp.addWidget(btn_br_rp)
         arn_lay.addLayout(r_rp)
+
+        btn_hq_playblast = QtWidgets.QPushButton("一键纯净高清拍屏 (VP2 AO + 8xMSAA + 柔影)")
+        btn_hq_playblast.setToolTip("启用 VP2 屏幕空间 AO / 8xMSAA / 线抗锯齿 / 深度剥离透明，自动隐藏辅助物并拍屏，结束自动调用 restore_vp2_state 还原流畅视口")
+        btn_hq_playblast.clicked.connect(self._on_hq_playblast)
+        arn_lay.addWidget(btn_hq_playblast)
         lay.addWidget(arn_box)
 
         self.txt_log = QtWidgets.QPlainTextEdit()
@@ -728,7 +767,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         p_grid.addLayout(br_row, 4, 0, 1, 2)
         lay.addWidget(perf_box)
         lay.addStretch(1)
-        self.tabs.addTab(tab, "3. 商用表情 Picker")
+        self.tabs.addTab(tab, "3. 表情 Picker")
 
     # =========================================================================
     # Tab 4: Secondary FK & Per-Chain Local Physics Control
@@ -1028,7 +1067,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             self._refresh_scene_controllers(select_outfit=o_short, select_face=f_short, select_phys=p_short, select_overhead=ov_short)
             QtWidgets.QMessageBox.information(
                 self, "导入完成",
-                f"角色 {res.char_name} 已按商用标准导入！\n"
+                f"角色 {res.char_name} 已成功导入！\n"
                 f"骨骼: {res.bone_count} | 网格: {res.mesh_count}\n"
                 f"主绑定: {res.rig_type}\n"
                 f"头顶总控: {ov_short or 'N/A'} | 脸部直控: {len(res.on_face_ctrls)} 个\n"
@@ -1084,6 +1123,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self._sync_model_lock_btn()
         self._refresh_prop_bay()
         self._refresh_pose_char_combo()
+        if hasattr(self, "_refresh_sculpt_keys_list"):
+            self._refresh_sculpt_keys_list()
+        if hasattr(self, "_refresh_squish_list"):
+            self._refresh_squish_list()
 
     def _select_ctrl(self, node: str):
         if node and cmds.objExists(node):
@@ -1714,7 +1757,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         vram = cfg.get("free_vram_mb")
         eff_dev = cfg.get("effective_device")
         if cfg.get("vram_fallback"):
-            return f" [低显存自动回退 CPU | 可用显存:{vram} MiB | effective_device:{eff_dev}]"
+            return f" [低显存 <2500 MiB 已自动回退 CPU 防崩 | 可用显存:{vram} MiB | effective_device:{eff_dev}]"
         if vram is not None:
             return f" [可用显存:{vram} MiB | effective_device:{eff_dev}]"
         return ""
@@ -1816,7 +1859,8 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         from .render_arnold import cleanup_render_preset_nodes
         pref = self._active_char_prefix()
         res = cleanup_render_preset_nodes(prefix=pref)
-        self._append_log(f"[清理预设] 已清理旧灯光:{res['deleted_lights']}、旧着色:{res['deleted_shaders']}、旧Imager:{res['deleted_imagers']}。")
+        shared_note = "（已保留其他角色共享灯光）" if res.get("preserved_shared_rig") else ""
+        self._append_log(f"[清理预设] 已清理旧灯光:{res['deleted_lights']}、旧着色:{res['deleted_shaders']}、旧Imager:{res['deleted_imagers']}{shared_note}。")
 
     def _on_bridge_pull_render_profile(self):
         from . import live_bridge
@@ -1857,6 +1901,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             self._append_log(f"[Arnold 预设] 已切换至 {cfg['preset']}: {cfg['device']} ({cfg['resolution'][0]}x{cfg['resolution'][1]}){vram_note}。")
         except Exception as exc:
             self._append_log(f"[Arnold 预设] 应用失败: {exc}")
+
+    def _on_hq_playblast(self):
+        from .ui_animator_tools import on_run_clean_playblast
+        on_run_clean_playblast(self)
 
     def _on_apply_toon_profile(self):
         from .render_arnold import set_material_toon_profile
@@ -2210,13 +2258,17 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         r_char = QtWidgets.QHBoxLayout()
         r_char.addWidget(QtWidgets.QLabel("目标角色:"))
         self.cmb_pose_char = QtWidgets.QComboBox()
-        self.cmb_pose_char.setToolTip("选择要套用或导出姿势的 Maya 角色前缀")
+        self.cmb_pose_char.setToolTip("选择要套用或导出姿势的 Maya 角色前缀（支持 Reference 命名空间）")
         btn_ref = QtWidgets.QPushButton("刷新")
         btn_ref.setToolTip("刷新角色与姿势/手势库列表")
         btn_ref.clicked.connect(self._refresh_pose_library)
         r_char.addWidget(self.cmb_pose_char, 1)
         r_char.addWidget(btn_ref)
         lay.addLayout(r_char)
+
+        self.lbl_pose_status = QtWidgets.QLabel("状态: 就绪")
+        self.lbl_pose_status.setToolTip("显示 Tab 7 姿势/动作/高跟校正最近一次执行结果或详细报错信息")
+        lay.addWidget(self.lbl_pose_status)
 
         r_flt = QtWidgets.QHBoxLayout()
         self.cmb_pose_src = QtWidgets.QComboBox()
@@ -2272,7 +2324,10 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self.chk_pose_mirror = QtWidgets.QCheckBox("左右镜像")
         self.chk_pose_expr = QtWidgets.QCheckBox("连带表情")
         self.chk_pose_key = QtWidgets.QCheckBox("自动打关键帧")
-        for w in (self.chk_pose_mirror, self.chk_pose_expr, self.chk_pose_key):
+        self.chk_pose_override_layer = QtWidgets.QCheckBox("写入独立 Override 层")
+        self.chk_pose_override_layer.setChecked(True)
+        self.chk_pose_override_layer.setToolTip("从当前时间轴游标接续写入独立 Override 动画层，不破坏已有基础动画")
+        for w in (self.chk_pose_mirror, self.chk_pose_expr, self.chk_pose_key, self.chk_pose_override_layer):
             chk_row.addWidget(w)
         og.addLayout(chk_row, 2, 0, 1, 2)
         lay.addWidget(opt_box)
@@ -2366,6 +2421,34 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         ar2.addWidget(self.chk_anim_cycle)
         av.addLayout(ar2)
 
+        ar2b = QtWidgets.QHBoxLayout()
+        ar2b.addWidget(QtWidgets.QLabel("淡入帧:"))
+        self.dsb_anim_fade_in = QtWidgets.QDoubleSpinBox()
+        self.dsb_anim_fade_in.setRange(0.0, 120.0)
+        self.dsb_anim_fade_in.setSingleStep(1.0)
+        self.dsb_anim_fade_in.setValue(0.0)
+        self.dsb_anim_fade_in.setToolTip("Override 动画层权重淡入帧数 (0=无淡入)")
+        ar2b.addWidget(self.dsb_anim_fade_in)
+        ar2b.addWidget(QtWidgets.QLabel("淡出帧:"))
+        self.dsb_anim_fade_out = QtWidgets.QDoubleSpinBox()
+        self.dsb_anim_fade_out.setRange(0.0, 120.0)
+        self.dsb_anim_fade_out.setSingleStep(1.0)
+        self.dsb_anim_fade_out.setValue(0.0)
+        self.dsb_anim_fade_out.setToolTip("Override 动画层权重淡出帧数 (0=无淡出)")
+        ar2b.addWidget(self.dsb_anim_fade_out)
+        ar2b.addWidget(QtWidgets.QLabel("抽稀容差:"))
+        self.dsb_anim_thin = QtWidgets.QDoubleSpinBox()
+        self.dsb_anim_thin.setRange(0.0, 2.0)
+        self.dsb_anim_thin.setSingleStep(0.02)
+        self.dsb_anim_thin.setValue(0.0)
+        self.dsb_anim_thin.setToolTip("关键帧线性误差抽稀容差 (0=保留全部帧，推荐 0.02~0.05)")
+        ar2b.addWidget(self.dsb_anim_thin)
+        self.chk_anim_euler_filter = QtWidgets.QCheckBox("欧拉滤波")
+        self.chk_anim_euler_filter.setChecked(True)
+        self.chk_anim_euler_filter.setToolTip("对写入的旋转曲线自动执行 Euler Filter 防止万向节翻转")
+        ar2b.addWidget(self.chk_anim_euler_filter)
+        av.addLayout(ar2b)
+
         ar3 = QtWidgets.QHBoxLayout()
         btn_exp_sel_anim = QtWidgets.QPushButton("导出选中动作入库")
         btn_exp_sel_anim.setToolTip("将上方选中的游戏动作按 30fps 与起止相位烘焙为中文命名的本地动作 JSON")
@@ -2386,17 +2469,29 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self.tabs.addTab(tab, "7. 姿势与手势库")
         self._refresh_pose_library()
 
+    def _report_tab7_error(self, title: str, message: str, exc: Optional[Exception] = None):
+        full_msg = f"{message}: {exc}" if exc is not None else str(message)
+        if hasattr(self, "_append_log"):
+            self._append_log(f"[{title}] 错误: {full_msg}")
+        if hasattr(self, "lbl_pose_status"):
+            self.lbl_pose_status.setText(f"错误: {full_msg[:120]}")
+        try:
+            cmds.warning(f"[KK_Maya][{title}] {full_msg}")
+        except Exception:
+            pass
+        try:
+            if not cmds.about(batch=True):
+                QtWidgets.QMessageBox.warning(self, title, full_msg)
+        except Exception:
+            pass
+
     def _refresh_pose_char_combo(self):
         if not hasattr(self, "cmb_pose_char"):
             return
         cur = self.cmb_pose_char.currentData()
         self.cmb_pose_char.clear()
-        seen = set()
-        for grp in sorted(cmds.ls("*_Skeleton_GRP", type="transform") or []):
-            pref = grp[:-len("_Skeleton_GRP")]
-            if pref not in seen:
-                seen.add(pref)
-                self.cmb_pose_char.addItem(pref, pref)
+        for item in list_scene_character_prefixes():
+            self.cmb_pose_char.addItem(item["label"], item["prefix"])
         if cur:
             idx = self.cmb_pose_char.findData(cur)
             if idx >= 0:
@@ -2437,72 +2532,115 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         pref = self.cmb_pose_char.currentData()
         row = self.lst_poses.currentRow()
         if not pref or row < 0 or row >= len(self._pose_entries):
-            self._append_log("[姿势库] 请先选择目标角色与姿势/手势条目。")
+            self._report_tab7_error("姿势库", "请先选择目标角色与姿势/手势条目。")
             return
         entry = self._pose_entries[row]
         stats: dict = {}
-        if entry.get("kind") == "anim":
-            from .pose_library import get_display_name
-            sc = self.cmb_pose_scope.currentData() or "full"
-            if sc == "auto":
-                sc = "full"
-            spd = float(self.dsb_anim_speed.value()) if hasattr(self, "dsb_anim_speed") else 1.0
-            lps = int(self.spn_anim_loops.value()) if hasattr(self, "spn_anim_loops") else 1
-            cyc = bool(self.chk_anim_cycle.isChecked()) if hasattr(self, "chk_anim_cycle") else False
-            fc = apply_animation_clip(
-                pref, entry, scope=sc,
+        use_ov = bool(self.chk_pose_override_layer.isChecked()) if hasattr(self, "chk_pose_override_layer") else True
+        fi = float(self.dsb_anim_fade_in.value()) if hasattr(self, "dsb_anim_fade_in") else 0.0
+        fo = float(self.dsb_anim_fade_out.value()) if hasattr(self, "dsb_anim_fade_out") else 0.0
+        thin = float(self.dsb_anim_thin.value()) if hasattr(self, "dsb_anim_thin") else 0.0
+        ef = bool(self.chk_anim_euler_filter.isChecked()) if hasattr(self, "chk_anim_euler_filter") else True
+        try:
+            if entry.get("kind") == "anim":
+                from .pose_library import get_display_name
+                sc = self.cmb_pose_scope.currentData() or "full"
+                if sc == "auto":
+                    sc = "full"
+                spd = float(self.dsb_anim_speed.value()) if hasattr(self, "dsb_anim_speed") else 1.0
+                lps = int(self.spn_anim_loops.value()) if hasattr(self, "spn_anim_loops") else 1
+                cyc = bool(self.chk_anim_cycle.isChecked()) if hasattr(self, "chk_anim_cycle") else False
+                fc = apply_animation_clip(
+                    pref, entry, scope=sc,
+                    weight=self.sld_pose_weight.value() / 100.0,
+                    mirror=self.chk_pose_mirror.isChecked(),
+                    loops=lps,
+                    speed=spd,
+                    post_infinity_loop=cyc,
+                    stats_out=stats,
+                    use_override_layer=use_ov,
+                    fade_in=fi,
+                    fade_out=fo,
+                    thin_tolerance=thin,
+                    euler_filter=ef,
+                )
+                disp = get_display_name(entry["name"], "anim")
+                lyr_msg = f" [层: {stats.get('anim_layer')}]" if stats.get("anim_layer") else ""
+                msg = f"已对 {pref} K 入『{disp}』（{fc} 帧，范围 {stats.get('start_frame', 0):.0f}→{stats.get('end_frame', 0):.0f}，共 K 帧 {stats.get('keyed', 0)} 个通道{lyr_msg}）"
+                self._append_log(f"[动作片段] {msg}")
+                if hasattr(self, "lbl_pose_status"):
+                    self.lbl_pose_status.setText(f"状态: {msg[:100]}")
+                return
+            cnt = apply_pose_entry(
+                pref,
+                entry,
+                scope=self.cmb_pose_scope.currentData() or "auto",
                 weight=self.sld_pose_weight.value() / 100.0,
                 mirror=self.chk_pose_mirror.isChecked(),
-                loops=lps,
-                speed=spd,
-                post_infinity_loop=cyc,
+                apply_expression=self.chk_pose_expr.isChecked(),
+                set_keyframe=self.chk_pose_key.isChecked(),
                 stats_out=stats,
+                use_override_layer=use_ov,
+                fade_in=fi,
+                fade_out=fo,
+                euler_filter=ef,
             )
-            disp = get_display_name(entry["name"], "anim")
-            self._append_log(
-                f"[动作片段] 已对 {pref} K 入『{disp}』（{fc} 帧，范围 {stats.get('start_frame', 0):.0f}→{stats.get('end_frame', 0):.0f}，共 K 帧 {stats.get('keyed', 0)} 个通道）。"
-            )
-            return
-        cnt = apply_pose_entry(
-            pref,
-            entry,
-            scope=self.cmb_pose_scope.currentData() or "auto",
-            weight=self.sld_pose_weight.value() / 100.0,
-            mirror=self.chk_pose_mirror.isChecked(),
-            apply_expression=self.chk_pose_expr.isChecked(),
-            set_keyframe=self.chk_pose_key.isChecked(),
-            stats_out=stats,
-        )
-        k_msg = f"，已 K 帧 {stats.get('keyed', 0)} 个通道" if self.chk_pose_key.isChecked() else ""
-        self._append_log(f"[姿势库] 已对 {pref} 套用『{entry['name']}』（驱动 {cnt} 个控制器/骨骼{k_msg}）。")
-        if stats.get("warnings"):
-            self._append_log(f"[姿势库警告] {'; '.join(stats['warnings'][:3])}")
+            k_msg = f"，已 K 帧 {stats.get('keyed', 0)} 个通道" if self.chk_pose_key.isChecked() else ""
+            msg = f"已对 {pref} 套用『{entry['name']}』（驱动 {cnt} 个控制器/骨骼{k_msg}）"
+            self._append_log(f"[姿势库] {msg}")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: {msg[:100]}")
+            if stats.get("warnings"):
+                self._append_log(f"[姿势库警告] {'; '.join(stats['warnings'][:3])}")
+        except Exception as exc:
+            self._report_tab7_error("姿势库套用失败", f"对 {pref} 套用『{entry.get('name', '')}』失败", exc)
 
     def _on_reset_pose_tpose(self):
         from .pose_library import reset_character_to_tpose
         pref = self.cmb_pose_char.currentData()
         if not pref:
+            self._report_tab7_error("姿势库", "请先选择目标角色。")
             return
-        cnt = reset_character_to_tpose(pref, scope=self.cmb_pose_scope.currentData() or "full")
-        self._append_log(f"[姿势库] 已恢复 {pref} T-Pose（重置 {cnt} 个控制器/骨骼）。")
+        try:
+            sc = self.cmb_pose_scope.currentData() or "full"
+            if sc == "auto":
+                sc = "full"
+            sk = bool(self.chk_pose_key.isChecked()) if hasattr(self, "chk_pose_key") else False
+            stats: dict = {}
+            cnt = reset_character_to_tpose(pref, scope=sc, set_keyframe=sk, stats_out=stats)
+            lyr_notes = []
+            if stats.get("muted_layers"):
+                lyr_notes.append(f"静音层 {len(stats['muted_layers'])}")
+            if stats.get("cleared_layers"):
+                lyr_notes.append(f"归零层 {len(stats['cleared_layers'])}")
+            extra = f"（{', '.join(lyr_notes)}）" if lyr_notes else ""
+            self._append_log(f"[姿势库] 已恢复 {pref} T-Pose（重置 {cnt} 个控制器/骨骼{extra}）。")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: 已恢复 {pref} T-Pose{extra}")
+        except Exception as exc:
+            self._report_tab7_error("恢复 T-Pose 失败", f"恢复 {pref} T-Pose 失败", exc)
 
     def _on_capture_maya_pose(self):
         from .pose_library import capture_pose_from_maya
         pref = self.cmb_pose_char.currentData()
         if not pref:
+            self._report_tab7_error("姿势库", "请先选择目标角色。")
             return
         name, ok = QtWidgets.QInputDialog.getText(self, "导出当前 Maya 姿势", "请输入姿势名称:", text=f"{pref}_Pose")
         if not ok or not name.strip():
             return
-        out_p = capture_pose_from_maya(
-            pref,
-            name.strip(),
-            scope=self.cmb_pose_scope.currentData() or "full",
-            out_dir=self.edt_pose_user_dir.text().strip() or None,
-            include_expression=True,
-        )
-        self._append_log(f"[姿势库] 已导出当前 Maya 姿势: {out_p}")
-        self._refresh_pose_library()
+        try:
+            out_p = capture_pose_from_maya(
+                pref,
+                name.strip(),
+                scope=self.cmb_pose_scope.currentData() or "full",
+                out_dir=self.edt_pose_user_dir.text().strip() or None,
+                include_expression=True,
+            )
+            self._append_log(f"[姿势库] 已导出当前 Maya 姿势: {out_p}")
+            self._refresh_pose_library()
+        except Exception as exc:
+            self._report_tab7_error("导出 Maya 姿势失败", f"导出 {pref} 姿势失败", exc)
 
     def _on_bridge_export_hands(self):
         from . import live_bridge
@@ -2611,24 +2749,28 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
 
     def _on_apply_heel_fix(self, enable: bool):
         from .heel_fix import apply_high_heel_grounding
-        pref = None
-        if hasattr(self, "cmb_pose_char"):
-            pref = self.cmb_pose_char.currentData()
+        pref = self.cmb_pose_char.currentData() if hasattr(self, "cmb_pose_char") else None
         if not pref:
-            grps = sorted(cmds.ls("*_Skeleton_GRP", type="transform") or [])
-            if grps:
-                pref = grps[0][:-len("_Skeleton_GRP")]
+            chars = list_scene_character_prefixes()
+            if chars:
+                pref = chars[0]["prefix"]
         if not pref:
-            self._append_log("[高跟校正] 当前场景未检测到 KK 角色。")
+            self._report_tab7_error("高跟校正", "当前场景未检测到 KK 角色（含 Reference 命名空间）。")
             return
-        res = apply_high_heel_grounding(pref, enable=enable)
-        if enable:
-            if res.get("isHighHeel"):
-                self._append_log(f"[高跟校正] {pref}: 坡角 {res.get('soleSlopeDeg', 0):.1f}° -> HeelPitch={res.get('heelPitchDeg', 0):+.1f}°, 抬升 {res.get('floorLiftCm', 0):+.2f}cm (脚跟Y={res.get('postHeelMinY', 0):.2f}, 前掌Y={res.get('postToeMinY', 0):.2f})")
+        try:
+            res = apply_high_heel_grounding(pref, enable=enable)
+            if enable:
+                if res.get("isHighHeel"):
+                    msg = f"{pref}: 坡角 {res.get('soleSlopeDeg', 0):.1f}° -> HeelPitch={res.get('heelPitchDeg', 0):+.1f}°, 抬升 {res.get('floorLiftCm', 0):+.2f}cm (脚跟Y={res.get('postHeelMinY', 0):.2f}, 前掌Y={res.get('postToeMinY', 0):.2f})"
+                else:
+                    msg = f"{pref}: 当前为平底鞋/赤脚，无需倾斜。"
             else:
-                self._append_log(f"[高跟校正] {pref}: 当前为平底鞋/赤脚，无需倾斜。")
-        else:
-            self._append_log(f"[高跟校正] {pref}: 已恢复平底零位脚姿。")
+                msg = f"{pref}: 已恢复平底零位脚姿。"
+            self._append_log(f"[高跟校正] {msg}")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: {msg[:100]}")
+        except Exception as exc:
+            self._report_tab7_error("高跟校正失败", f"对 {pref} 执行高跟校正失败", exc)
 
     def _on_browse_import_local_json(self):
         from .pose_library import import_local_json_config

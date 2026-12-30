@@ -11,3 +11,4 @@ user_prefs.json
 .codegraph/
 .vscode/
 .idea/
+tests/batch_regression_report.json

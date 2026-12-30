@@ -102,7 +102,7 @@ def _cleanup_previous_canal(prefix: str) -> None:
         "CutMask_file", "CutMask_p2d", "CutUVSI", "CutUVSub", "CutUVNorm",
         "CutUVSq", "CutUVRadSum", "CutUVSR", "CutUVClp", "CutFactorBC", "CutOpenSum", "CutOpenClp",
         "CutOpenSR", "CutAutoGate", "CutAlwaysGate", "CutEffSum", "CutEffClp",
-        "GlowSR", "GlowMD", "PulseFreqMD", "PulseRadMD", "PulseAmpMD", "PulseEnMD", "PulseGainMD",
+        "GlowSR", "GlowMD", "PulseSecMD", "PulseFreqMD", "PulseRadMD", "PulseAmpMD", "PulseEnMD", "PulseGainMD",
     ]
     for i in range(6):
         suffixes.extend([
@@ -1259,12 +1259,24 @@ def build_auto_internal_canal(
     wave_rad_plug: Optional[str] = None
     wave_gain_plug: Optional[str] = None
     if "sin" in (cmds.allNodeTypes() or []):
+        try:
+            import maya.mel as mel
+            fps = float(mel.eval("currentTimeUnitToFPS"))
+            if fps <= 0.0:
+                fps = 24.0
+        except Exception:
+            fps = 24.0
+        p_sec = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_PulseSecMD")
+        cmds.setAttr(f"{p_sec}.operation", 2)
+        cmds.connectAttr("time1.outTime", f"{p_sec}.input1X", force=True)
+        cmds.setAttr(f"{p_sec}.input2X", fps)
         p_frq = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_PulseFreqMD")
-        cmds.connectAttr("time1.outTime", f"{p_frq}.input1X", force=True)
+        cmds.connectAttr(f"{p_sec}.outputX", f"{p_frq}.input1X", force=True)
         cmds.connectAttr(f"{ctrl}.BreathPulse_Rate", f"{p_frq}.input2X", force=True)
         p_rad = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_PulseRadMD")
         cmds.connectAttr(f"{p_frq}.outputX", f"{p_rad}.input1X", force=True)
-        cmds.setAttr(f"{p_rad}.input2X", 6.2831853)
+        # Maya `sin.input` is `doubleAngle` (inserts deg->rad unitConversion); feed degrees per cycle!
+        cmds.setAttr(f"{p_rad}.input2X", 360.0)
         p_amp = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_PulseAmpMD")
         cmds.connectAttr(f"{ctrl}.BreathPulse_Amp", f"{p_amp}.input1X", force=True)
         cmds.setAttr(f"{p_amp}.input2X", 0.22)
@@ -1323,7 +1335,8 @@ def build_auto_internal_canal(
         if wave_rad_plug and wave_gain_plug:
             p_add = cmds.createNode("plusMinusAverage", name=f"{prefix}_Canal_PulseAdd_{i:02d}")
             cmds.connectAttr(wave_rad_plug, f"{p_add}.input1D[0]", force=True)
-            cmds.setAttr(f"{p_add}.input1D[1]", -i * 0.85)
+            # 0.85 rad lag per ring expressed in degrees for `sin.input` (doubleAngle)
+            cmds.setAttr(f"{p_add}.input1D[1]", -i * 48.7014)
             p_sin = cmds.createNode("sin", name=f"{prefix}_Canal_PulseSin_{i:02d}")
             cmds.connectAttr(f"{p_add}.output1D", f"{p_sin}.input", force=True)
             p_out = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_PulseOut_{i:02d}")

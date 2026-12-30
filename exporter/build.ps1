@@ -7,7 +7,10 @@ $ErrorActionPreference = "Stop"
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $managed = Join-Path $GameDir "Koikatu_Data\Managed"
 $bepCore = Join-Path $GameDir "BepInEx\core"
-$src = Join-Path $PSScriptRoot "KK_MayaExporterPlugin.cs"
+$srcFiles = @(Get-ChildItem -Path $PSScriptRoot -Filter "*.cs" | Sort-Object Name | ForEach-Object { $_.FullName })
+if ($srcFiles.Count -eq 0) {
+    throw "No .cs files found in $PSScriptRoot"
+}
 
 $outDir = Split-Path -Parent $OutDll
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
@@ -22,7 +25,7 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Forc
     "/reference:$managed\Assembly-CSharp.dll" `
     "/reference:$managed\Assembly-CSharp-firstpass.dll" `
     "/reference:$bepCore\BepInEx.dll" `
-    "$src"
+    @srcFiles
 
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"

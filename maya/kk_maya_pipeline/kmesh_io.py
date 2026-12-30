@@ -16,7 +16,7 @@ Coordinate convention:
 from dataclasses import dataclass, field
 import math
 import struct
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 DEFAULT_SCALE = 100.0  # Unity meters -> Maya centimeters
@@ -98,6 +98,143 @@ def quat_to_euler_xyz_deg(quat: Tuple[float, float, float, float]) -> Tuple[floa
         rx = math.atan2(-r12, r11)
         rz = 0.0
     return (math.degrees(rx), math.degrees(ry), math.degrees(rz))
+
+
+def det3x3_from_maya_matrix16(m_maya: List[float]) -> float:
+    """Compute determinant of the upper-left 3x3 submatrix of a row-major 4x4 matrix."""
+    return (
+        float(m_maya[0]) * (float(m_maya[5]) * float(m_maya[10]) - float(m_maya[6]) * float(m_maya[9]))
+        - float(m_maya[1]) * (float(m_maya[4]) * float(m_maya[10]) - float(m_maya[6]) * float(m_maya[8]))
+        + float(m_maya[2]) * (float(m_maya[4]) * float(m_maya[9]) - float(m_maya[5]) * float(m_maya[8]))
+    )
+
+
+def unity_matrix16_to_maya(m16: List[float], scale: float = DEFAULT_SCALE) -> Tuple[List[float], float]:
+    """Convert Unity left-handed column-vector row-major 4x4 matrix (meters) to Maya row-vector 4x4 (cm).
+
+    Applies two-sided similarity transform M_rh = S * M_unity * S with S = diag(-1, 1, 1)
+    and transposes to Maya row-vector M_maya = M_rh^T so det(M_maya) == det(M_unity).
+    """
+    m_maya = [
+         float(m16[0]), -float(m16[4]), -float(m16[8]),  0.0,
+        -float(m16[1]),  float(m16[5]),  float(m16[9]),  0.0,
+        -float(m16[2]),  float(m16[6]),  float(m16[10]), 0.0,
+        -float(m16[3]) * scale, float(m16[7]) * scale, float(m16[11]) * scale, 1.0,
+    ]
+    return m_maya, det3x3_from_maya_matrix16(m_maya)
+
+
+def _norm3(v: List[float], fallback: Tuple[float, float, float] = (1.0, 0.0, 0.0)) -> List[float]:
+    l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if l2 < 1e-16:
+        return [fallback[0], fallback[1], fallback[2]]
+    inv = 1.0 / math.sqrt(l2)
+    return [v[0] * inv, v[1] * inv, v[2] * inv]
+
+
+def _dot3(a: List[float], b: List[float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross3(a: List[float], b: List[float]) -> List[float]:
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def _inv_transpose_3x3(rows: List[List[float]]) -> Optional[List[List[float]]]:
+    a, b, c = rows[0]
+    d, e, f = rows[1]
+    g, h, i = rows[2]
+    c00 = e * i - f * h
+    c01 = -(d * i - f * g)
+    c02 = d * h - e * g
+    c10 = -(b * i - c * h)
+    c11 = a * i - c * g
+    c12 = -(a * h - b * g)
+    c20 = b * f - c * e
+    c21 = -(a * f - c * d)
+    c22 = a * e - b * d
+    det = a * c00 + b * c01 + c * c02
+    if abs(det) < 1e-12:
+        return None
+    inv = 1.0 / det
+    return [
+        [c00 * inv, c01 * inv, c02 * inv],
+        [c10 * inv, c11 * inv, c12 * inv],
+        [c20 * inv, c21 * inv, c22 * inv],
+    ]
+
+
+def extract_clean_trs_from_maya_matrix(
+    m_maya: List[float],
+    lossy_scale: Optional[List[float]] = None,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float], float, bool]:
+    """Extract world translation and strict det==+1 orthogonalized XYZ Euler degrees from Maya matrix."""
+    if not m_maya or len(m_maya) != 16 or any(math.isnan(float(v)) or math.isinf(float(v)) for v in m_maya):
+        return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0, True
+
+    pos = (float(m_maya[12]), float(m_maya[13]), float(m_maya[14]))
+    det_raw = det3x3_from_maya_matrix16(m_maya)
+    if abs(det_raw) < 1e-10:
+        return pos, (0.0, 0.0, 0.0), det_raw, True
+
+    ux = _norm3([float(m_maya[0]), float(m_maya[1]), float(m_maya[2])], (1.0, 0.0, 0.0))
+    uy = _norm3([float(m_maya[4]), float(m_maya[5]), float(m_maya[6])], (0.0, 1.0, 0.0))
+    uz = _norm3([float(m_maya[8]), float(m_maya[9]), float(m_maya[10])], (0.0, 0.0, 1.0))
+
+    if det_raw < 0.0:
+        if lossy_scale and len(lossy_scale) >= 3:
+            sx, sy, sz = float(lossy_scale[0]), float(lossy_scale[1]), float(lossy_scale[2])
+            if sy < 0.0 <= sx:
+                uy = [-uy[0], -uy[1], -uy[2]]
+            elif sz < 0.0 <= sx:
+                uz = [-uz[0], -uz[1], -uz[2]]
+            else:
+                ux = [-ux[0], -ux[1], -ux[2]]
+        else:
+            ux = [-ux[0], -ux[1], -ux[2]]
+
+    u_rows = [ux, uy, uz]
+    det_u = (
+        u_rows[0][0] * (u_rows[1][1] * u_rows[2][2] - u_rows[1][2] * u_rows[2][1])
+        - u_rows[0][1] * (u_rows[1][0] * u_rows[2][2] - u_rows[1][2] * u_rows[2][0])
+        + u_rows[0][2] * (u_rows[1][0] * u_rows[2][1] - u_rows[1][1] * u_rows[2][0])
+    )
+    if abs(det_u) > 1e-4:
+        for _ in range(4):
+            it = _inv_transpose_3x3(u_rows)
+            if it is None:
+                break
+            u_rows = [
+                [0.5 * (u_rows[r][c] + it[r][c]) for c in range(3)]
+                for r in range(3)
+            ]
+
+    ex = _norm3(u_rows[0], (1.0, 0.0, 0.0))
+    d_yx = _dot3(u_rows[1], ex)
+    ey_raw = [u_rows[1][0] - d_yx * ex[0], u_rows[1][1] - d_yx * ex[1], u_rows[1][2] - d_yx * ex[2]]
+    if _dot3(ey_raw, ey_raw) < 1e-12:
+        cand = [0.0, 1.0, 0.0] if abs(ex[1]) < 0.9 else [0.0, 0.0, 1.0]
+        d_cx = _dot3(cand, ex)
+        ey_raw = [cand[0] - d_cx * ex[0], cand[1] - d_cx * ex[1], cand[2] - d_cx * ex[2]]
+    ey = _norm3(ey_raw, (0.0, 1.0, 0.0))
+    ez = _norm3(_cross3(ex, ey), (0.0, 0.0, 1.0))
+
+    r00, r10, r20 = ex[0], ex[1], ex[2]
+    r01, r11, r21 = ey[0], ey[1], ey[2]
+    r02, r12, r22 = ez[0], ez[1], ez[2]
+    sy = max(-1.0, min(1.0, -r20))
+    ry = math.asin(sy)
+    if abs(abs(sy) - 1.0) > 1e-6:
+        rx_a = math.atan2(r21, r22)
+        rz_a = math.atan2(r10, r00)
+    else:
+        rx_a = math.atan2(-r12, r11)
+        rz_a = 0.0
+    return pos, (math.degrees(rx_a), math.degrees(ry), math.degrees(rz_a)), det_raw, False
 
 
 def read_kmesh(filepath: str, scale: float = DEFAULT_SCALE) -> KMeshData:

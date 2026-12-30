@@ -14,14 +14,19 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using UnityEngine;
 
+[assembly: AssemblyTitle("KK_MayaExporter")]
+[assembly: AssemblyProduct("KK_MayaExporter")]
+[assembly: AssemblyVersion("5.0.2.0")]
+[assembly: AssemblyFileVersion("5.0.2.0")]
+
 namespace KK_MayaExporter
 {
     [BepInPlugin(GUID, PluginName, Version)]
-    public class KK_MayaExporterPlugin : BaseUnityPlugin
+    public partial class KK_MayaExporterPlugin : BaseUnityPlugin
     {
         public const string GUID = "com.local.kk.mayaexporter";
         public const string PluginName = "KK_MayaExporter";
-        public const string Version = "4.7.0";
+        public const string Version = "5.0.2";
 
         private ConfigEntry<int> _bridgePort;
         private TcpListener _bridgeListener;
@@ -100,7 +105,7 @@ namespace KK_MayaExporter
 
         private static readonly string[] CommonTextureProps = new string[]
         {
-            "_MainTex", "_MainTex2", "_MainTex3", "_BaseMap", "_overtex1", "_overtex2", "_overtex3",
+            "_MainTex", "_BakedMainTex", "_MainTex2", "_MainTex3", "_BaseMap", "_overtex1", "_overtex2", "_overtex3",
             "_LineMask", "_NormalMap", "_NormalMapDetail", "_BumpMap", "_DetailNormalMap",
             "_AlphaMask", "_AlphaTex", "_ColorMask", "_DetailMainTex", "_DetailAlbedoMap", "_DetailTex",
             "_DetailMask", "_MaskTex", "_MaskMap", "_Mask", "_Mask1", "_Mask2",
@@ -178,7 +183,7 @@ namespace KK_MayaExporter
                 : "";
             string charLabel = _cachedChara != null ? (GetCharacterName(_cachedChara) + sexTag + countTag) : "(未检测到角色)";
             GUILayout.Label("当前角色: " + charLabel);
-            GUI.enabled = !_isExporting;
+            GUI.enabled = !_isExporting && !_batchRunning;
             if (_sceneCharas.Count > 1)
             {
                 if (GUILayout.Button("<", GUILayout.Width(26))) SwitchCharacter(-1);
@@ -190,7 +195,7 @@ namespace KK_MayaExporter
 
             GUILayout.Space(4);
             GUILayout.BeginHorizontal();
-            GUI.enabled = (!_isExporting && _cachedChara != null);
+            GUI.enabled = (!_isExporting && !_batchRunning && _cachedChara != null);
             if (GUILayout.Button("全穿 (On)")) _cachedChara.SetClothesStateAll(0);
             if (GUILayout.Button("半脱 (Half)")) _cachedChara.SetClothesStateAll(1);
             if (GUILayout.Button("仅脱下装"))
@@ -205,7 +210,7 @@ namespace KK_MayaExporter
 
             GUILayout.Space(6);
             GUILayout.Label("手动导出 / 单独导出配置 (支持离线直接选文件):");
-            GUI.enabled = (!_isExporting && _cachedChara != null);
+            GUI.enabled = (!_isExporting && !_batchRunning && _cachedChara != null);
             if (GUILayout.Button("手动导出当前角色 (完整角色包)", GUILayout.Height(26))) StartExport();
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("导出渲染配置")) ManualExportRenderProfile();
@@ -220,6 +225,8 @@ namespace KK_MayaExporter
             if (GUILayout.Button("打开导出目录")) OpenExportFolder();
             GUILayout.EndHorizontal();
 
+            DrawBatchExportSection();
+
             GUILayout.Space(6);
             bool newDbg = GUILayout.Toggle(_intimateDebugEnabled, " 启用游戏端隐私部位实时调试 (用于对比 Maya)");
             if (newDbg != _intimateDebugEnabled)
@@ -228,7 +235,7 @@ namespace KK_MayaExporter
                 if (!_intimateDebugEnabled) ResetIntimateDebug(false);
             }
 
-            GUI.enabled = (_intimateDebugEnabled && !_isExporting && _cachedChara != null);
+            GUI.enabled = (_intimateDebugEnabled && !_isExporting && !_batchRunning && _cachedChara != null);
             _dbgVaginaOpen = DrawDbgSlider("私处整体开合 (VaginaOpen)", _dbgVaginaOpen, 0f, 1f);
             _dbgCanalOpen = DrawDbgSlider("内部通道扩张 (Tongdao_Kaihe)", _dbgCanalOpen, 0f, 1f);
             _dbgLabiaL = DrawDbgSlider("左侧拨开 (LabiaSpreadL)", _dbgLabiaL, 0f, 1f);
@@ -263,7 +270,7 @@ namespace KK_MayaExporter
 
         private void LateUpdate()
         {
-            if (!_intimateDebugEnabled || _isExporting || _cachedChara == null) return;
+            if (!_intimateDebugEnabled || _isExporting || _batchRunning || _cachedChara == null) return;
             if (_dbgTargetChara != _cachedChara) CacheIntimateDebugBones(_cachedChara);
 
             float[] bell = new float[] { 0.45f, 0.85f, 1.0f, 0.85f, 0.45f };
@@ -448,7 +455,7 @@ namespace KK_MayaExporter
 
         private void StartExport()
         {
-            if (_isExporting) return;
+            if (_isExporting || _batchRunning) return;
             if (_cachedChara == null) RefreshActiveCharacter();
             if (_cachedChara == null)
             {
@@ -554,7 +561,7 @@ namespace KK_MayaExporter
             return a;
         }
 
-        private string BuildHeelMetaJson(ChaControl cha, int slot, Matrix4x4 worldToChar)
+        private string BuildHeelMetaJson(ChaControl cha, int slot, Matrix4x4 worldToChar, FallbackLedger ledger)
         {
             bool hasShoes = false;
             string shoeName = "";
@@ -577,7 +584,14 @@ namespace KK_MayaExporter
 
             if (!hasShoes)
             {
-                return "{\"hasShoes\":false,\"shoeName\":\"\",\"isHighHeel\":false,\"source\":\"none\",\"heelPitchDeg\":0,\"toeCounterDeg\":0,\"floorLiftCm\":0,\"soleSlopeDeg\":0,\"heelDropCm\":0,\"heelMinY\":0,\"toeMinY\":0}";
+                return FormatHeelMetaJson(new HeelMetaRecord());
+            }
+
+            // 1. Prefer KK_Stiletto static angles (angles ONLY, NO height!)
+            HeelMetaRecord stilettoRec = ReadStilettoHeelMetaSafe(cha, slot, shoeName, ledger);
+            if (stilettoRec != null && stilettoRec.IsHighHeel)
+            {
+                return FormatHeelMetaJson(stilettoRec);
             }
 
             float minZ = float.MaxValue, maxZ = float.MinValue;
@@ -662,23 +676,18 @@ namespace KK_MayaExporter
 
             bool isHighHeel = (soleSlopeDeg >= 8.0f && heelDropCm >= 1.5f);
             float pitchDeg = isHighHeel ? Mathf.Clamp(soleSlopeDeg, 0f, 52f) : 0f;
-            float liftCm = (isHighHeel && heelMinY < 0f) ? -heelMinY * 0.7f : 0f;
-            string src = isHighHeel ? "geometry" : "none";
-
-            return string.Format(
-                CultureInfo.InvariantCulture,
-                "{{\"hasShoes\":true,\"shoeName\":\"{0}\",\"isHighHeel\":{1},\"source\":\"{2}\",\"heelPitchDeg\":{3:F2},\"toeCounterDeg\":{4:F2},\"floorLiftCm\":{5:F2},\"soleSlopeDeg\":{6:F2},\"heelDropCm\":{7:F2},\"heelMinY\":{8:F2},\"toeMinY\":{9:F2}}}",
-                EscapeJson(shoeName),
-                isHighHeel ? "true" : "false",
-                src,
-                pitchDeg,
-                -pitchDeg,
-                liftCm,
-                soleSlopeDeg,
-                heelDropCm,
-                heelMinY,
-                toeMinY
-            );
+            HeelMetaRecord geoRec = new HeelMetaRecord();
+            geoRec.HasShoes = true;
+            geoRec.ShoeName = shoeName;
+            geoRec.IsHighHeel = isHighHeel;
+            geoRec.Source = isHighHeel ? "geometry" : "none";
+            geoRec.HeelPitchDeg = pitchDeg;
+            geoRec.ToeCounterDeg = -pitchDeg;
+            geoRec.SoleSlopeDeg = soleSlopeDeg;
+            geoRec.HeelDropCm = heelDropCm;
+            geoRec.HeelMinY = heelMinY;
+            geoRec.ToeMinY = toeMinY;
+            return FormatHeelMetaJson(geoRec);
         }
 
         // =====================================================================
@@ -1036,10 +1045,13 @@ namespace KK_MayaExporter
         {
             public Dictionary<int, int> IdToIndex = new Dictionary<int, int>();
             public List<string> MaterialJsonList = new List<string>();
+            public List<MaterialSummaryRecord> Summaries = new List<MaterialSummaryRecord>();
             public Dictionary<int, string> ExportedTexById = new Dictionary<int, string>();
+            public Dictionary<string, TextureAlphaStats> ExportedAlphaByKey = new Dictionary<string, TextureAlphaStats>(StringComparer.Ordinal);
             public HashSet<string> ExportedTexPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public string OutDir;
             public bool ExportTextures;
+            public FallbackLedger Ledger;
         }
 
         private class BoneRecord
@@ -1052,6 +1064,10 @@ namespace KK_MayaExporter
             public Vector3 Pos;
             public Quaternion Rot;
             public Vector3 LocalScale;
+            public Matrix4x4 CharSpaceMatrix = Matrix4x4.identity;
+            public Vector3 LossyScale = Vector3.one;
+            public bool HasNegativeScale = false;
+            public AbmxBoneModifierRecord Abmx = null;
         }
 
         private class BoneCollector
@@ -1070,6 +1086,10 @@ namespace KK_MayaExporter
                     if (Records.ContainsKey(id)) break;
 
                     bool hasParent = (t != TopRoot && t.parent != null);
+                    Matrix4x4 cMat = WorldToChar * t.localToWorldMatrix;
+                    float det = ComputeMatrix3x3Determinant(cMat);
+                    Vector3 ls = t.lossyScale;
+                    bool neg = (det < -1e-7f) || (ls.x * ls.y * ls.z < -1e-7f);
                     Records[id] = new BoneRecord
                     {
                         Id = id,
@@ -1078,7 +1098,10 @@ namespace KK_MayaExporter
                         Name = t.name,
                         Pos = WorldToChar.MultiplyPoint3x4(t.position),
                         Rot = InvCharRot * t.rotation,
-                        LocalScale = t.localScale
+                        LocalScale = t.localScale,
+                        CharSpaceMatrix = cMat,
+                        LossyScale = ls,
+                        HasNegativeScale = neg
                     };
                     if (!hasParent) break;
                     t = t.parent;
@@ -1110,17 +1133,29 @@ namespace KK_MayaExporter
             public string Name;
             public string Category;       // Body, Head, Hair, Clothes, Accessory
             public string SubCategory;    // e.g., top, bot, bra, hair_back, acc_00
+            public string AssetClass = "character"; // character, garment, accessory, prop
+            public string MeshTopologyKind = "";    // face_card, eyebrow_card, eyelash_card, iris_card, body, ""
+            public SourceSlotMeta SourceSlot = new SourceSlotMeta();
+            public NegativeScaleMeta NegativeScale = new NegativeScaleMeta();
             public int SlotIndex = -1;    // -1 for base parts, >=0 for outfit slot
             public int ClothesState = -1; // 0=on, 1=half, -1=n/a
             public string MeshFile;       // relative path to .kmesh
             public bool IsSkinned;
             public int AttachBoneId;
+            public int RootBoneId = -1;
+            public string RootBoneName = "";
+            public int[] SkinInfluenceBoneIds = new int[0];
+            public string[] SkinInfluenceBoneNames = new string[0];
+            public int[] MaterialIndices = new int[0];
+            public List<int> UvChannels = new List<int>();
             public bool Active;
             public int VertexCount;
             public int BlendShapeCount;
             public string ShadowCasting = "On";
             public bool ReceiveShadows = true;
             public List<string> BlendShapeNames = new List<string>();
+            public Vector3 BoundsCenter = Vector3.zero;
+            public bool HasBoundsCenter = false;
             public GameObject SourceObject;
         }
 
@@ -1146,7 +1181,13 @@ namespace KK_MayaExporter
             string charName = GetCharacterName(cha);
             string safeName = SanitizeFileName(charName);
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
-            outDir = Path.Combine(_exportRootDir.Value, stamp + "_" + safeName);
+            outDir = !string.IsNullOrEmpty(_overrideNextExportDir)
+                ? _overrideNextExportDir
+                : Path.Combine(_exportRootDir.Value, stamp + "_" + safeName);
+            _overrideNextExportDir = "";
+            SourceCardContext cardCtx = _activeSourceCardContext ?? new SourceCardContext();
+            _activeSourceCardContext = null;
+            FallbackLedger ledger = new FallbackLedger();
 
             try
             {
@@ -1180,7 +1221,8 @@ namespace KK_MayaExporter
             MaterialRegistry matReg = new MaterialRegistry
             {
                 OutDir = outDir,
-                ExportTextures = _exportTextures.Value
+                ExportTextures = _exportTextures.Value,
+                Ledger = ledger
             };
 
             BoneCollector boneCol = new BoneCollector
@@ -1191,9 +1233,13 @@ namespace KK_MayaExporter
             };
 
             List<ExportedPartInfo> baseParts = new List<ExportedPartInfo>();
+            List<ExportedPartInfo> allExportedParts = new List<ExportedPartInfo>();
             Dictionary<GameObject, ExportedPartInfo> goToPartMap = new Dictionary<GameObject, ExportedPartInfo>();
             List<string> physicsJsonEntries = new List<string>();
+            List<PhysicsChainSummaryRecord> physicsSummaryRecords = new List<PhysicsChainSummaryRecord>();
             HashSet<int> exportedPhysicsRoots = new HashSet<int>();
+            List<HairSignatureRecord> mainHairRecs = new List<HairSignatureRecord>();
+            bool hasMainHair = false;
             int meshCounter = 0;
 
             if (exportError == null)
@@ -1239,14 +1285,18 @@ namespace KK_MayaExporter
                     // 2/6 Base Parts: Body, Head, Hair + any uncensor/mod body renderers under objTop
                     SetStatus("2/6 导出基础裸体、头部、形态键与头发...");
                     List<KeyValuePair<string, GameObject>> baseRoots = new List<KeyValuePair<string, GameObject>>();
-                    if (cha.objBody != null) baseRoots.Add(new KeyValuePair<string, GameObject>("Body", cha.objBody));
-                    if (cha.objHead != null) baseRoots.Add(new KeyValuePair<string, GameObject>("Head", cha.objHead));
+                    List<int> baseHairIndices = new List<int>();
+                    if (cha.objBody != null) { baseRoots.Add(new KeyValuePair<string, GameObject>("Body", cha.objBody)); baseHairIndices.Add(-1); }
+                    if (cha.objHead != null) { baseRoots.Add(new KeyValuePair<string, GameObject>("Head", cha.objHead)); baseHairIndices.Add(-1); }
                     if (cha.objHair != null)
                     {
                         for (int h = 0; h < cha.objHair.Length; h++)
                         {
                             if (cha.objHair[h] != null)
+                            {
                                 baseRoots.Add(new KeyValuePair<string, GameObject>("Hair", cha.objHair[h]));
+                                baseHairIndices.Add(h);
+                            }
                         }
                     }
 
@@ -1267,6 +1317,8 @@ namespace KK_MayaExporter
                     {
                         string cat = baseRoots[r].Key;
                         GameObject rootGo = baseRoots[r].Value;
+                        int hairIdx = baseHairIndices[r];
+                        List<ExportedPartInfo> hairSlotParts = (cat == "Hair") ? new List<ExportedPartInfo>() : null;
                         Renderer[] rends = rootGo.GetComponentsInChildren<Renderer>(true);
                         for (int i = 0; i < rends.Length; i++)
                         {
@@ -1289,15 +1341,39 @@ namespace KK_MayaExporter
 
                             meshCounter++;
                             string partId = string.Format(CultureInfo.InvariantCulture, "base_{0:D3}_{1}", meshCounter, SanitizeFileName(rend.gameObject.name));
+                            string subCat = (cat == "Hair") ? ResolveHairSubSlot(hairIdx) : cat.ToLowerInvariant();
+                            SourceSlotMeta sMeta = new SourceSlotMeta
+                            {
+                                Domain = (cat == "Hair") ? "base_hair" : ((cat == "Head") ? "base_head" : "base_body"),
+                                SlotIndex = -1,
+                                SubSlot = subCat,
+                                HairSlotIndex = (cat == "Hair") ? hairIdx : -1,
+                                IsMainHairSlot = (cat == "Hair"),
+                                IsAccessorySlot = false,
+                                IsHairLike = (cat == "Hair"),
+                                SemanticType = (cat == "Hair") ? "base_hair" : cat.ToLowerInvariant()
+                            };
                             ExportedPartInfo info = ExportRenderer(
-                                rend, partId, cat, cat.ToLowerInvariant(), -1, -1,
-                                outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value
+                                rend, partId, cat, subCat, -1, -1,
+                                outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value,
+                                cha, sMeta, ledger
                             );
                             if (info != null)
                             {
                                 baseParts.Add(info);
+                                allExportedParts.Add(info);
+                                if (hairSlotParts != null && info.VertexCount > 0)
+                                {
+                                    hairSlotParts.Add(info);
+                                    hasMainHair = true;
+                                }
                                 if (!goToPartMap.ContainsKey(rend.gameObject)) goToPartMap[rend.gameObject] = info;
                             }
+                        }
+                        if (hairSlotParts != null && hairSlotParts.Count > 0)
+                        {
+                            HairSignatureRecord hRec = BuildHairSignatureRecord(hairSlotParts);
+                            if (hRec != null) mainHairRecs.Add(hRec);
                         }
                     }
 
@@ -1316,24 +1392,26 @@ namespace KK_MayaExporter
                         string partId = string.Format(CultureInfo.InvariantCulture, "base_{0:D3}_{1}", meshCounter, SanitizeFileName(rend.gameObject.name));
                         ExportedPartInfo info = ExportRenderer(
                             rend, partId, "Body", "body_extra", -1, -1,
-                            outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value
+                            outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value,
+                            cha, new SourceSlotMeta { Domain = "base_body", SlotIndex = -1, SubSlot = "body_extra", SemanticType = "body_extra" }, ledger
                         );
                         if (info != null)
                         {
                             baseParts.Add(info);
+                            allExportedParts.Add(info);
                             if (!goToPartMap.ContainsKey(rend.gameObject)) goToPartMap[rend.gameObject] = info;
                         }
                     }
 
                     // 3/6 Expression Presets
                     SetStatus("3/6 导出眉/眼/嘴表情预设表...");
-                    string exprJson = BuildExpressionsJson(cha, goToPartMap);
+                    string exprJson = BuildExpressionsJson(cha, goToPartMap, ledger);
                     File.WriteAllText(Path.Combine(outDir, "expressions.json"), exprJson, new UTF8Encoding(false));
 
                     // Collect base DynamicBones (hair, bust)
                     if (_exportPhysics.Value)
                     {
-                        CollectDynamicBones(charRootTr, boneCol, exportedPhysicsRoots, physicsJsonEntries, -1);
+                        CollectDynamicBones(charRootTr, boneCol, exportedPhysicsRoots, physicsJsonEntries, -1, null, snap.DisabledDynamicBones, ledger, physicsSummaryRecords);
                     }
                 }
                 catch (Exception ex) { exportError = ex; }
@@ -1341,6 +1419,9 @@ namespace KK_MayaExporter
 
             // 4/6 Outfit Slots (Clothes On/Half + Accessories + Body Alpha Mask)
             List<string> outfitSlotJsonEntries = new List<string>();
+            bool anyAccStatesPlugin = false;
+            int totalAccStateRules = 0;
+            List<string> topAccStateSlots = new List<string>();
             for (int sIdx = 0; exportError == null && sIdx < slotsToExport.Count; sIdx++)
             {
                 int slot = slotsToExport[sIdx];
@@ -1417,8 +1498,9 @@ namespace KK_MayaExporter
                     try
                     {
                         onParts = ExportClothesKindRenderers(
-                            cha, k, kindKey, slot, 0, outDir, worldToChar, matReg, boneCol, ref meshCounter
+                            cha, k, kindKey, slot, 0, outDir, worldToChar, matReg, boneCol, ref meshCounter, ledger
                         );
+                        allExportedParts.AddRange(onParts);
                     }
                     catch (Exception ex) { exportError = ex; }
                     if (exportError != null) break;
@@ -1440,8 +1522,9 @@ namespace KK_MayaExporter
                         try
                         {
                             halfParts = ExportClothesKindRenderers(
-                                cha, k, kindKey, slot, 1, outDir, worldToChar, matReg, boneCol, ref meshCounter
+                                cha, k, kindKey, slot, 1, outDir, worldToChar, matReg, boneCol, ref meshCounter, ledger
                             );
+                            allExportedParts.AddRange(halfParts);
                             hasHalf = halfParts.Count > 0;
                             cha.SetClothesState(k, 0, false);
                         }
@@ -1468,6 +1551,7 @@ namespace KK_MayaExporter
                 {
                     // Export ALL Accessories for this slot (vanilla 0..19 + MoreAccessories 20..N!)
                     List<string> accJsonList = new List<string>();
+                    List<HairSignatureRecord> slotAccHairRecs = new List<HairSignatureRecord>();
                     List<AccessoryEntry> allAccs = CollectAllAccessories(cha);
                     for (int ai = 0; ai < allAccs.Count; ai++)
                     {
@@ -1477,6 +1561,13 @@ namespace KK_MayaExporter
                         int a = accEntry.Index;
                         bool accShown = accEntry.Visible;
 
+                        string accDisplayName = !string.IsNullOrEmpty(accEntry.DisplayName) ? accEntry.DisplayName : accGo.name;
+                        Transform accTr = accGo.transform;
+                        Transform accPar = accTr != null ? accTr.parent : null;
+                        string accParentBone = accPar != null ? accPar.name : "";
+                        string attachSlotName = FindNearestAttachSlotName(accTr);
+                        AccessorySemanticInfo sem = ClassifyAccessorySemantics(accGo, a, accDisplayName, attachSlotName);
+
                         Renderer[] accRends = accGo.GetComponentsInChildren<Renderer>(true);
                         List<ExportedPartInfo> accParts = new List<ExportedPartInfo>();
                         for (int r = 0; r < accRends.Length; r++)
@@ -1485,21 +1576,45 @@ namespace KK_MayaExporter
                             if (rend == null || ShouldSkipRenderer(rend)) continue;
                             meshCounter++;
                             string partId = string.Format(CultureInfo.InvariantCulture, "s{0}_acc{1:D2}_{2:D3}_{3}", slot, a, meshCounter, SanitizeFileName(rend.gameObject.name));
+                            SourceSlotMeta accSlotMeta = new SourceSlotMeta
+                            {
+                                Domain = "accessory",
+                                SlotIndex = slot,
+                                SubSlot = "acc_" + a.ToString("D2", CultureInfo.InvariantCulture),
+                                HairSlotIndex = -1,
+                                IsMainHairSlot = false,
+                                IsAccessorySlot = true,
+                                AttachSlotName = attachSlotName,
+                                AccIndex = a,
+                                IsHairLike = sem.IsHairLike,
+                                SemanticType = sem.SemanticType
+                            };
                             ExportedPartInfo info = ExportRenderer(
                                 rend, partId, "Accessory", "acc_" + a.ToString("D2", CultureInfo.InvariantCulture), slot, 0,
-                                outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value
+                                outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value,
+                                cha, accSlotMeta, ledger
                             );
-                            if (info != null) accParts.Add(info);
+                            if (info != null)
+                            {
+                                accParts.Add(info);
+                                allExportedParts.Add(info);
+                            }
                         }
 
                         if (accParts.Count > 0)
                         {
-                            string accDisplayName = !string.IsNullOrEmpty(accEntry.DisplayName) ? accEntry.DisplayName : accGo.name;
-                            Transform accTr = accGo.transform;
-                            Transform accPar = accTr != null ? accTr.parent : null;
-                            string accParentBone = accPar != null ? accPar.name : "";
-                            string attachSlotName = FindNearestAttachSlotName(accTr);
-                            AccessorySemanticInfo sem = ClassifyAccessorySemantics(accGo, a, accDisplayName, attachSlotName);
+                            bool isDupHair = false;
+                            if (sem.IsHairLike)
+                            {
+                                HairSignatureRecord aRec = BuildHairSignatureRecord(accParts);
+                                if (aRec != null)
+                                {
+                                    if (IsDuplicateHairRecord(aRec, mainHairRecs, 0.03f) || IsDuplicateHairRecord(aRec, slotAccHairRecs, 0.03f))
+                                        isDupHair = true;
+                                    else
+                                        slotAccHairRecs.Add(aRec);
+                                }
+                            }
                             bool accIsRigid = true;
                             for (int pi = 0; pi < accParts.Count; pi++)
                             {
@@ -1508,9 +1623,22 @@ namespace KK_MayaExporter
                             Vector3 alp = accTr != null ? accTr.localPosition : Vector3.zero;
                             Quaternion alr = accTr != null ? accTr.localRotation : Quaternion.identity;
                             Vector3 als = accTr != null ? accTr.localScale : Vector3.one;
+                            SourceSlotMeta accTopSlot = new SourceSlotMeta
+                            {
+                                Domain = "accessory",
+                                SlotIndex = slot,
+                                SubSlot = "acc_" + a.ToString("D2", CultureInfo.InvariantCulture),
+                                HairSlotIndex = -1,
+                                IsMainHairSlot = false,
+                                IsAccessorySlot = true,
+                                AttachSlotName = attachSlotName,
+                                AccIndex = a,
+                                IsHairLike = sem.IsHairLike,
+                                SemanticType = sem.SemanticType
+                            };
                             accJsonList.Add(string.Format(
                                 CultureInfo.InvariantCulture,
-                                "        {{\n          \"accIndex\": {0},\n          \"name\": \"{1}\",\n          \"defaultVisible\": {2},\n          \"parentBoneName\": \"{4}\",\n          \"attachSlotName\": \"{5}\",\n          \"slotTag\": \"{18}\",\n          \"semanticType\": \"{19}\",\n          \"isHairLike\": {20},\n          \"confidence\": {21:F2},\n          \"reasons\": [{22}],\n          \"hasHairShader\": {23},\n          \"hasOverlayPair\": {24},\n          \"isRigid\": {6},\n          \"hasDynamicBone\": {7},\n          \"localPos\": [{8:R},{9:R},{10:R}],\n          \"localRot\": [{11:R},{12:R},{13:R},{14:R}],\n          \"localScale\": [{15:R},{16:R},{17:R}],\n          \"parts\": [\n{3}\n          ]\n        }}",
+                                "        {{\n          \"accIndex\": {0},\n          \"name\": \"{1}\",\n          \"defaultVisible\": {2},\n          \"parentBoneName\": \"{4}\",\n          \"attachSlotName\": \"{5}\",\n          \"slotTag\": \"{18}\",\n          \"semanticType\": \"{19}\",\n          \"isHairLike\": {20},\n          \"isDuplicateHair\": {25},\n          \"sourceSlot\": {26},\n          \"confidence\": {21:F2},\n          \"reasons\": [{22}],\n          \"hasHairShader\": {23},\n          \"hasOverlayPair\": {24},\n          \"isRigid\": {6},\n          \"hasDynamicBone\": {7},\n          \"localPos\": [{8:R},{9:R},{10:R}],\n          \"localRot\": [{11:R},{12:R},{13:R},{14:R}],\n          \"localScale\": [{15:R},{16:R},{17:R}],\n          \"parts\": [\n{3}\n          ]\n        }}",
                                 a,
                                 EscapeJson(accDisplayName),
                                 accShown ? "true" : "false",
@@ -1528,7 +1656,9 @@ namespace KK_MayaExporter
                                 sem.Confidence,
                                 JoinQuotedStrings(sem.Reasons),
                                 sem.HasHairShader ? "true" : "false",
-                                sem.HasOverlayPair ? "true" : "false"
+                                sem.HasOverlayPair ? "true" : "false",
+                                isDupHair ? "true" : "false",
+                                FormatSourceSlotJson(accTopSlot)
                             ));
                         }
                     }
@@ -1541,19 +1671,35 @@ namespace KK_MayaExporter
                             if (allAccs[ai].RootGo != null && !string.IsNullOrEmpty(allAccs[ai].DisplayName))
                                 accNameByGo[allAccs[ai].RootGo] = allAccs[ai].DisplayName;
                         }
-                        CollectDynamicBones(charRootTr, boneCol, new HashSet<int>(), physicsJsonEntries, slot, accNameByGo);
+                        HashSet<int> slotPhysicsSeen = new HashSet<int>(exportedPhysicsRoots);
+                        CollectDynamicBones(charRootTr, boneCol, slotPhysicsSeen, physicsJsonEntries, slot, accNameByGo, snap.DisabledDynamicBones, ledger, physicsSummaryRecords);
                     }
 
-            string heelMetaJson = BuildHeelMetaJson(cha, slot, worldToChar);
+                    string heelMetaJson = BuildHeelMetaJson(cha, slot, worldToChar, ledger);
+                    bool slotAccPlugin = false;
+                    List<AccessoryStateRuleRecord> slotAccRules = ReadAccessoryStatesForSlotSafe(cha, slot, ledger, out slotAccPlugin);
+                    if (slotAccPlugin) anyAccStatesPlugin = true;
+                    totalAccStateRules += slotAccRules.Count;
+                    string accStatesSlotJson = FormatAccessoryStatesJsonArray(slotAccRules, "      ");
+                    if (slotAccRules.Count > 0)
+                    {
+                        topAccStateSlots.Add(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "      \"{0}\": {1}",
+                            slot,
+                            FormatAccessoryStatesJsonArray(slotAccRules, "      ")
+                        ));
+                    }
                     outfitSlotJsonEntries.Add(string.Format(
                         CultureInfo.InvariantCulture,
-                        "    {{\n      \"slotIndex\": {0},\n      \"name\": \"{1}\",\n      \"bodyAlphaMask\": \"{2}\",\n      \"heelMeta\": {5},\n      \"clothes\": {{\n{3}\n      }},\n      \"accessories\": [\n{4}\n      ]\n    }}",
+                        "    {{\n      \"slotIndex\": {0},\n      \"name\": \"{1}\",\n      \"bodyAlphaMask\": \"{2}\",\n      \"heelMeta\": {5},\n      \"accessoryStates\": {6},\n      \"clothes\": {{\n{3}\n      }},\n      \"accessories\": [\n{4}\n      ]\n    }}",
                         slot,
                         EscapeJson(slotName),
                         EscapeJson(bodyMaskRel),
                         string.Join(",\n", clothesKindsJson.ToArray()),
                         string.Join(",\n", accJsonList.ToArray()),
-                        heelMetaJson
+                        heelMetaJson,
+                        accStatesSlotJson
                     ));
                 }
                 catch (Exception ex) { exportError = ex; }
@@ -1565,6 +1711,34 @@ namespace KK_MayaExporter
                 try
                 {
                     SetStatus("5/6 写入骨架、材质、物理与总清单...");
+
+                    bool abmxPresent = false;
+                    List<AbmxBoneModifierRecord> abmxMods = ReadAbmxModifiersSafe(cha, ledger, out abmxPresent);
+                    Dictionary<int, AbmxBoneModifierRecord> abmxById = new Dictionary<int, AbmxBoneModifierRecord>();
+                    Dictionary<string, AbmxBoneModifierRecord> abmxByName = new Dictionary<string, AbmxBoneModifierRecord>(StringComparer.Ordinal);
+                    for (int ai = 0; ai < abmxMods.Count; ai++)
+                    {
+                        AbmxBoneModifierRecord am = abmxMods[ai];
+                        if (am.BoneId != 0 && !abmxById.ContainsKey(am.BoneId)) abmxById[am.BoneId] = am;
+                        if (!string.IsNullOrEmpty(am.BoneName) && !abmxByName.ContainsKey(am.BoneName)) abmxByName[am.BoneName] = am;
+                    }
+                    List<string> negBoneNames = new List<string>();
+                    foreach (BoneRecord br in boneCol.Records.Values)
+                    {
+                        AbmxBoneModifierRecord matched = null;
+                        if (!abmxById.TryGetValue(br.Id, out matched) && !string.IsNullOrEmpty(br.Name))
+                            abmxByName.TryGetValue(br.Name, out matched);
+                        br.Abmx = matched;
+                        if (br.HasNegativeScale && !string.IsNullOrEmpty(br.Name) && !negBoneNames.Contains(br.Name))
+                            negBoneNames.Add(br.Name);
+                    }
+                    List<string> negPartIds = new List<string>();
+                    for (int pi = 0; pi < allExportedParts.Count; pi++)
+                    {
+                        ExportedPartInfo ep = allExportedParts[pi];
+                        if (ep != null && ep.NegativeScale != null && ep.NegativeScale.IsMirrored && !negPartIds.Contains(ep.Id))
+                            negPartIds.Add(ep.Id);
+                    }
 
                     WriteSkeletonJson(boneCol, Path.Combine(outDir, "skeleton.json"));
 
@@ -1605,27 +1779,56 @@ namespace KK_MayaExporter
                         File.WriteAllText(Path.Combine(outDir, "render_profile.json"), rpJson, new UTF8Encoding(false));
                     }
                     catch { }
-                    string manifestJson = string.Format(
-                        CultureInfo.InvariantCulture,
-                        "{{\n  \"format\": \"kk_maya_v2\",\n  \"exporter\": \"{0} v{1}\",\n  \"characterName\": \"{2}\",\n  \"sex\": \"{7}\",\n  \"hohoAkaRate\": {15:F4},\n  \"exportedAt\": \"{3}\",\n  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n  \"studioWorldTransform\": {{\"pos\":[{8},{9},{10}],\"rot\":[{11},{12},{13},{14}]}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"expressions\": \"expressions.json\",\n  \"physics\": \"physics.json\",\n  \"currentPose\": \"current_pose.json\",\n  \"renderProfile\": \"render_profile.json\",\n  \"defaultSlotIndex\": {4},\n  \"baseParts\": [\n{5}\n  ],\n  \"outfits\": [\n{6}\n  ]\n}}\n",
-                        EscapeJson(PluginName),
-                        EscapeJson(Version),
-                        EscapeJson(charName),
-                        EscapeJson(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)),
-                        slotsToExport[0],
-                        string.Join(",\n", baseParts.Select(p => PartInfoToJson(p, "    ")).ToArray()),
-                        string.Join(",\n", outfitSlotJsonEntries.ToArray()),
-                        cha.sex == 0 ? "male" : "female",
+                    string spaceAndScaleJson = BuildSpaceAndScaleJson(charRootTr, abmxPresent, abmxMods, negPartIds, negBoneNames);
+                    string physicsSummaryJson = BuildPhysicsSummaryJson(physicsSummaryRecords);
+                    string exprSummaryJson = BuildExpressionSummaryJson(cha, baseParts);
+                    string matSummaryJson = BuildMaterialSummaryJson(matReg.Summaries);
+                    string intimateMetaJson = BuildIntimateMetaJson(cha, boneCol, baseParts);
+                    string sourceCardJson = BuildSourceCardJson(cardCtx);
+
+                    StringBuilder manSb = new StringBuilder();
+                    manSb.Append("{\n");
+                    manSb.Append("  \"format\": \"kk_maya_v2\",\n");
+                    manSb.Append("  \"schemaVersion\": \"5.0.0\",\n");
+                    manSb.Append("  \"assetClass\": \"character\",\n");
+                    manSb.Append("  \"exporter\": \"").Append(EscapeJson(PluginName)).Append(" v").Append(EscapeJson(Version)).Append("\",\n");
+                    manSb.Append("  \"characterName\": \"").Append(EscapeJson(charName)).Append("\",\n");
+                    manSb.Append("  \"sex\": \"").Append(cha.sex == 0 ? "male" : "female").Append("\",\n");
+                    manSb.Append("  \"hasMainHair\": ").Append(hasMainHair ? "true" : "false").Append(",\n");
+                    manSb.AppendFormat(CultureInfo.InvariantCulture, "  \"hohoAkaRate\": {0:F4},\n", hohoRate);
+                    manSb.Append("  \"exportedAt\": \"").Append(EscapeJson(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))).Append("\",\n");
+                    manSb.Append("  \"coordinateSpace\": \"unity_left_handed_y_up_meters\",\n");
+                    manSb.Append("  \"sourceCard\": ").Append(sourceCardJson).Append(",\n");
+                    manSb.AppendFormat(CultureInfo.InvariantCulture, "  \"studioWorldTransform\": {{\"pos\":[{0},{1},{2}],\"rot\":[{3},{4},{5},{6}]}},\n",
                         charRootTr.position.x.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.position.y.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.position.z.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.rotation.x.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.rotation.y.ToString("R", CultureInfo.InvariantCulture),
                         charRootTr.rotation.z.ToString("R", CultureInfo.InvariantCulture),
-                        charRootTr.rotation.w.ToString("R", CultureInfo.InvariantCulture),
-                        hohoRate
-                    );
-                    File.WriteAllText(Path.Combine(outDir, "kk_maya_manifest.json"), manifestJson, new UTF8Encoding(false));
+                        charRootTr.rotation.w.ToString("R", CultureInfo.InvariantCulture));
+                    manSb.Append("  \"spaceAndScale\": ").Append(spaceAndScaleJson).Append(",\n");
+                    manSb.AppendFormat(CultureInfo.InvariantCulture,
+                        "  \"accessoryStates\": {{\n    \"pluginPresent\": {0},\n    \"ruleCount\": {1},\n    \"slots\": {{\n{2}\n    }}\n  }},\n",
+                        anyAccStatesPlugin ? "true" : "false",
+                        totalAccStateRules,
+                        string.Join(",\n", topAccStateSlots.ToArray()));
+                    manSb.Append("  \"physicsSummary\": ").Append(physicsSummaryJson).Append(",\n");
+                    manSb.Append("  \"expressionSummary\": ").Append(exprSummaryJson).Append(",\n");
+                    manSb.Append("  \"materialSummary\": ").Append(matSummaryJson).Append(",\n");
+                    manSb.Append("  \"intimateMeta\": ").Append(intimateMetaJson).Append(",\n");
+                    manSb.Append("  \"fallback_ledger\": ").Append(ledger.ToJsonArray("  ")).Append(",\n");
+                    manSb.Append("  \"skeleton\": \"skeleton.json\",\n");
+                    manSb.Append("  \"materials\": \"materials.json\",\n");
+                    manSb.Append("  \"expressions\": \"expressions.json\",\n");
+                    manSb.Append("  \"physics\": \"physics.json\",\n");
+                    manSb.Append("  \"currentPose\": \"current_pose.json\",\n");
+                    manSb.Append("  \"renderProfile\": \"render_profile.json\",\n");
+                    manSb.AppendFormat(CultureInfo.InvariantCulture, "  \"defaultSlotIndex\": {0},\n", slotsToExport[0]);
+                    manSb.Append("  \"baseParts\": [\n").Append(string.Join(",\n", baseParts.Select(p => PartInfoToJson(p, "    ")).ToArray())).Append("\n  ],\n");
+                    manSb.Append("  \"outfits\": [\n").Append(string.Join(",\n", outfitSlotJsonEntries.ToArray())).Append("\n  ]\n");
+                    manSb.Append("}\n");
+                    File.WriteAllText(Path.Combine(outDir, "kk_maya_manifest.json"), manSb.ToString(), new UTF8Encoding(false));
 
                     _lastExportDir = outDir;
                     _lastBridgeExportDir = outDir;
@@ -1676,7 +1879,8 @@ namespace KK_MayaExporter
 
         private List<ExportedPartInfo> ExportClothesKindRenderers(
             ChaControl cha, int kind, string kindKey, int slot, int state,
-            string outDir, Matrix4x4 worldToChar, MaterialRegistry matReg, BoneCollector boneCol, ref int meshCounter)
+            string outDir, Matrix4x4 worldToChar, MaterialRegistry matReg, BoneCollector boneCol, ref int meshCounter,
+            FallbackLedger ledger = null)
         {
             List<ExportedPartInfo> list = new List<ExportedPartInfo>();
             List<GameObject> roots = new List<GameObject>();
@@ -1711,9 +1915,20 @@ namespace KK_MayaExporter
                         "s{0}_{1}_st{2}_{3:D3}_{4}",
                         slot, kindKey, state, meshCounter, SanitizeFileName(rend.gameObject.name)
                     );
+                    SourceSlotMeta clothSlot = new SourceSlotMeta
+                    {
+                        Domain = "clothes",
+                        SlotIndex = slot,
+                        SubSlot = kindKey,
+                        HairSlotIndex = -1,
+                        IsMainHairSlot = false,
+                        IsAccessorySlot = false,
+                        SemanticType = "clothes"
+                    };
                     ExportedPartInfo info = ExportRenderer(
                         rend, partId, "Clothes", kindKey, slot, state,
-                        outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value
+                        outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value,
+                        cha, clothSlot, ledger
                     );
                     if (info != null) list.Add(info);
                 }
@@ -1786,7 +2001,8 @@ namespace KK_MayaExporter
 
         private ExportedPartInfo ExportRenderer(
             Renderer rend, string partId, string category, string subCategory, int slotIndex, int clothesState,
-            string outDir, Matrix4x4 worldToChar, MaterialRegistry matReg, BoneCollector boneCol, bool exportBlendShapes)
+            string outDir, Matrix4x4 worldToChar, MaterialRegistry matReg, BoneCollector boneCol, bool exportBlendShapes,
+            ChaControl cha = null, SourceSlotMeta sourceSlot = null, FallbackLedger ledger = null)
         {
             SkinnedMeshRenderer smr = rend as SkinnedMeshRenderer;
             MeshFilter mf = rend.GetComponent<MeshFilter>();
@@ -1803,7 +2019,12 @@ namespace KK_MayaExporter
                 srcMesh = mf.sharedMesh;
                 isSkinned = false;
             }
-            if (srcMesh == null || srcMesh.vertexCount == 0) return null;
+            if (srcMesh == null || srcMesh.vertexCount == 0)
+            {
+                if (ledger != null)
+                    ledger.Add("EXP_MESH_EMPTY_OR_NULL", "warn", partId, "网格为空或顶点数为 0，已跳过导出", "skip_part", true, "{}");
+                return null;
+            }
 
             string relMeshPath = "meshes/" + partId + ".kmesh";
             string fullMeshPath = Path.Combine(outDir, relMeshPath.Replace('/', Path.DirectorySeparatorChar));
@@ -1818,13 +2039,25 @@ namespace KK_MayaExporter
                 subMatIndices[s] = RegisterMaterial(m, matReg);
             }
 
+            string assetClass = ResolveAssetClass(category);
+            string topoKind = ClassifyMeshTopologyKind(cha, rend, category, mats);
+            SourceSlotMeta effSlot = sourceSlot ?? new SourceSlotMeta
+            {
+                Domain = string.Equals(category, "Prop", StringComparison.OrdinalIgnoreCase) ? "prop" : "base_body",
+                SlotIndex = slotIndex,
+                SubSlot = subCategory ?? ""
+            };
+
             Vector3[] verts;
             Vector3[] norms;
             Vector2[] uvs;
             int[][] subIndices = new int[subCount][];
             int[] boneIds = new int[0];
+            string[] boneNames = new string[0];
             BoneWeight[] weights = null;
             int attachBoneId = 0;
+            int rootBoneId = -1;
+            string rootBoneName = "";
 
             List<string> bsNames = new List<string>();
             List<int[]> bsDeltaIndices = new List<int[]>();
@@ -1833,155 +2066,208 @@ namespace KK_MayaExporter
             if (isSkinned)
             {
                 boneCol.AddSmrBones(smr);
+                if (smr.rootBone != null)
+                {
+                    rootBoneId = smr.rootBone.GetInstanceID();
+                    rootBoneName = smr.rootBone.name;
+                }
+                NegativeScaleMeta negMeta = ComputeNegativeScaleMeta(rend.transform, worldToChar, false, ledger, partId);
 
                 // Record original active state before temporarily activating for BakeMesh
                 bool origGoActive = smr.gameObject.activeSelf;
                 bool origRendEnabled = smr.enabled;
                 bool wasActiveInHierarchy = origRendEnabled && smr.gameObject.activeInHierarchy;
 
-                // Unity 5.6 BakeMesh skips BlendShapes on inactive SMRs or inactive ancestors,
-                // so recursively activate inactive ancestors top-down and restore in reverse order.
                 List<GameObject> activatedAncestors = new List<GameObject>();
-                if (exportBlendShapes && srcMesh.blendShapeCount > 0)
+                try
                 {
-                    Transform curAnc = smr.transform;
-                    while (curAnc != null)
+                    if (exportBlendShapes && srcMesh.blendShapeCount > 0)
                     {
-                        if (!curAnc.gameObject.activeSelf)
-                            activatedAncestors.Add(curAnc.gameObject);
-                        curAnc = curAnc.parent;
+                        Transform curAnc = smr.transform;
+                        while (curAnc != null)
+                        {
+                            if (!curAnc.gameObject.activeSelf)
+                                activatedAncestors.Add(curAnc.gameObject);
+                            curAnc = curAnc.parent;
+                        }
+                        for (int ai = activatedAncestors.Count - 1; ai >= 0; ai--)
+                            activatedAncestors[ai].SetActive(true);
                     }
-                    for (int ai = activatedAncestors.Count - 1; ai >= 0; ai--)
-                        activatedAncestors[ai].SetActive(true);
-                }
-                if (exportBlendShapes && srcMesh.blendShapeCount > 0 && !origRendEnabled)
-                    smr.enabled = true;
+                    if (exportBlendShapes && srcMesh.blendShapeCount > 0 && !origRendEnabled)
+                        smr.enabled = true;
 
-                // Save and zero existing blendshape weights for clean base bake
-                int bsCount = srcMesh.blendShapeCount;
-                float[] prevWeights = new float[bsCount];
-                for (int b = 0; b < bsCount; b++)
-                {
-                    prevWeights[b] = smr.GetBlendShapeWeight(b);
-                    if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, 0f);
-                }
-
-                // BakeMesh in Unity 5.6 includes Transform scale, so apply only position & rotation
-                Matrix4x4 bakeToChar = worldToChar * Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
-
-                Mesh bakedBase = new Mesh();
-                smr.BakeMesh(bakedBase);
-
-                Vector3[] rawVerts = bakedBase.vertices;
-                Vector3[] rawNorms = bakedBase.normals;
-                uvs = bakedBase.uv;
-                if (uvs == null || uvs.Length != rawVerts.Length) uvs = srcMesh.uv;
-
-                verts = new Vector3[rawVerts.Length];
-                for (int i = 0; i < rawVerts.Length; i++)
-                    verts[i] = bakeToChar.MultiplyPoint3x4(rawVerts[i]);
-
-                if (rawNorms != null && rawNorms.Length == rawVerts.Length)
-                {
-                    norms = new Vector3[rawNorms.Length];
-                    for (int i = 0; i < rawNorms.Length; i++)
-                        norms[i] = bakeToChar.MultiplyVector(rawNorms[i]).normalized;
-                }
-                else
-                {
-                    norms = new Vector3[0];
-                }
-
-                for (int s = 0; s < subCount; s++)
-                    subIndices[s] = srcMesh.GetTriangles(s);
-
-                Transform[] bones = smr.bones;
-                if (bones != null && bones.Length > 0)
-                {
-                    boneIds = new int[bones.Length];
-                    for (int b = 0; b < bones.Length; b++)
-                        boneIds[b] = bones[b] != null ? bones[b].GetInstanceID() : 0;
-                    weights = srcMesh.boneWeights;
-                }
-                else
-                {
-                    Transform anc = FindAttachBone(rend.transform, boneCol);
-                    attachBoneId = anc != null ? anc.GetInstanceID() : 0;
-                }
-
-                // Extract sparse BlendShape vertex deltas using BakeMesh difference
-                if (exportBlendShapes && bsCount > 0)
-                {
-                    Mesh bakedTarget = new Mesh();
+                    int bsCount = srcMesh.blendShapeCount;
+                    float[] prevWeights = new float[bsCount];
                     for (int b = 0; b < bsCount; b++)
                     {
-                        string bsName = srcMesh.GetBlendShapeName(b);
-                        smr.SetBlendShapeWeight(b, 100f);
-                        smr.BakeMesh(bakedTarget);
-                        smr.SetBlendShapeWeight(b, 0f);
+                        prevWeights[b] = smr.GetBlendShapeWeight(b);
+                        if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, 0f);
+                    }
 
-                        Vector3[] tVerts = bakedTarget.vertices;
-                        List<int> dIdx = new List<int>();
-                        List<Vector3> dVec = new List<Vector3>();
-                        if (tVerts != null && tVerts.Length == rawVerts.Length)
+                    Matrix4x4 bakeToChar = worldToChar * Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
+
+                    Mesh bakedBase = new Mesh();
+                    smr.BakeMesh(bakedBase);
+
+                    Vector3[] rawVerts = bakedBase.vertices;
+                    Vector3[] rawNorms = bakedBase.normals;
+                    uvs = bakedBase.uv;
+                    if (uvs == null || uvs.Length != rawVerts.Length) uvs = srcMesh.uv;
+
+                    verts = new Vector3[rawVerts.Length];
+                    for (int i = 0; i < rawVerts.Length; i++)
+                        verts[i] = bakeToChar.MultiplyPoint3x4(rawVerts[i]);
+
+                    if (rawNorms != null && rawNorms.Length == rawVerts.Length)
+                    {
+                        norms = new Vector3[rawNorms.Length];
+                        for (int i = 0; i < rawNorms.Length; i++)
+                            norms[i] = bakeToChar.MultiplyVector(rawNorms[i]).normalized;
+                    }
+                    else
+                    {
+                        norms = new Vector3[0];
+                    }
+
+                    for (int s = 0; s < subCount; s++)
+                        subIndices[s] = srcMesh.GetTriangles(s);
+
+                    Transform[] bones = smr.bones;
+                    if (bones != null && bones.Length > 0)
+                    {
+                        boneIds = new int[bones.Length];
+                        boneNames = new string[bones.Length];
+                        bool hasNullBone = false;
+                        for (int b = 0; b < bones.Length; b++)
                         {
-                            for (int v = 0; v < rawVerts.Length; v++)
+                            if (bones[b] != null)
                             {
-                                Vector3 rawDelta = tVerts[v] - rawVerts[v];
-                                if (rawDelta.sqrMagnitude > 1e-10f)
-                                {
-                                    Vector3 charDelta = bakeToChar.MultiplyVector(rawDelta);
-                                    if (charDelta.sqrMagnitude > 1e-10f)
-                                    {
-                                        dIdx.Add(v);
-                                        dVec.Add(charDelta);
-                                    }
-                                }
+                                boneIds[b] = bones[b].GetInstanceID();
+                                boneNames[b] = bones[b].name;
+                            }
+                            else
+                            {
+                                boneIds[b] = 0;
+                                boneNames[b] = "";
+                                hasNullBone = true;
                             }
                         }
-                        bsNames.Add(bsName);
-                        bsDeltaIndices.Add(dIdx.ToArray());
-                        bsDeltaVecs.Add(dVec.ToArray());
+                        if (hasNullBone && ledger != null)
+                            ledger.Add("EXP_MESH_SKIN_BONES_MISSING", "warn", partId, "SMR 影响骨数组存在空引用，已填 0 兜底", "zero_missing_bone_id", true, "{}");
+                        weights = srcMesh.boneWeights;
                     }
-                    UnityEngine.Object.Destroy(bakedTarget);
+                    else
+                    {
+                        Transform anc = FindAttachBone(rend.transform, boneCol);
+                        attachBoneId = anc != null ? anc.GetInstanceID() : 0;
+                        if (anc != null && rootBoneId < 0) { rootBoneId = attachBoneId; rootBoneName = anc.name; }
+                    }
+
+                    if (exportBlendShapes && bsCount > 0)
+                    {
+                        Mesh bakedTarget = new Mesh();
+                        for (int b = 0; b < bsCount; b++)
+                        {
+                            string bsName = srcMesh.GetBlendShapeName(b);
+                            try
+                            {
+                                smr.SetBlendShapeWeight(b, 100f);
+                                smr.BakeMesh(bakedTarget);
+                                smr.SetBlendShapeWeight(b, 0f);
+
+                                Vector3[] tVerts = bakedTarget.vertices;
+                                List<int> dIdx = new List<int>();
+                                List<Vector3> dVec = new List<Vector3>();
+                                if (tVerts != null && tVerts.Length == rawVerts.Length)
+                                {
+                                    for (int v = 0; v < rawVerts.Length; v++)
+                                    {
+                                        Vector3 rawDelta = tVerts[v] - rawVerts[v];
+                                        if (rawDelta.sqrMagnitude > 1e-10f)
+                                        {
+                                            Vector3 charDelta = bakeToChar.MultiplyVector(rawDelta);
+                                            if (charDelta.sqrMagnitude > 1e-10f)
+                                            {
+                                                dIdx.Add(v);
+                                                dVec.Add(charDelta);
+                                            }
+                                        }
+                                    }
+                                }
+                                bsNames.Add(bsName);
+                                bsDeltaIndices.Add(dIdx.ToArray());
+                                bsDeltaVecs.Add(dVec.ToArray());
+                            }
+                            catch (Exception exBs)
+                            {
+                                if (ledger != null)
+                                    ledger.Add("EXP_EXPR_BLENDSHAPE_UNREADABLE", "warn", partId + ":" + bsName,
+                                        "BlendShape BakeMesh 失败: " + exBs.Message, "skip_single_blendshape", true, "{}");
+                            }
+                        }
+                        UnityEngine.Object.Destroy(bakedTarget);
+                    }
+
+                    UnityEngine.Object.Destroy(bakedBase);
+
+                    for (int b = 0; b < bsCount; b++)
+                    {
+                        if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, prevWeights[b]);
+                    }
                 }
-
-                UnityEngine.Object.Destroy(bakedBase);
-
-                // Restore blendshape weights and original active state
-                for (int b = 0; b < bsCount; b++)
+                catch (Exception exBake)
                 {
-                    if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, prevWeights[b]);
+                    if (ledger != null)
+                        ledger.Add("EXP_MESH_BAKE_FAILED", "error", partId, "SMR BakeMesh 异常，已跳过该部件: " + exBake.Message, "skip_part", true, "{}");
+                    return null;
                 }
-                if (smr.enabled != origRendEnabled) smr.enabled = origRendEnabled;
-                for (int ai = 0; ai < activatedAncestors.Count; ai++)
-                    activatedAncestors[ai].SetActive(false);
+                finally
+                {
+                    if (smr.enabled != origRendEnabled) smr.enabled = origRendEnabled;
+                    for (int ai = 0; ai < activatedAncestors.Count; ai++)
+                        activatedAncestors[ai].SetActive(false);
+                }
 
-                // Extract secondary UV channels (uv2=nipples, uv3=underhair/pubic, uv4=extra) directly from srcMesh
                 List<KeyValuePair<int, Vector2[]>> extraUvs = CollectExtraUVs(srcMesh, verts.Length);
+                List<int> uvChs = new List<int>();
+                if (uvs != null && uvs.Length == verts.Length) uvChs.Add(1);
+                for (int ui = 0; ui < extraUvs.Count; ui++) uvChs.Add(extraUvs[ui].Key);
 
-                // Preserve original active flag for manifest
                 WriteBinaryKMesh(
                     fullMeshPath, verts, norms, uvs, subMatIndices, subIndices,
                     boneIds, weights, bsNames, bsDeltaIndices, bsDeltaVecs, extraUvs
                 );
+                bool hasSkCenter;
+                Vector3 skCenter = ComputeVerticesBoundsCenter(verts, out hasSkCenter);
                 return new ExportedPartInfo
                 {
                     Id = partId,
                     Name = rend.gameObject.name,
                     Category = category,
                     SubCategory = subCategory,
+                    AssetClass = assetClass,
+                    MeshTopologyKind = topoKind,
+                    SourceSlot = effSlot,
+                    NegativeScale = negMeta,
                     SlotIndex = slotIndex,
                     ClothesState = clothesState,
                     MeshFile = relMeshPath,
                     IsSkinned = boneIds.Length > 0 && weights != null && weights.Length == verts.Length,
                     AttachBoneId = attachBoneId,
+                    RootBoneId = rootBoneId,
+                    RootBoneName = rootBoneName,
+                    SkinInfluenceBoneIds = boneIds,
+                    SkinInfluenceBoneNames = boneNames,
+                    MaterialIndices = subMatIndices,
+                    UvChannels = uvChs,
                     Active = wasActiveInHierarchy,
                     VertexCount = verts.Length,
                     BlendShapeCount = bsNames.Count,
                     ShadowCasting = rend.shadowCastingMode.ToString(),
                     ReceiveShadows = rend.receiveShadows,
                     BlendShapeNames = bsNames,
+                    BoundsCenter = skCenter,
+                    HasBoundsCenter = hasSkCenter,
                     SourceObject = rend.gameObject
                 };
             }
@@ -1989,8 +2275,13 @@ namespace KK_MayaExporter
             {
                 // Rigid MeshRenderer (accessories / hair ornaments)
                 Matrix4x4 objToChar = worldToChar * rend.transform.localToWorldMatrix;
-                Matrix4x4 normalMat = objToChar.inverse.transpose;
-                bool flipWinding = objToChar.determinant < 0f;
+                float objDet = ComputeMatrix3x3Determinant(objToChar);
+                Matrix4x4 normalMat = Mathf.Abs(objDet) < 1e-8f ? Matrix4x4.identity : objToChar.inverse.transpose;
+                bool flipWinding = objDet < -1e-7f;
+                NegativeScaleMeta rigidNegMeta = ComputeNegativeScaleMeta(rend.transform, worldToChar, flipWinding, ledger, partId);
+                if (flipWinding && ledger != null)
+                    ledger.Add("EXP_MESH_NEGATIVE_SCALE_FLIPPED", "info", partId, "负缩放刚体已自动翻转三角绕序", "winding_flipped", true, "{}");
+
                 Vector3[] rawVerts = srcMesh.vertices;
                 Vector3[] rawNorms = srcMesh.normals;
                 uvs = srcMesh.uv;
@@ -2030,35 +2321,54 @@ namespace KK_MayaExporter
                 {
                     boneCol.AddBoneWithAncestors(anc);
                     attachBoneId = anc.GetInstanceID();
+                    rootBoneId = attachBoneId;
+                    rootBoneName = anc.name;
                 }
+
+                List<KeyValuePair<int, Vector2[]>> rigidExtraUvs = CollectExtraUVs(srcMesh, verts.Length);
+                List<int> rigidUvChs = new List<int>();
+                if (uvs != null && uvs.Length == verts.Length) rigidUvChs.Add(1);
+                for (int ui = 0; ui < rigidExtraUvs.Count; ui++) rigidUvChs.Add(rigidExtraUvs[ui].Key);
+
+                WriteBinaryKMesh(
+                    fullMeshPath, verts, norms, uvs, subMatIndices, subIndices,
+                    boneIds, weights, bsNames, bsDeltaIndices, bsDeltaVecs, rigidExtraUvs
+                );
+                bool hasRgCenter;
+                Vector3 rgCenter = ComputeVerticesBoundsCenter(verts, out hasRgCenter);
+
+                return new ExportedPartInfo
+                {
+                    Id = partId,
+                    Name = rend.gameObject.name,
+                    Category = category,
+                    SubCategory = subCategory,
+                    AssetClass = assetClass,
+                    MeshTopologyKind = topoKind,
+                    SourceSlot = effSlot,
+                    NegativeScale = rigidNegMeta,
+                    SlotIndex = slotIndex,
+                    ClothesState = clothesState,
+                    MeshFile = relMeshPath,
+                    IsSkinned = false,
+                    AttachBoneId = attachBoneId,
+                    RootBoneId = rootBoneId,
+                    RootBoneName = rootBoneName,
+                    SkinInfluenceBoneIds = boneIds,
+                    SkinInfluenceBoneNames = boneNames,
+                    MaterialIndices = subMatIndices,
+                    UvChannels = rigidUvChs,
+                    Active = rend.enabled && rend.gameObject.activeInHierarchy,
+                    VertexCount = verts.Length,
+                    BlendShapeCount = bsNames.Count,
+                    ShadowCasting = rend.shadowCastingMode.ToString(),
+                    ReceiveShadows = rend.receiveShadows,
+                    BlendShapeNames = bsNames,
+                    BoundsCenter = rgCenter,
+                    HasBoundsCenter = hasRgCenter,
+                    SourceObject = rend.gameObject
+                };
             }
-
-            List<KeyValuePair<int, Vector2[]>> rigidExtraUvs = CollectExtraUVs(srcMesh, verts.Length);
-            WriteBinaryKMesh(
-                fullMeshPath, verts, norms, uvs, subMatIndices, subIndices,
-                boneIds, weights, bsNames, bsDeltaIndices, bsDeltaVecs, rigidExtraUvs
-            );
-
-            ExportedPartInfo info = new ExportedPartInfo
-            {
-                Id = partId,
-                Name = rend.gameObject.name,
-                Category = category,
-                SubCategory = subCategory,
-                SlotIndex = slotIndex,
-                ClothesState = clothesState,
-                MeshFile = relMeshPath,
-                IsSkinned = isSkinned && boneIds.Length > 0 && weights != null && weights.Length == verts.Length,
-                AttachBoneId = attachBoneId,
-                Active = rend.enabled && rend.gameObject.activeInHierarchy,
-                VertexCount = verts.Length,
-                BlendShapeCount = bsNames.Count,
-                ShadowCasting = rend.shadowCastingMode.ToString(),
-                ReceiveShadows = rend.receiveShadows,
-                BlendShapeNames = bsNames,
-                SourceObject = rend.gameObject
-            };
-            return info;
         }
 
         private static Transform FindAttachBone(Transform t, BoneCollector boneCol)
@@ -2261,14 +2571,18 @@ namespace KK_MayaExporter
                 : string.Format(CultureInfo.InvariantCulture, ",\n      \"role\": \"{0}\"", EscapeJson(rec.Role));
             outList.Add(string.Format(
                 CultureInfo.InvariantCulture,
-                "    {{\n      \"id\": {0},\n      \"parentId\": {1},\n      \"name\": \"{2}\",\n      \"wpos\": [{3:F6}, {4:F6}, {5:F6}],\n      \"wrot\": [{6:F6}, {7:F6}, {8:F6}, {9:F6}],\n      \"lscale\": [{10:F6}, {11:F6}, {12:F6}]{13}\n    }}",
+                "    {{\n      \"id\": {0},\n      \"parentId\": {1},\n      \"name\": \"{2}\",\n      \"wpos\": [{3:F6}, {4:F6}, {5:F6}],\n      \"wrot\": [{6:F6}, {7:F6}, {8:F6}, {9:F6}],\n      \"lscale\": [{10:F6}, {11:F6}, {12:F6}],\n      \"worldMatrix\": {14},\n      \"lossyScale\": [{15:F6}, {16:F6}, {17:F6}],\n      \"hasNegativeScale\": {18},\n      \"abmx\": {19}{13}\n    }}",
                 rec.Id,
                 hasParent ? rec.ParentId.ToString(CultureInfo.InvariantCulture) : "null",
                 EscapeJson(rec.Name),
-                rec.Pos.x, rec.Pos.y, rec.Pos.z,
-                rec.Rot.x, rec.Rot.y, rec.Rot.z, rec.Rot.w,
-                rec.LocalScale.x, rec.LocalScale.y, rec.LocalScale.z,
-                rolePart
+                SafeFloat(rec.Pos.x), SafeFloat(rec.Pos.y), SafeFloat(rec.Pos.z),
+                SafeFloat(rec.Rot.x), SafeFloat(rec.Rot.y), SafeFloat(rec.Rot.z), SafeFloat(rec.Rot.w, 1.0f),
+                SafeFloat(rec.LocalScale.x, 1.0f), SafeFloat(rec.LocalScale.y, 1.0f), SafeFloat(rec.LocalScale.z, 1.0f),
+                rolePart,
+                FormatMatrix4x4RowMajorJson(rec.CharSpaceMatrix),
+                SafeFloat(rec.LossyScale.x, 1.0f), SafeFloat(rec.LossyScale.y, 1.0f), SafeFloat(rec.LossyScale.z, 1.0f),
+                rec.HasNegativeScale ? "true" : "false",
+                FormatAbmxRecordJson(rec.Abmx)
             ));
 
             List<BoneRecord> kids;
@@ -2280,21 +2594,27 @@ namespace KK_MayaExporter
             }
         }
 
-        private static string BuildExpressionsJson(ChaControl cha, Dictionary<GameObject, ExportedPartInfo> goToPartMap)
+        private static string BuildExpressionsJson(ChaControl cha, Dictionary<GameObject, ExportedPartInfo> goToPartMap, FallbackLedger ledger = null)
         {
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("{");
-            sb.AppendLine("  \"eyebrow\": " + SerializeFbsController(cha.eyebrowCtrl, goToPartMap) + ",");
-            sb.AppendLine("  \"eyes\": " + SerializeFbsController(cha.eyesCtrl, goToPartMap) + ",");
-            sb.AppendLine("  \"mouth\": " + SerializeFbsController(cha.mouthCtrl, goToPartMap));
+            sb.AppendLine("  \"eyebrow\": " + SerializeFbsController(cha.eyebrowCtrl, "eyebrow", goToPartMap, ledger) + ",");
+            sb.AppendLine("  \"eyes\": " + SerializeFbsController(cha.eyesCtrl, "eyes", goToPartMap, ledger) + ",");
+            sb.AppendLine("  \"mouth\": " + SerializeFbsController(cha.mouthCtrl, "mouth", goToPartMap, ledger));
             sb.AppendLine("}");
             return sb.ToString();
         }
 
-        private static string SerializeFbsController(FBSBase ctrl, Dictionary<GameObject, ExportedPartInfo> goToPartMap)
+        private static string SerializeFbsController(
+            FBSBase ctrl, string groupKey, Dictionary<GameObject, ExportedPartInfo> goToPartMap, FallbackLedger ledger)
         {
             if (ctrl == null || ctrl.FBSTarget == null || ctrl.FBSTarget.Length == 0)
+            {
+                if (ledger != null)
+                    ledger.Add("EXP_EXPR_FBS_MISSING", "warn", groupKey ?? "fbs",
+                        "角色缺少 " + (groupKey ?? "FBS") + " 表情控制器，已输出空预设表", "empty_fbs_patterns", true, "{}");
                 return "{ \"patternCount\": 0, \"patterns\": [] }";
+            }
 
             int maxPtn = 0;
             for (int t = 0; t < ctrl.FBSTarget.Length; t++)
@@ -2304,10 +2624,13 @@ namespace KK_MayaExporter
                     maxPtn = ti.PtnSet.Length;
             }
 
+            int dupRemoved = 0;
+            int crossFiltered = 0;
             List<string> ptnEntries = new List<string>();
             for (int p = 0; p < maxPtn; p++)
             {
                 List<string> targetEntries = new List<string>();
+                HashSet<string> seenTargets = new HashSet<string>(StringComparer.Ordinal);
                 string labelGuess = "Pattern_" + p.ToString("D2", CultureInfo.InvariantCulture);
 
                 for (int t = 0; t < ctrl.FBSTarget.Length; t++)
@@ -2327,6 +2650,19 @@ namespace KK_MayaExporter
                     int openIdx = ti.PtnSet[p].Open;
                     string closeName = (closeIdx >= 0 && closeIdx < m.blendShapeCount) ? m.GetBlendShapeName(closeIdx) : "";
                     string openName = (openIdx >= 0 && openIdx < m.blendShapeCount) ? m.GetBlendShapeName(openIdx) : "";
+
+                    bool hadAny = !string.IsNullOrEmpty(closeName) || !string.IsNullOrEmpty(openName);
+                    if (IsCrossPrefixShape(groupKey, closeName)) { closeName = ""; crossFiltered++; }
+                    if (IsCrossPrefixShape(groupKey, openName)) { openName = ""; crossFiltered++; }
+                    if (hadAny && string.IsNullOrEmpty(closeName) && string.IsNullOrEmpty(openName)) continue;
+
+                    string dedupKey = partId + "|" + closeName + "|" + openName;
+                    if (seenTargets.Contains(dedupKey))
+                    {
+                        dupRemoved++;
+                        continue;
+                    }
+                    seenTargets.Add(dedupKey);
 
                     if (labelGuess.StartsWith("Pattern_") && !string.IsNullOrEmpty(openName))
                         labelGuess = openName;
@@ -2352,6 +2688,15 @@ namespace KK_MayaExporter
                 ));
             }
 
+            if (dupRemoved > 0 && ledger != null)
+                ledger.Add("EXP_EXPR_DUP_TARGET_DEDUPED", "info", groupKey ?? "fbs",
+                    "已清理 expressions.json 重复目标行", "dedup_expression_target", true,
+                    string.Format(CultureInfo.InvariantCulture, "{{\"count\":{0}}}", dupRemoved));
+            if (crossFiltered > 0 && ledger != null)
+                ledger.Add("EXP_EXPR_CROSS_PREFIX_FILTERED", "warn", groupKey ?? "fbs",
+                    "已过滤表情组内跨组串前缀脏映射", "filter_cross_prefix_target", true,
+                    string.Format(CultureInfo.InvariantCulture, "{{\"count\":{0}}}", crossFiltered));
+
             return string.Format(
                 CultureInfo.InvariantCulture,
                 "{{\n    \"patternCount\": {0},\n    \"patterns\": [\n{1}\n    ]\n  }}",
@@ -2376,19 +2721,36 @@ namespace KK_MayaExporter
 
         private void CollectDynamicBones(
             Transform charRoot, BoneCollector boneCol, HashSet<int> exportedRoots, List<string> outEntries, int slotIndex,
-            Dictionary<GameObject, string> accNameByGo = null)
+            Dictionary<GameObject, string> accNameByGo = null,
+            List<Behaviour> disabledByTPose = null,
+            FallbackLedger ledger = null,
+            List<PhysicsChainSummaryRecord> summaryOut = null)
         {
+            HashSet<Behaviour> tposeDisabledSet = new HashSet<Behaviour>();
+            if (disabledByTPose != null)
+            {
+                for (int di = 0; di < disabledByTPose.Count; di++)
+                    if (disabledByTPose[di] != null) tposeDisabledSet.Add(disabledByTPose[di]);
+            }
+
             MonoBehaviour[] mbs = charRoot.GetComponentsInChildren<MonoBehaviour>(true);
             for (int i = 0; i < mbs.Length; i++)
             {
                 MonoBehaviour mb = mbs[i];
                 if (mb == null) continue;
+                bool wasEnabled = mb.enabled || tposeDisabledSet.Contains(mb);
 
                 if (mb is DynamicBone)
                 {
                     DynamicBone db = (DynamicBone)mb;
-                    if (db.m_Root == null) continue;
+                    if (db.m_Root == null)
+                    {
+                        if (ledger != null)
+                            ledger.Add("EXP_PHYS_ROOT_MISSING", "warn", db.gameObject.name, "DynamicBone.m_Root 为空，已跳过", "skip_physics_chain", true, "{}");
+                        continue;
+                    }
                     if (slotIndex < 0 && IsSlotOutfitTransform(db.m_Root, charRoot)) continue;
+                    if (slotIndex >= 0 && !IsSlotOutfitTransform(db.m_Root, charRoot)) continue;
                     int key = db.m_Root.GetInstanceID();
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
@@ -2404,13 +2766,22 @@ namespace KK_MayaExporter
                         pName, "DynamicBone", pm, slotIndex, prunedTips,
                         db.m_Root.GetInstanceID(), db.m_Root.name,
                         db.m_Damping, db.m_Elasticity, db.m_Stiffness, db.m_Inert, db.m_Radius,
-                        db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol
+                        db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol,
+                        wasEnabled, db.m_Exclusions, db.m_EndLength, db.m_EndOffset, db.m_FreezeAxis.ToString(), db.m_UpdateRate,
+                        ledger, summaryOut
                     ));
                 }
                 else if (mb is DynamicBone_Ver01)
                 {
                     DynamicBone_Ver01 db = (DynamicBone_Ver01)mb;
-                    if (db.m_Root == null) continue;
+                    if (db.m_Root == null)
+                    {
+                        if (ledger != null)
+                            ledger.Add("EXP_PHYS_ROOT_MISSING", "warn", db.gameObject.name, "DynamicBone_Ver01.m_Root 为空，已跳过", "skip_physics_chain", true, "{}");
+                        continue;
+                    }
+                    if (slotIndex < 0 && IsSlotOutfitTransform(db.m_Root, charRoot)) continue;
+                    if (slotIndex >= 0 && !IsSlotOutfitTransform(db.m_Root, charRoot)) continue;
                     int key = db.m_Root.GetInstanceID();
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
@@ -2424,7 +2795,9 @@ namespace KK_MayaExporter
                         pm, slotIndex, prunedTips,
                         db.m_Root.GetInstanceID(), db.m_Root.name,
                         db.m_Damping, db.m_Elasticity, db.m_Stiffness, db.m_Inert, db.m_Radius,
-                        db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol
+                        db.m_Gravity, db.m_Force, chains, db.m_Colliders, boneCol,
+                        wasEnabled, null, db.m_EndLength, db.m_EndOffset, "None", db.m_UpdateRate,
+                        ledger, summaryOut
                     ));
                 }
                 else if (mb is DynamicBone_Ver02)
@@ -2432,7 +2805,14 @@ namespace KK_MayaExporter
                     DynamicBone_Ver02 db = (DynamicBone_Ver02)mb;
                     Transform root = db.Root;
                     if (root == null && db.Bones != null && db.Bones.Count > 0) root = db.Bones[0];
-                    if (root == null) continue;
+                    if (root == null)
+                    {
+                        if (ledger != null)
+                            ledger.Add("EXP_PHYS_ROOT_MISSING", "warn", db.gameObject.name, "DynamicBone_Ver02.Root 为空，已跳过", "skip_physics_chain", true, "{}");
+                        continue;
+                    }
+                    if (slotIndex < 0 && IsSlotOutfitTransform(root, charRoot)) continue;
+                    if (slotIndex >= 0 && !IsSlotOutfitTransform(root, charRoot)) continue;
                     int key = root.GetInstanceID();
                     if (exportedRoots.Contains(key)) continue;
                     exportedRoots.Add(key);
@@ -2466,7 +2846,9 @@ namespace KK_MayaExporter
                         pm, slotIndex, prunedTips,
                         root.GetInstanceID(), root.name,
                         dmp, ela, stf, inr, rad,
-                        db.Gravity, db.Force, chains, db.Colliders, boneCol
+                        db.Gravity, db.Force, chains, db.Colliders, boneCol,
+                        wasEnabled, null, 0f, Vector3.zero, "None", db.UpdateRate,
+                        ledger, summaryOut
                     ));
                 }
             }
@@ -2756,6 +3138,7 @@ namespace KK_MayaExporter
             List<string> pathSegs = new List<string>();
             Transform cur = root;
             Transform accRootTr = null;
+            Transform topCaSlotTr = null;
             int depth = 0;
             bool inHairRoot = false;
             bool inAccRoot = false;
@@ -2771,7 +3154,13 @@ namespace KK_MayaExporter
                     inHairRoot = true;
                     if (string.IsNullOrEmpty(meta.SlotTag)) meta.SlotTag = nm;
                 }
-                if (low.StartsWith("ca_slot") || low.StartsWith("p_acs_") || low.Contains("_acs_"))
+                if (low.StartsWith("ca_slot"))
+                {
+                    inAccRoot = true;
+                    topCaSlotTr = cur;
+                    meta.SlotTag = nm;
+                }
+                else if (low.StartsWith("p_acs_") || low.Contains("_acs_"))
                 {
                     inAccRoot = true;
                     if (accRootTr == null) accRootTr = cur;
@@ -2790,14 +3179,15 @@ namespace KK_MayaExporter
             pathSegs.Reverse();
             meta.FullPath = string.Join("/", pathSegs.ToArray());
 
-            if (inAccRoot && accRootTr != null)
+            Transform effAccRoot = topCaSlotTr != null ? topCaSlotTr : accRootTr;
+            if (inAccRoot && effAccRoot != null)
             {
                 meta.FromAccessorySlot = true;
-                string attachSlot = FindNearestAttachSlotName(accRootTr);
-                string realName = accRootTr.name;
-                if (accNameByGo != null && accNameByGo.ContainsKey(accRootTr.gameObject))
-                    realName = accNameByGo[accRootTr.gameObject];
-                AccessorySemanticInfo sem = ClassifyAccessorySemantics(accRootTr.gameObject, -1, realName, attachSlot);
+                string attachSlot = FindNearestAttachSlotName(effAccRoot);
+                string realName = effAccRoot.name;
+                if (accNameByGo != null && accNameByGo.ContainsKey(effAccRoot.gameObject))
+                    realName = accNameByGo[effAccRoot.gameObject];
+                AccessorySemanticInfo sem = ClassifyAccessorySemantics(effAccRoot.gameObject, -1, realName, attachSlot);
                 meta.SemanticType = sem.SemanticType;
                 if (sem.IsHairLike)
                 {
@@ -2850,49 +3240,181 @@ namespace KK_MayaExporter
             string name, string type, PhysicsMeta meta, int slotIndex, int prunedDummyTips, int rootId, string rootName,
             float damping, float elasticity, float stiffness, float inert, float radius,
             Vector3 gravity, Vector3 force, List<List<int>> chains,
-            List<DynamicBoneCollider> colliders, BoneCollector boneCol)
+            List<DynamicBoneCollider> colliders, BoneCollector boneCol,
+            bool enabled = true, List<Transform> exclusions = null,
+            float endLength = 0f, Vector3 endOffset = default(Vector3),
+            string freezeAxis = "None", float updateRate = 60f,
+            FallbackLedger ledger = null, List<PhysicsChainSummaryRecord> summaryOut = null)
         {
             List<string> chainStrs = new List<string>();
+            int maxChainLen = 0;
             for (int i = 0; i < chains.Count; i++)
             {
+                if (chains[i].Count > maxChainLen) maxChainLen = chains[i].Count;
                 chainStrs.Add("[" + string.Join(", ", chains[i].Select(x => x.ToString(CultureInfo.InvariantCulture)).ToArray()) + "]");
             }
 
+            List<string> exJsonStrs = new List<string>();
+            List<int> exIds = new List<int>();
+            List<string> exNames = new List<string>();
+            if (exclusions != null)
+            {
+                for (int i = 0; i < exclusions.Count; i++)
+                {
+                    Transform exTr = exclusions[i];
+                    if (exTr == null)
+                    {
+                        if (ledger != null)
+                            ledger.Add("EXP_PHYS_EXCLUSION_UNRESOLVED", "info", name, "DynamicBone m_Exclusions 存在空引用，已过滤", "filter_null_exclusion", true, "{}");
+                        continue;
+                    }
+                    int eid = exTr.GetInstanceID();
+                    exIds.Add(eid);
+                    exNames.Add(exTr.name);
+                    exJsonStrs.Add(string.Format(CultureInfo.InvariantCulture, "{{ \"boneId\": {0}, \"boneName\": \"{1}\" }}", eid, EscapeJson(exTr.name)));
+                }
+            }
+
             List<string> colStrs = new List<string>();
+            List<PhysicsColliderSummaryRecord> colSumms = new List<PhysicsColliderSummaryRecord>();
             if (colliders != null)
             {
                 for (int i = 0; i < colliders.Count; i++)
                 {
                     DynamicBoneCollider c = colliders[i];
-                    if (c == null) continue;
+                    if (c == null || c.transform == null)
+                    {
+                        if (ledger != null)
+                            ledger.Add("EXP_PHYS_COLLIDER_MISSING_BONE", "warn", name, "DynamicBoneCollider 宿主 Transform 为空，已忽略", "skip_collider", true, "{}");
+                        continue;
+                    }
                     boneCol.AddBoneWithAncestors(c.transform);
+                    int dirInt = (int)c.m_Direction;
+                    string dirName = dirInt == 1 ? "Y" : (dirInt == 2 ? "Z" : "X");
+                    int bndInt = (int)c.m_Bound;
+                    string bndName = bndInt == 1 ? "Inside" : "Outside";
+                    int cid = c.transform.GetInstanceID();
+                    string cname = c.transform.name;
                     colStrs.Add(string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{ \"boneId\": {0}, \"center\": [{1:F5},{2:F5},{3:F5}], \"radius\": {4:F5}, \"height\": {5:F5}, \"direction\": {6} }}",
-                        c.transform.GetInstanceID(),
-                        c.m_Center.x, c.m_Center.y, c.m_Center.z,
-                        c.m_Radius, c.m_Height, (int)c.m_Direction
+                        "{{ \"boneId\": {0}, \"boneName\": \"{7}\", \"center\": [{1:F5},{2:F5},{3:F5}], \"radius\": {4:F5}, \"height\": {5:F5}, \"direction\": {6}, \"directionName\": \"{8}\", \"bound\": {9}, \"boundName\": \"{10}\", \"enabled\": {11} }}",
+                        cid, SafeFloat(c.m_Center.x), SafeFloat(c.m_Center.y), SafeFloat(c.m_Center.z),
+                        SafeFloat(c.m_Radius), SafeFloat(c.m_Height), dirInt,
+                        EscapeJson(cname), EscapeJson(dirName), bndInt, EscapeJson(bndName),
+                        c.enabled ? "true" : "false"
                     ));
+                    colSumms.Add(new PhysicsColliderSummaryRecord
+                    {
+                        BoneId = cid,
+                        BoneName = cname,
+                        Center = c.m_Center,
+                        Radius = c.m_Radius,
+                        Height = c.m_Height,
+                        Direction = dirInt,
+                        DirectionName = dirName,
+                        Bound = bndInt,
+                        BoundName = bndName,
+                        Enabled = c.enabled
+                    });
                 }
             }
 
-            return string.Format(
-                CultureInfo.InvariantCulture,
-                "    {{\n      \"name\": \"{0}\",\n      \"type\": \"{1}\",\n      \"category\": \"{2}\",\n      \"ownerScope\": \"{19}\",\n      \"semanticType\": \"{20}\",\n      \"slotTag\": \"{21}\",\n      \"fromAccessorySlot\": {22},\n      \"fullPath\": \"{23}\",\n      \"prunedDummyTips\": {24},\n      \"slotIndex\": {3},\n      \"rootBoneId\": {4},\n      \"rootBoneName\": \"{5}\",\n      \"damping\": {6:F4},\n      \"elasticity\": {7:F4},\n      \"stiffness\": {8:F4},\n      \"inert\": {9:F4},\n      \"radius\": {10:F4},\n      \"gravity\": [{11:F4},{12:F4},{13:F4}],\n      \"force\": [{14:F4},{15:F4},{16:F4}],\n      \"chains\": [{17}],\n      \"colliders\": [{18}]\n    }}",
-                EscapeJson(name), EscapeJson(type), EscapeJson(meta.Category), slotIndex,
-                rootId, EscapeJson(rootName),
-                damping, elasticity, stiffness, inert, radius,
-                gravity.x, gravity.y, gravity.z,
-                force.x, force.y, force.z,
-                string.Join(", ", chainStrs.ToArray()),
-                string.Join(", ", colStrs.ToArray()),
-                EscapeJson(meta.OwnerScope),
-                EscapeJson(meta.SemanticType),
-                EscapeJson(meta.SlotTag),
-                meta.FromAccessorySlot ? "true" : "false",
-                EscapeJson(meta.FullPath),
-                prunedDummyTips
-            );
+            string nameLow = (name ?? "").ToLowerInvariant();
+            string importance = "secondary";
+            bool isFine = false;
+            if (meta.Category == "bust" || meta.Category == "butt")
+            {
+                importance = "primary";
+            }
+            else if (ContainsAny(nameLow, "ahoge", "呆毛", "wisp", "stray", "fine") || (maxChainLen <= 3 && radius < 0.025f && chains.Count == 1))
+            {
+                importance = "fine";
+                isFine = true;
+            }
+            else if (chains.Count >= 3 || maxChainLen >= 5 || radius >= 0.04f)
+            {
+                importance = "primary";
+            }
+
+            SourceSlotMeta pSlot = new SourceSlotMeta
+            {
+                Domain = meta.FromAccessorySlot ? "accessory" : (meta.OwnerScope == "base_hair" ? "base_hair" : (meta.Category == "bust" || meta.Category == "butt" ? "base_body" : "clothes")),
+                SlotIndex = slotIndex,
+                SubSlot = meta.SlotTag ?? "",
+                HairSlotIndex = -1,
+                IsMainHairSlot = (meta.OwnerScope == "base_hair"),
+                IsAccessorySlot = meta.FromAccessorySlot,
+                AttachSlotName = "",
+                AccIndex = -1,
+                IsHairLike = (meta.Category == "hair"),
+                SemanticType = meta.SemanticType ?? ""
+            };
+
+            if (summaryOut != null)
+            {
+                summaryOut.Add(new PhysicsChainSummaryRecord
+                {
+                    Name = name,
+                    Type = type,
+                    Enabled = enabled,
+                    Category = meta.Category,
+                    OwnerScope = meta.OwnerScope,
+                    Importance = importance,
+                    IsFineStrand = isFine,
+                    SourceSlot = pSlot,
+                    RootBoneId = rootId,
+                    RootBoneName = rootName,
+                    ExclusionBoneIds = exIds,
+                    ExclusionBoneNames = exNames,
+                    Damping = damping,
+                    Elasticity = elasticity,
+                    Stiffness = stiffness,
+                    Inert = inert,
+                    Radius = radius,
+                    EndLength = endLength,
+                    EndOffset = endOffset,
+                    FreezeAxis = freezeAxis ?? "None",
+                    UpdateRate = updateRate,
+                    Gravity = gravity,
+                    Force = force,
+                    Colliders = colSumms
+                });
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("    {\n");
+            sb.Append("      \"name\": \"").Append(EscapeJson(name)).Append("\",\n");
+            sb.Append("      \"type\": \"").Append(EscapeJson(type)).Append("\",\n");
+            sb.Append("      \"enabled\": ").Append(enabled ? "true" : "false").Append(",\n");
+            sb.Append("      \"category\": \"").Append(EscapeJson(meta.Category)).Append("\",\n");
+            sb.Append("      \"ownerScope\": \"").Append(EscapeJson(meta.OwnerScope)).Append("\",\n");
+            sb.Append("      \"semanticType\": \"").Append(EscapeJson(meta.SemanticType)).Append("\",\n");
+            sb.Append("      \"importance\": \"").Append(importance).Append("\",\n");
+            sb.Append("      \"isFineStrand\": ").Append(isFine ? "true" : "false").Append(",\n");
+            sb.Append("      \"sourceSlot\": ").Append(FormatSourceSlotJson(pSlot)).Append(",\n");
+            sb.Append("      \"slotTag\": \"").Append(EscapeJson(meta.SlotTag)).Append("\",\n");
+            sb.Append("      \"fromAccessorySlot\": ").Append(meta.FromAccessorySlot ? "true" : "false").Append(",\n");
+            sb.Append("      \"fullPath\": \"").Append(EscapeJson(meta.FullPath)).Append("\",\n");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"prunedDummyTips\": {0},\n", prunedDummyTips);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"slotIndex\": {0},\n", slotIndex);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"rootBoneId\": {0},\n", rootId);
+            sb.Append("      \"rootBoneName\": \"").Append(EscapeJson(rootName)).Append("\",\n");
+            sb.Append("      \"exclusions\": [").Append(string.Join(", ", exJsonStrs.ToArray())).Append("],\n");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"damping\": {0:F4},\n", SafeFloat(damping));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"elasticity\": {0:F4},\n", SafeFloat(elasticity));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"stiffness\": {0:F4},\n", SafeFloat(stiffness));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"inert\": {0:F4},\n", SafeFloat(inert));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"radius\": {0:F4},\n", SafeFloat(radius));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"endLength\": {0:F4},\n", SafeFloat(endLength));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"endOffset\": [{0:F4},{1:F4},{2:F4}],\n", SafeFloat(endOffset.x), SafeFloat(endOffset.y), SafeFloat(endOffset.z));
+            sb.Append("      \"freezeAxis\": \"").Append(EscapeJson(freezeAxis ?? "None")).Append("\",\n");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"updateRate\": {0:F2},\n", SafeFloat(updateRate, 60.0f));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"gravity\": [{0:F4},{1:F4},{2:F4}],\n", SafeFloat(gravity.x), SafeFloat(gravity.y), SafeFloat(gravity.z));
+            sb.AppendFormat(CultureInfo.InvariantCulture, "      \"force\": [{0:F4},{1:F4},{2:F4}],\n", SafeFloat(force.x), SafeFloat(force.y), SafeFloat(force.z));
+            sb.Append("      \"chains\": [").Append(string.Join(", ", chainStrs.ToArray())).Append("],\n");
+            sb.Append("      \"colliders\": [").Append(string.Join(", ", colStrs.ToArray())).Append("]\n");
+            sb.Append("    }");
+            return sb.ToString();
         }
 
         private int RegisterMaterial(Material mat, MaterialRegistry reg)
@@ -2948,11 +3470,18 @@ namespace KK_MayaExporter
             int srcBlend = mat.HasProperty("_SrcBlend") ? (int)Mathf.Round(mat.GetFloat("_SrcBlend")) : -1;
             int dstBlend = mat.HasProperty("_DstBlend") ? (int)Mathf.Round(mat.GetFloat("_DstBlend")) : -1;
             int zWrite = mat.HasProperty("_ZWrite") ? (int)Mathf.Round(mat.GetFloat("_ZWrite")) : -1;
-            int cullMode = mat.HasProperty("_Cull") ? (int)Mathf.Round(mat.GetFloat("_Cull")) : -1;
-            bool doubleSided = (cullMode == 0);
+            int cullMode = mat.HasProperty("_Cull") ? (int)Mathf.Round(mat.GetFloat("_Cull"))
+                         : (mat.HasProperty("_CullMode") ? (int)Mathf.Round(mat.GetFloat("_CullMode")) : -1);
+            bool doubleSided = (cullMode == 0)
+                || (mat.HasProperty("_DoubleSide") && mat.GetFloat("_DoubleSide") > 0.5f)
+                || (mat.HasProperty("_DoubleSided") && mat.GetFloat("_DoubleSided") > 0.5f)
+                || snLow.Contains("doubleside");
             float shadowExtend = mat.HasProperty("_ShadowExtend") ? mat.GetFloat("_ShadowExtend") : -1f;
-            float lineWidth = mat.HasProperty("_LineWidth") ? mat.GetFloat("_LineWidth") : -1f;
-            float alphaTestRef = mat.HasProperty("_AlphaTestRef") ? mat.GetFloat("_AlphaTestRef") : -1f;
+            float lineWidth = mat.HasProperty("_LineWidth") ? mat.GetFloat("_LineWidth")
+                            : (mat.HasProperty("_OutlineWidth") ? mat.GetFloat("_OutlineWidth") : -1f);
+            float alphaTestRef = mat.HasProperty("_AlphaTestRef") ? mat.GetFloat("_AlphaTestRef")
+                               : (mat.HasProperty("_Cutoff") ? mat.GetFloat("_Cutoff") : -1f);
+            string overlayRole = ClassifyMaterialOverlayRole(mat);
             string[] kwArr = mat.shaderKeywords != null ? mat.shaderKeywords : new string[0];
             List<string> kwJson = new List<string>();
             for (int ki = 0; ki < kwArr.Length; ki++)
@@ -2975,6 +3504,9 @@ namespace KK_MayaExporter
             List<string> texPairs = new List<string>();
             List<string> stPairs = new List<string>();
             List<string> texMetaPairs = new List<string>();
+            List<string> texSlotList = new List<string>();
+            List<string> alphaTexSlotList = new List<string>();
+            bool hasAlphaMaskSlot = false;
             if (reg.ExportTextures)
             {
                 for (int i = 0; i < CommonTextureProps.Length; i++)
@@ -2989,9 +3521,13 @@ namespace KK_MayaExporter
                     try { tex = mat.GetTexture(prop); } catch { tex = null; }
                     if (tex == null) continue;
                     string baseName = SanitizeFileName(string.IsNullOrEmpty(tex.name) ? (mat.name + "_" + idx + "_" + prop) : (tex.name + "_" + prop));
-                    string rel = ExportTextureGeneric(tex, prop, baseName, reg.OutDir, reg, false);
+                    TextureAlphaStats alphaStats;
+                    string rel = ExportTextureGeneric(tex, prop, baseName, reg.OutDir, reg, false, out alphaStats);
                     if (!string.IsNullOrEmpty(rel))
                     {
+                        texSlotList.Add(prop);
+                        if (prop == "_AlphaMask" || prop == "_AlphaTex") hasAlphaMaskSlot = true;
+                        if (alphaStats.HasNonOpaqueAlpha) alphaTexSlotList.Add(prop);
                         texPairs.Add(string.Format(CultureInfo.InvariantCulture, "\"{0}\": \"{1}\"", EscapeJson(prop), EscapeJson(rel)));
                         try
                         {
@@ -3006,7 +3542,7 @@ namespace KK_MayaExporter
                         catch { }
                         texMetaPairs.Add(string.Format(
                             CultureInfo.InvariantCulture,
-                            "\"{0}\": {{ \"linear\": {1}, \"wrap\": \"{2}\", \"filter\": \"{3}\", \"uvHint\": \"{4}\", \"width\": {5}, \"height\": {6}, \"channelPacking\": \"{7}\" }}",
+                            "\"{0}\": {{ \"linear\": {1}, \"wrap\": \"{2}\", \"filter\": \"{3}\", \"uvHint\": \"{4}\", \"width\": {5}, \"height\": {6}, \"channelPacking\": \"{7}\", \"alphaChannel\": \"{8}\", \"hasAlphaChannel\": {9}, \"hasNonOpaqueAlpha\": {10}, \"minAlpha\": {11}, \"minMaskR\": {12} }}",
                             EscapeJson(prop),
                             IsLinearDataTextureProp(prop) ? "true" : "false",
                             EscapeJson(tex.wrapMode.ToString()),
@@ -3014,15 +3550,35 @@ namespace KK_MayaExporter
                             EscapeJson(GetUvHintForTextureProp(prop)),
                             tex.width,
                             tex.height,
-                            EscapeJson(GetChannelPackingHint(prop))
+                            EscapeJson(GetChannelPackingHint(prop)),
+                            EscapeJson(alphaStats.AlphaChannel),
+                            alphaStats.HasAlphaChannel ? "true" : "false",
+                            alphaStats.HasNonOpaqueAlpha ? "true" : "false",
+                            alphaStats.MinAlpha >= 0 ? alphaStats.MinAlpha.ToString(CultureInfo.InvariantCulture) : "null",
+                            alphaStats.MinMaskR >= 0 ? alphaStats.MinMaskR.ToString(CultureInfo.InvariantCulture) : "null"
                         ));
                     }
                 }
             }
+            string alphaMode = ResolveMaterialAlphaMode(isTransparent, snLow, blendMode, hasAlphaMaskSlot, alphaTestRef);
+            if (reg.Summaries != null)
+            {
+                reg.Summaries.Add(new MaterialSummaryRecord
+                {
+                    Index = idx,
+                    Name = mat.name ?? "",
+                    Shader = shaderName,
+                    Transparent = isTransparent,
+                    AlphaMode = alphaMode,
+                    OverlayRole = overlayRole,
+                    TextureSlots = texSlotList,
+                    AlphaTextureSlots = alphaTexSlotList
+                });
+            }
 
             string json = string.Format(
                 CultureInfo.InvariantCulture,
-                "    {{\n      \"index\": {0},\n      \"name\": \"{1}\",\n      \"shader\": \"{2}\",\n      \"transparent\": {3},\n      \"doubleSided\": {53},\n      \"renderQueue\": {54},\n      \"blendMode\": {55},\n      \"srcBlend\": {56},\n      \"dstBlend\": {57},\n      \"zWrite\": {58},\n      \"cull\": {59},\n      \"cutoff\": {4:F3},\n      \"alphaTestRef\": {60:F4},\n      \"color\": [{5:F4},{6:F4},{7:F4},{8:F4}],\n      \"color2\": [{9:F4},{10:F4},{11:F4},{12:F4}],\n      \"color3\": [{13:F4},{14:F4},{15:F4},{16:F4}],\n      \"color4\": [{17:F4},{18:F4},{19:F4},{20:F4}],\n      \"overcolor1\": [{21:F4},{22:F4},{23:F4},{24:F4}],\n      \"overcolor2\": [{25:F4},{26:F4},{27:F4},{28:F4}],\n      \"overcolor3\": [{29:F4},{30:F4},{31:F4},{32:F4}],\n      \"lineColor\": [{33:F4},{34:F4},{35:F4},{36:F4}],\n      \"shadowColor\": [{37:F4},{38:F4},{39:F4},{40:F4}],\n      \"specColor\": [{47:F4},{48:F4},{49:F4},{50:F4}],\n      \"emissionColor\": [{61:F4},{62:F4},{63:F4},{64:F4}],\n      \"emissionPower\": {65:F4},\n      \"metallic\": {66},\n      \"smoothness\": {67},\n      \"bumpScale\": {68:F4},\n      \"occlusionStrength\": {69:F4},\n      \"shadowExtend\": {70:F4},\n      \"lineWidth\": {71:F4},\n      \"nipsize\": {41:F4},\n      \"nipSpecular\": {42:F4},\n      \"specularPower\": {43:F4},\n      \"detailNormalScale\": {44:F4},\n      \"rimPower\": {51:F4},\n      \"gloss\": {52:F4},\n      \"shaderKeywords\": [{72}],\n      \"textures\": {{ {45} }},\n      \"texScaleOffset\": {{ {46} }},\n      \"texMeta\": {{ {73} }},\n      \"kkShaderProps\": {74}\n    }}",
+                "    {{\n      \"index\": {0},\n      \"name\": \"{1}\",\n      \"shader\": \"{2}\",\n      \"transparent\": {3},\n      \"alphaMode\": \"{75}\",\n      \"overlayRole\": \"{76}\",\n      \"doubleSided\": {53},\n      \"renderQueue\": {54},\n      \"blendMode\": {55},\n      \"srcBlend\": {56},\n      \"dstBlend\": {57},\n      \"zWrite\": {58},\n      \"cull\": {59},\n      \"cutoff\": {4:F3},\n      \"alphaTestRef\": {60:F4},\n      \"color\": [{5:F4},{6:F4},{7:F4},{8:F4}],\n      \"color2\": [{9:F4},{10:F4},{11:F4},{12:F4}],\n      \"color3\": [{13:F4},{14:F4},{15:F4},{16:F4}],\n      \"color4\": [{17:F4},{18:F4},{19:F4},{20:F4}],\n      \"overcolor1\": [{21:F4},{22:F4},{23:F4},{24:F4}],\n      \"overcolor2\": [{25:F4},{26:F4},{27:F4},{28:F4}],\n      \"overcolor3\": [{29:F4},{30:F4},{31:F4},{32:F4}],\n      \"lineColor\": [{33:F4},{34:F4},{35:F4},{36:F4}],\n      \"shadowColor\": [{37:F4},{38:F4},{39:F4},{40:F4}],\n      \"specColor\": [{47:F4},{48:F4},{49:F4},{50:F4}],\n      \"emissionColor\": [{61:F4},{62:F4},{63:F4},{64:F4}],\n      \"emissionPower\": {65:F4},\n      \"metallic\": {66},\n      \"smoothness\": {67},\n      \"bumpScale\": {68:F4},\n      \"occlusionStrength\": {69:F4},\n      \"shadowExtend\": {70:F4},\n      \"lineWidth\": {71:F4},\n      \"nipsize\": {41:F4},\n      \"nipSpecular\": {42:F4},\n      \"specularPower\": {43:F4},\n      \"detailNormalScale\": {44:F4},\n      \"rimPower\": {51:F4},\n      \"gloss\": {52:F4},\n      \"shaderKeywords\": [{72}],\n      \"textureSlots\": [{77}],\n      \"alphaTextureSlots\": [{78}],\n      \"textures\": {{ {45} }},\n      \"texScaleOffset\": {{ {46} }},\n      \"texMeta\": {{ {73} }},\n      \"kkShaderProps\": {74}\n    }}",
                 idx,
                 EscapeJson(mat.name),
                 EscapeJson(shaderName),
@@ -3049,7 +3605,11 @@ namespace KK_MayaExporter
                 emissionPower, metallicJson, smoothnessJson, bumpScale, occlusionStrength, shadowExtend, lineWidth,
                 string.Join(", ", kwJson.ToArray()),
                 string.Join(", ", texMetaPairs.ToArray()),
-                BuildKkShaderPropsJson(mat)
+                BuildKkShaderPropsJson(mat),
+                EscapeJson(alphaMode),
+                EscapeJson(overlayRole),
+                JoinQuotedStrings(texSlotList),
+                JoinQuotedStrings(alphaTexSlotList)
             );
             reg.MaterialJsonList.Add(json);
             return idx;
@@ -3110,6 +3670,7 @@ namespace KK_MayaExporter
 
         private static string GetChannelPackingHint(string propName)
         {
+            if (propName == "_AlphaMask" || propName == "_AlphaTex") return "R_mask";
             if (propName == "_MetallicGlossMap") return "R=metallic,A=smoothness";
             if (propName == "_SpecGlossMap") return "RGB=specular,A=smoothness";
             return "";
@@ -3139,12 +3700,29 @@ namespace KK_MayaExporter
 
         private static string ExportTextureGeneric(Texture tex, string propName, string safeBaseName, string outDir, MaterialRegistry reg, bool forceUniqueName)
         {
+            TextureAlphaStats unusedStats;
+            return ExportTextureGeneric(tex, propName, safeBaseName, outDir, reg, forceUniqueName, out unusedStats);
+        }
+
+        private static string ExportTextureGeneric(Texture tex, string propName, string safeBaseName, string outDir, MaterialRegistry reg, bool forceUniqueName, out TextureAlphaStats alphaStats)
+        {
+            alphaStats = new TextureAlphaStats();
+            alphaStats.AlphaChannel = "none";
+            alphaStats.MinAlpha = -1;
+            alphaStats.MinMaskR = -1;
             if (tex == null || tex.width <= 0 || tex.height <= 0) return "";
             int texId = tex.GetInstanceID();
             bool isRt = (tex is RenderTexture);
+            bool isMaskProp = (propName == "_AlphaMask" || propName == "_AlphaTex");
+            string alphaCacheKey = texId.ToString(CultureInfo.InvariantCulture) + (isMaskProp ? "|R" : "|A");
             string cachedRel;
-            if (!forceUniqueName && !isRt && reg.ExportedTexById.TryGetValue(texId, out cachedRel))
+            TextureAlphaStats cachedAlpha;
+            if (!forceUniqueName && !isRt && reg.ExportedTexById.TryGetValue(texId, out cachedRel)
+                && reg.ExportedAlphaByKey.TryGetValue(alphaCacheKey, out cachedAlpha))
+            {
+                alphaStats = cachedAlpha;
                 return cachedRel;
+            }
 
             string cleanBase = SanitizeFileName(safeBaseName);
             string rel = "textures/" + cleanBase + ".png";
@@ -3205,11 +3783,23 @@ namespace KK_MayaExporter
                     RenderTexture.active = prev;
                 }
 
+                alphaStats = ScanTextureAlphaSafe(copy, propName, reg != null ? reg.Ledger : null);
+                string existingRel;
+                if (!forceUniqueName && !isRt && reg.ExportedTexById.TryGetValue(texId, out existingRel))
+                {
+                    UnityEngine.Object.Destroy(copy);
+                    reg.ExportedAlphaByKey[alphaCacheKey] = alphaStats;
+                    return existingRel;
+                }
                 Directory.CreateDirectory(Path.GetDirectoryName(full));
                 File.WriteAllBytes(full, copy.EncodeToPNG());
                 UnityEngine.Object.Destroy(copy);
                 reg.ExportedTexPaths.Add(rel);
-                if (!forceUniqueName) reg.ExportedTexById[texId] = rel;
+                if (!forceUniqueName)
+                {
+                    reg.ExportedTexById[texId] = rel;
+                    reg.ExportedAlphaByKey[alphaCacheKey] = alphaStats;
+                }
                 return rel;
             }
             catch
@@ -3220,23 +3810,33 @@ namespace KK_MayaExporter
 
         private static string PartInfoToJson(ExportedPartInfo p, string indent)
         {
-            return string.Format(
-                CultureInfo.InvariantCulture,
-                "{0}{{\n{0}  \"id\": \"{1}\",\n{0}  \"name\": \"{2}\",\n{0}  \"category\": \"{3}\",\n{0}  \"subCategory\": \"{4}\",\n{0}  \"meshFile\": \"{5}\",\n{0}  \"isSkinned\": {6},\n{0}  \"attachBoneId\": {7},\n{0}  \"active\": {8},\n{0}  \"vertexCount\": {9},\n{0}  \"blendShapeCount\": {10},\n{0}  \"shadowCasting\": \"{11}\",\n{0}  \"receiveShadows\": {12}\n{0}}}",
-                indent,
-                EscapeJson(p.Id),
-                EscapeJson(p.Name),
-                EscapeJson(p.Category),
-                EscapeJson(p.SubCategory),
-                EscapeJson(p.MeshFile),
-                p.IsSkinned ? "true" : "false",
-                p.AttachBoneId,
-                p.Active ? "true" : "false",
-                p.VertexCount,
-                p.BlendShapeCount,
-                EscapeJson(string.IsNullOrEmpty(p.ShadowCasting) ? "On" : p.ShadowCasting),
-                p.ReceiveShadows ? "true" : "false"
-            );
+            StringBuilder sb = new StringBuilder();
+            sb.Append(indent).Append("{\n");
+            sb.Append(indent).Append("  \"id\": \"").Append(EscapeJson(p.Id)).Append("\",\n");
+            sb.Append(indent).Append("  \"name\": \"").Append(EscapeJson(p.Name)).Append("\",\n");
+            sb.Append(indent).Append("  \"category\": \"").Append(EscapeJson(p.Category)).Append("\",\n");
+            sb.Append(indent).Append("  \"subCategory\": \"").Append(EscapeJson(p.SubCategory)).Append("\",\n");
+            sb.Append(indent).Append("  \"assetClass\": \"").Append(EscapeJson(p.AssetClass)).Append("\",\n");
+            sb.Append(indent).Append("  \"meshTopologyKind\": \"").Append(EscapeJson(p.MeshTopologyKind)).Append("\",\n");
+            sb.Append(indent).Append("  \"sourceSlot\": ").Append(FormatSourceSlotJson(p.SourceSlot)).Append(",\n");
+            sb.Append(indent).Append("  \"negativeScale\": ").Append(FormatNegativeScaleJson(p.NegativeScale)).Append(",\n");
+            sb.Append(indent).Append("  \"meshFile\": \"").Append(EscapeJson(p.MeshFile)).Append("\",\n");
+            sb.Append(indent).Append("  \"isSkinned\": ").Append(p.IsSkinned ? "true" : "false").Append(",\n");
+            sb.Append(indent).AppendFormat(CultureInfo.InvariantCulture, "  \"attachBoneId\": {0},\n", p.AttachBoneId);
+            sb.Append(indent).Append("  \"rootBoneId\": ").Append(p.RootBoneId != -1 ? p.RootBoneId.ToString(CultureInfo.InvariantCulture) : "null").Append(",\n");
+            sb.Append(indent).Append("  \"rootBoneName\": \"").Append(EscapeJson(p.RootBoneName)).Append("\",\n");
+            sb.Append(indent).Append("  \"skinInfluenceBoneIds\": [").Append(JoinIntArray(p.SkinInfluenceBoneIds)).Append("],\n");
+            sb.Append(indent).Append("  \"skinInfluenceBoneNames\": [").Append(JoinQuotedStrings(p.SkinInfluenceBoneNames != null ? new List<string>(p.SkinInfluenceBoneNames) : null)).Append("],\n");
+            sb.Append(indent).Append("  \"blendShapeNames\": [").Append(JoinQuotedStrings(p.BlendShapeNames)).Append("],\n");
+            sb.Append(indent).Append("  \"materialIndices\": [").Append(JoinIntArray(p.MaterialIndices)).Append("],\n");
+            sb.Append(indent).Append("  \"uvChannels\": [").Append(JoinIntList(p.UvChannels)).Append("],\n");
+            sb.Append(indent).Append("  \"active\": ").Append(p.Active ? "true" : "false").Append(",\n");
+            sb.Append(indent).AppendFormat(CultureInfo.InvariantCulture, "  \"vertexCount\": {0},\n", p.VertexCount);
+            sb.Append(indent).AppendFormat(CultureInfo.InvariantCulture, "  \"blendShapeCount\": {0},\n", p.BlendShapeCount);
+            sb.Append(indent).Append("  \"shadowCasting\": \"").Append(EscapeJson(string.IsNullOrEmpty(p.ShadowCasting) ? "On" : p.ShadowCasting)).Append("\",\n");
+            sb.Append(indent).Append("  \"receiveShadows\": ").Append(p.ReceiveShadows ? "true" : "false").Append("\n");
+            sb.Append(indent).Append("}");
+            return sb.ToString();
         }
 
         // =====================================================================
@@ -3723,7 +4323,7 @@ namespace KK_MayaExporter
 
         private string StartBridgeHandPresetsExport(int index, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting) return "exporter busy";
+            if (_isExporting || _batchRunning) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -3933,7 +4533,7 @@ namespace KK_MayaExporter
             int index, string mode, string folder, int offset, int limit,
             int group, int category, int no, float normTime, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting) return "exporter busy";
+            if (_isExporting || _batchRunning) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -4573,7 +5173,7 @@ namespace KK_MayaExporter
             float param1Override, float param2Override,
             BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting) return "exporter busy";
+            if (_isExporting || _batchRunning) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -4876,8 +5476,31 @@ namespace KK_MayaExporter
                     string requestLine = reader.ReadLine();
                     if (string.IsNullOrEmpty(requestLine)) return;
 
+                    int contentLength = 0;
                     string line;
-                    while (!string.IsNullOrEmpty(line = reader.ReadLine())) { }
+                    while (!string.IsNullOrEmpty(line = reader.ReadLine()))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int clVal;
+                            if (int.TryParse(line.Substring(15).Trim(), out clVal) && clVal > 0 && clVal <= 262144)
+                                contentLength = clVal;
+                        }
+                    }
+
+                    string reqBody = "";
+                    if (contentLength > 0)
+                    {
+                        char[] cbuf = new char[contentLength];
+                        int totalRead = 0;
+                        while (totalRead < contentLength)
+                        {
+                            int n = reader.Read(cbuf, totalRead, contentLength - totalRead);
+                            if (n <= 0) break;
+                            totalRead += n;
+                        }
+                        reqBody = new string(cbuf, 0, totalRead);
+                    }
 
                     string[] parts = requestLine.Split(' ');
                     string method = parts.Length > 0 ? parts[0] : "GET";
@@ -4890,11 +5513,47 @@ namespace KK_MayaExporter
 
                     if (path == "/health")
                     {
-                        respJson = "{\"ok\":true,\"plugin\":\"KK_MayaExporter\",\"version\":\"" + Version + "\",\"bridgeVersion\":3}";
+                        respJson = "{\"ok\":true,\"plugin\":\"KK_MayaExporter\",\"version\":\"" + Version + "\",\"schemaVersion\":\"5.0.0\",\"bridgeVersion\":4}";
                     }
                     else if (path == "/status")
                     {
                         respJson = BuildBridgeStatusJson();
+                    }
+                    else if (path == "/batch/cards")
+                    {
+                        string dirParam = ParseQueryString(query, "dir", "");
+                        string sexParam = ParseQueryString(query, "sex", "all");
+                        int offParam = ParseQueryInt(query, "offset", 0);
+                        int limParam = ParseQueryInt(query, "limit", 200);
+                        respJson = RunOnMainThreadSync(delegate() { return BuildBatchCardsListJson(dirParam, sexParam, limParam, offParam); }, 15000);
+                    }
+                    else if (method == "POST" && path == "/batch/export")
+                    {
+                        string dirParam = ParseQueryString(query, "dir", "");
+                        string sexParam = ParseQueryString(query, "sex", "all");
+                        int offParam = ParseQueryInt(query, "offset", 0);
+                        int limParam = ParseQueryInt(query, "limit", 50);
+                        string slotsParam = ParseQueryString(query, "slots", "current");
+                        bool resumeParam = ParseQueryString(query, "resume", "1") != "0";
+                        string batchDirParam = ParseQueryString(query, "batchDir", "");
+                        string bodyCopy = reqBody;
+                        string startErr = RunOnMainThreadSync(delegate()
+                        {
+                            return StartBatchCardExportFromBridge(dirParam, sexParam, offParam, limParam, slotsParam, resumeParam, batchDirParam, bodyCopy);
+                        }, 15000);
+                        if (!string.IsNullOrEmpty(startErr))
+                            respJson = "{\"ok\":false,\"error\":\"" + EscapeJson(startErr) + "\"}";
+                        else
+                            respJson = BuildBatchStatusJson();
+                    }
+                    else if (path == "/batch/status")
+                    {
+                        respJson = BuildBatchStatusJson();
+                    }
+                    else if (method == "POST" && path == "/batch/cancel")
+                    {
+                        _batchCancelRequested = true;
+                        respJson = "{\"ok\":true,\"cancelRequested\":true}";
                     }
                     else if (path == "/scene")
                     {
@@ -5295,18 +5954,19 @@ namespace KK_MayaExporter
             bool expInactive = _exportInactiveVariants != null ? _exportInactiveVariants.Value : true;
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "{{\"ok\":true,\"plugin\":\"{0}\",\"version\":\"{1}\",\"bridgeVersion\":3,\"port\":{2},\"busy\":{3},\"requestId\":\"{4}\",\"activeTask\":\"{5}\",\"phase\":\"{6}\",\"statusMsg\":\"{7}\",\"lastExportDir\":\"{8}\",\"lastError\":\"{9}\",\"exportInactiveVariants\":{10}}}",
+                "{{\"ok\":true,\"plugin\":\"{0}\",\"version\":\"{1}\",\"schemaVersion\":\"5.0.0\",\"bridgeVersion\":4,\"port\":{2},\"busy\":{3},\"batchRunning\":{11},\"requestId\":\"{4}\",\"activeTask\":\"{5}\",\"phase\":\"{6}\",\"statusMsg\":\"{7}\",\"lastExportDir\":\"{8}\",\"lastError\":\"{9}\",\"exportInactiveVariants\":{10}}}",
                 EscapeJson(PluginName),
                 EscapeJson(Version),
                 port,
-                _isExporting ? "true" : "false",
+                (_isExporting || _batchRunning) ? "true" : "false",
                 EscapeJson(reqId),
                 EscapeJson(activeTask),
                 EscapeJson(phase),
                 EscapeJson(_statusMsg),
                 EscapeJson(lastDir),
                 EscapeJson(lastErr),
-                expInactive ? "true" : "false"
+                expInactive ? "true" : "false",
+                _batchRunning ? "true" : "false"
             );
         }
 
@@ -5696,19 +6356,19 @@ namespace KK_MayaExporter
 
         private static string FormatVec3Json(Vector3 v)
         {
-            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R}]", v.x, v.y, v.z);
+            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R}]", SafeFloat(v.x), SafeFloat(v.y), SafeFloat(v.z));
         }
 
         private static string FormatQuatJson(Quaternion q)
         {
-            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R},{3:R}]", q.x, q.y, q.z, q.w);
+            return string.Format(CultureInfo.InvariantCulture, "[{0:R},{1:R},{2:R},{3:R}]", SafeFloat(q.x), SafeFloat(q.y), SafeFloat(q.z), SafeFloat(q.w, 1.0f));
         }
 
         private string BuildSceneJson()
         {
             RefreshActiveCharacter();
             StringBuilder sb = new StringBuilder();
-            sb.Append("{\"ok\":true,\"bridgeVersion\":3,\"characters\":[");
+            sb.Append("{\"ok\":true,\"bridgeVersion\":4,\"characters\":[");
             for (int i = 0; i < _sceneCharas.Count; i++)
             {
                 ChaControl c = _sceneCharas[i];
@@ -6063,7 +6723,7 @@ namespace KK_MayaExporter
 
         private string StartBridgeCharacterExport(int index, string slotsParam, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting) return "exporter busy";
+            if (_isExporting || _batchRunning) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -6133,7 +6793,7 @@ namespace KK_MayaExporter
 
         private string StartBridgePropExport(int instanceId, BridgeWaitHandle doneSignal, string reqId, bool includeInactive)
         {
-            if (_isExporting) return "exporter busy";
+            if (_isExporting || _batchRunning) return "exporter busy";
             List<StudioPropEntry> props = CollectStudioPropEntries();
             StudioPropEntry target = null;
             for (int i = 0; i < props.Count; i++)
@@ -6178,10 +6838,12 @@ namespace KK_MayaExporter
                 Matrix4x4 worldToProp = Matrix4x4.TRS(rootTr.position, rootTr.rotation, Vector3.one).inverse;
                 Quaternion invPropRot = Quaternion.Inverse(rootTr.rotation);
 
+                FallbackLedger propLedger = new FallbackLedger();
                 MaterialRegistry matReg = new MaterialRegistry
                 {
                     OutDir = outDir,
-                    ExportTextures = _exportTextures.Value
+                    ExportTextures = _exportTextures.Value,
+                    Ledger = propLedger
                 };
                 BoneCollector boneCol = new BoneCollector
                 {
@@ -6224,7 +6886,8 @@ namespace KK_MayaExporter
 
                     meshCounter++;
                     string partId = string.Format(CultureInfo.InvariantCulture, "prop_{0:D3}_{1}", meshCounter, SanitizeFileName(r.gameObject.name));
-                    ExportedPartInfo info = ExportRenderer(r, partId, "Prop", "item", -1, -1, outDir, worldToProp, matReg, boneCol, _exportBlendShapes.Value);
+                    SourceSlotMeta pSlot = new SourceSlotMeta { Domain = "prop", SlotIndex = -1, SubSlot = "item", SemanticType = "prop" };
+                    ExportedPartInfo info = ExportRenderer(r, partId, "Prop", "item", -1, -1, outDir, worldToProp, matReg, boneCol, _exportBlendShapes.Value, null, pSlot, propLedger);
                     if (info != null)
                     {
                         info.Active = isActive;
@@ -6234,9 +6897,10 @@ namespace KK_MayaExporter
 
                 // Collect DynamicBones on the prop
                 List<string> physicsJsonEntries = new List<string>();
+                List<PhysicsChainSummaryRecord> propPhysSummaries = new List<PhysicsChainSummaryRecord>();
                 if (_exportPhysics.Value)
                 {
-                    CollectDynamicBones(rootTr, boneCol, new HashSet<int>(), physicsJsonEntries, -1);
+                    CollectDynamicBones(rootTr, boneCol, new HashSet<int>(), physicsJsonEntries, -1, null, null, propLedger, propPhysSummaries);
                 }
                 DynamicBone[] dbs = propObj.GetComponentsInChildren<DynamicBone>(true);
                 for (int di = 0; di < dbs.Length; di++)
@@ -6285,10 +6949,25 @@ namespace KK_MayaExporter
 
                 string displayName = (studioEntry != null && !string.IsNullOrEmpty(studioEntry.DisplayName)) ? studioEntry.DisplayName : propObj.name;
                 string attachMetaJson = BuildPropAttachmentMetaJson(studioEntry, rootTr);
+                List<string> propNegParts = new List<string>();
+                for (int pi = 0; pi < parts.Count; pi++)
+                {
+                    if (parts[pi] != null && parts[pi].NegativeScale != null && parts[pi].NegativeScale.IsMirrored)
+                        propNegParts.Add(parts[pi].Id);
+                }
+                List<string> propNegBones = new List<string>();
+                foreach (BoneRecord br in boneCol.Records.Values)
+                {
+                    if (br.HasNegativeScale && !string.IsNullOrEmpty(br.Name) && !propNegBones.Contains(br.Name))
+                        propNegBones.Add(br.Name);
+                }
+                string propSpaceJson = BuildSpaceAndScaleJson(rootTr, false, null, propNegParts, propNegBones);
+                string propPhysSummaryJson = BuildPhysicsSummaryJson(propPhysSummaries);
+                string propMatSummaryJson = BuildMaterialSummaryJson(matReg.Summaries);
 
                 string manifestJson = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\n  \"format\": \"kk_maya_prop_v1\",\n  \"kind\": \"prop\",\n  \"exporter\": \"{0} v{1}\",\n  \"propName\": \"{2}\",\n  \"displayName\": \"{3}\",\n  \"studioWorldTransform\": {{\"pos\":{4},\"rot\":{5},\"origLossyScale\":{6},\"scaleBakedIntoMesh\":true}},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"physics\": \"physics.json\",\n  \"attachmentMeta\": {7},\n  \"parts\": [\n{8}\n  ]\n}}\n",
+                    "{{\n  \"format\": \"kk_maya_prop_v1\",\n  \"schemaVersion\": \"5.0.0\",\n  \"assetClass\": \"prop\",\n  \"kind\": \"prop\",\n  \"exporter\": \"{0} v{1}\",\n  \"propName\": \"{2}\",\n  \"displayName\": \"{3}\",\n  \"studioWorldTransform\": {{\"pos\":{4},\"rot\":{5},\"origLossyScale\":{6},\"scaleBakedIntoMesh\":true}},\n  \"spaceAndScale\": {9},\n  \"physicsSummary\": {10},\n  \"materialSummary\": {11},\n  \"fallback_ledger\": {12},\n  \"skeleton\": \"skeleton.json\",\n  \"materials\": \"materials.json\",\n  \"physics\": \"physics.json\",\n  \"attachmentMeta\": {7},\n  \"parts\": [\n{8}\n  ]\n}}\n",
                     EscapeJson(PluginName),
                     EscapeJson(Version),
                     EscapeJson(propObj.name),
@@ -6297,7 +6976,11 @@ namespace KK_MayaExporter
                     FormatQuatJson(rootTr.rotation),
                     FormatVec3Json(rootTr.lossyScale),
                     attachMetaJson,
-                    string.Join(",\n", parts.Select(p => PartInfoToJson(p, "    ")).ToArray())
+                    string.Join(",\n", parts.Select(p => PartInfoToJson(p, "    ")).ToArray()),
+                    propSpaceJson,
+                    propPhysSummaryJson,
+                    propMatSummaryJson,
+                    propLedger.ToJsonArray("  ")
                 );
                 File.WriteAllText(Path.Combine(outDir, "kk_maya_manifest.json"), manifestJson, new UTF8Encoding(false));
                 _lastExportDir = outDir;

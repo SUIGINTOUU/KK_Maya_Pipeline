@@ -133,6 +133,157 @@ def sample_body_mesh_points(geo_group: Optional[str]) -> List[Tuple[float, float
     return pts if pts else fallback_pts
 
 
+CTRL_RADIUS_CLAMPS: Dict[str, Tuple[float, float]] = {
+    "hair": (1.0, 3.2),
+    "skirt": (1.2, 2.8),
+    "accessory": (1.0, 3.2),
+    "torso_root": (17.5, 24.5),
+    "torso_hip": (16.0, 22.0),
+    "torso_spine1": (16.0, 22.0),
+    "torso_spine2": (15.5, 21.5),
+    "torso_chest": (18.0, 24.5),
+    "torso_neck": (8.0, 11.5),
+    "torso_head": (14.5, 19.0),
+    "shoulder": (8.5, 12.5),
+    "elbow": (7.0, 10.5),
+    "wrist": (6.0, 9.0),
+    "ik_arm": (5.2, 7.0),
+    "hip": (10.5, 14.5),
+    "knee": (8.0, 11.5),
+    "ankle": (6.8, 9.8),
+}
+
+
+def clamp_ctrl_radius(category: str, raw_r: float, h_scale: float = 1.0) -> float:
+    """Clamp controller radius using height-proportional [min, max] bounds."""
+    hs = max(0.45, min(1.65, float(h_scale)))
+    lo, hi = CTRL_RADIUS_CLAMPS.get(category, (1.5, 15.0))
+    return max(lo * hs, min(hi * hs, float(raw_r)))
+
+
+def sample_clothed_surface_points(geo_group: Optional[str]) -> List[Tuple[float, float, float]]:
+    """Sample visible o_body + active visible garment meshes so torso/arm rings clear clothes."""
+    if not geo_group or not cmds.objExists(geo_group):
+        return []
+    pts: List[Tuple[float, float, float]] = []
+    skip_kw = (
+        "hair", "toufa", "kami", "namida", "tear", "eyelash", "eyeline", "mayuge",
+        "tooth", "tang", "acc", "_half", "shoe", "heel", "boot", "sandal", "slipper",
+    )
+    for shp in cmds.listRelatives(geo_group, allDescendents=True, type="mesh", fullPath=True) or []:
+        if cmds.getAttr(f"{shp}.intermediateObject"):
+            continue
+        par = cmds.listRelatives(shp, parent=True, fullPath=True)
+        if not par:
+            continue
+        tr = par[0]
+        full_low = tr.lower()
+        short_low = full_low.split("|")[-1]
+        if any(k in short_low for k in skip_kw) or "_half" in full_low:
+            continue
+        # Check visibility up to geo_group
+        cur = tr
+        vis = True
+        while cur and cur != geo_group:
+            if cmds.attributeQuery("visibility", node=cur, exists=True) and not cmds.getAttr(f"{cur}.visibility"):
+                vis = False
+                break
+            pars = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+            cur = pars[0] if pars else ""
+        if not vis:
+            continue
+        try:
+            sel = om2.MSelectionList()
+            sel.add(shp)
+            fn = om2.MFnMesh(sel.getDagPath(0))
+            mpts = fn.getPoints(om2.MSpace.kWorld)
+        except Exception:
+            continue
+        vc = len(mpts)
+        if vc <= 0:
+            continue
+        step = max(1, vc // 250)
+        for vi in range(0, vc, step):
+            p = mpts[vi]
+            pts.append((float(p.x), float(p.y), float(p.z)))
+    return pts if pts else sample_body_mesh_points(geo_group)
+
+
+def normalize_secondary_fk_ctrl_radii(root_group: Optional[str], h_scale: float = 1.0) -> Dict[str, int]:
+    """Clamp oversized hair/skirt secondary FK curve CVs in object space without touching transforms."""
+    stats: Dict[str, int] = {"hair": 0, "skirt": 0}
+    if not root_group or not cmds.objExists(root_group):
+        return stats
+    hs = max(0.45, min(1.65, float(h_scale)))
+    sec_grps = [
+        n for n in (cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or [])
+        if n.split("|")[-1].endswith("_SecondaryFK_GRP")
+    ]
+    if not sec_grps:
+        return stats
+
+    skirt_kw = ("skirt", "_sk_", "cloth", "ribbon", "backsk", "frontsk", "sidesk", "sode", "frill", "cape")
+    for sgrp in sec_grps:
+        for tr in cmds.listRelatives(sgrp, allDescendents=True, type="transform", fullPath=True) or []:
+            shps = cmds.listRelatives(tr, shapes=True, type="nurbsCurve", fullPath=True) or []
+            if not shps:
+                continue
+            full_low = tr.lower()
+            short_low = full_low.split("|")[-1]
+            if "_fk_hair_grp|" in full_low or "hair" in short_low:
+                cat = "hair"
+            elif "_fk_clothes_grp|" in full_low or any(k in short_low for k in skirt_kw):
+                cat = "skirt"
+            else:
+                continue
+
+            for shp in shps:
+                try:
+                    sel = om2.MSelectionList()
+                    sel.add(shp)
+                    fn_c = om2.MFnNurbsCurve(sel.getDagPath(0))
+                    cvs = fn_c.cvPositions(om2.MSpace.kObject)
+                    if not cvs or len(cvs) < 4:
+                        continue
+                    xs = [p.x for p in cvs]
+                    ys = [p.y for p in cvs]
+                    zs = [p.z for p in cvs]
+                    cx = 0.5 * (min(xs) + max(xs))
+                    cy = 0.5 * (min(ys) + max(ys))
+                    cz = 0.5 * (min(zs) + max(zs))
+                    cur_r = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) * 0.5
+                    if cur_r < 1e-4:
+                        continue
+                    tgt_r = clamp_ctrl_radius(cat, cur_r, hs)
+                    scale_f = tgt_r / cur_r
+
+                    # Also keep CV centroid snug to joint pivot
+                    c_len = math.sqrt(cx * cx + cy * cy + cz * cz)
+                    max_c = 2.2 * hs
+                    if c_len > max_c:
+                        c_fac = max_c / c_len
+                        ncx, ncy, ncz = cx * c_fac, cy * c_fac, cz * c_fac
+                    else:
+                        ncx, ncy, ncz = cx, cy, cz
+
+                    if abs(scale_f - 1.0) < 0.02 and c_len <= max_c:
+                        continue
+                    new_cvs = om2.MPointArray()
+                    for p in cvs:
+                        new_cvs.append(om2.MPoint(
+                            ncx + (p.x - cx) * scale_f,
+                            ncy + (p.y - cy) * scale_f,
+                            ncz + (p.z - cz) * scale_f,
+                            p.w,
+                        ))
+                    fn_c.setCVPositions(new_cvs, om2.MSpace.kObject)
+                    fn_c.updateCurve()
+                    stats[cat] += 1
+                except Exception:
+                    pass
+    return stats
+
+
 def measure_character_metrics(
     bone_name_to_node: Optional[Dict[str, str]] = None,
     geo_group: Optional[str] = None,

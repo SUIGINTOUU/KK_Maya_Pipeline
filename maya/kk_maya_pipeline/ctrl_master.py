@@ -63,8 +63,7 @@ def build_overhead_master_controller(
     head_jnt = bmap.get("cf_j_head") or bmap.get("cm_j_head") or bmap.get("Head") or bmap.get("head")
 
     off_name = sanitize_maya_name(f"{prefix}_Touding_Zongkong_OFF")
-    off = cmds.group(empty=True, name=off_name, parent=root_group)
-    off = f"{root_group}|{off.split('|')[-1]}"
+    off = cmds.ls(cmds.group(empty=True, name=off_name, parent=root_group), long=True)[0]
 
     hover_y = metrics["head_top_y"] + 13.0 * hs
     hover_x, hover_z = 0.0, 0.0
@@ -80,7 +79,16 @@ def build_overhead_master_controller(
             pass
     if rig_main and cmds.objExists(rig_main):
         try:
-            oc = cmds.orientConstraint(rig_main, off, name=sanitize_maya_name(f"{prefix}_toudingOrC"), maintainOffset=True)[0]
+            orient_src = rig_main
+            inner_short = sanitize_maya_name(f"{prefix}_Main_Inner")
+            inner_hits = cmds.ls(inner_short, f"*:{inner_short}", type="transform", long=True) or []
+            if inner_hits:
+                rig_root = rig_main.split("|")[1] if "|" in rig_main else ""
+                for ih in inner_hits:
+                    if not rig_root or (ih.split("|")[1] if "|" in ih else "") == rig_root:
+                        orient_src = ih
+                        break
+            oc = cmds.orientConstraint(orient_src, off, name=sanitize_maya_name(f"{prefix}_toudingOrC"), maintainOffset=True)[0]
             cmds.setAttr(f"{oc}.interpType", 2)
         except Exception:
             pass
@@ -137,7 +145,12 @@ def build_overhead_master_controller(
     ):
         cmds.addAttr(ctrl, longName=aname, niceName=nice_n, attributeType="bool", defaultValue=True, keyable=True)
 
-    body_ctrl_grp_hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_BodyCtrls_GRP')}", type="transform", long=True) or []
+    root_desc = cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or []
+    desc_map: Dict[str, List[str]] = {}
+    for _dn in root_desc:
+        desc_map.setdefault(_dn.split("|")[-1].split(":")[-1], []).append(_dn)
+
+    body_ctrl_grp_hits = desc_map.get(sanitize_maya_name(f"{prefix}_BodyCtrls_GRP")) or []
     if body_ctrl_grp_hits:
         _connect_vis_safe(f"{ctrl}.Shenti_Kongzhiqi", body_ctrl_grp_hits[0])
     else:
@@ -146,20 +159,19 @@ def build_overhead_master_controller(
                 _connect_vis_safe(f"{ctrl}.Shenti_Kongzhiqi", adv_sys)
 
     scap_nodes: List[str] = []
-    for pat in (
-        f"*|{sanitize_maya_name(f'{prefix}_FKScapula_L')}",
-        f"*|{sanitize_maya_name(f'{prefix}_FKScapula_R')}",
-        f"{adv_ns_prefix}FKScapula_L",
-        f"{adv_ns_prefix}FKScapula_R",
-    ):
+    for _sn in (sanitize_maya_name(f"{prefix}_FKScapula_L"), sanitize_maya_name(f"{prefix}_FKScapula_R")):
+        for hit in desc_map.get(_sn, []):
+            if hit not in scap_nodes:
+                scap_nodes.append(hit)
+    for pat in (f"{adv_ns_prefix}FKScapula_L", f"{adv_ns_prefix}FKScapula_R"):
         for hit in cmds.ls(pat, type="transform", long=True) or []:
             if hit not in scap_nodes:
                 scap_nodes.append(hit)
     _connect_shapes_vis_safe(f"{ctrl}.Jianbang_Kongzhiqi", scap_nodes)
 
     eye_aim_off_hits = (
-        cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_CTRL_EyeAim')}_OFF", type="transform", long=True)
-        or cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_EyeAim')}_OFF", type="transform", long=True)
+        desc_map.get(f"{sanitize_maya_name(f'{prefix}_CTRL_EyeAim')}_OFF")
+        or desc_map.get(f"{sanitize_maya_name(f'{prefix}_EyeAim')}_OFF")
         or []
     )
     if eye_aim_off_hits:
@@ -181,7 +193,7 @@ def build_overhead_master_controller(
     if outfit_ctrl and cmds.objExists(outfit_ctrl):
         _connect_vis_safe(f"{ctrl}.Huanzhuang_Kongzhiqi", outfit_ctrl)
 
-    acc_ctrl_grp_hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_AccessoryCtrls_GRP')}", type="transform", long=True) or []
+    acc_ctrl_grp_hits = desc_map.get(sanitize_maya_name(f"{prefix}_AccessoryCtrls_GRP")) or []
     if acc_ctrl_grp_hits:
         _connect_vis_safe(f"{ctrl}.Shipin_Kongzhiqi", acc_ctrl_grp_hits[0])
 
@@ -254,6 +266,7 @@ def build_overhead_master_controller(
 
     if rig_main and cmds.objExists(rig_main):
         def_proxies = [
+            ("AutoShoulderCorrective", "抬臂肩腋矫正"),
             ("AutoButtCorrective", "抬腿臀部矫正"),
             ("AutoKneeElbowCorrective", "膝肘辅助骨矫正"),
             ("AutoClavicle", "抬臂自动带肩"),
@@ -274,13 +287,25 @@ def build_overhead_master_controller(
     return ctrl
 
 
+def _scene_fps() -> float:
+    """Return active Maya scene frame rate (FPS), safely falling back to 24.0."""
+    try:
+        import maya.mel as mel
+        fps = float(mel.eval("currentTimeUnitToFPS"))
+        if fps > 0.0:
+            return fps
+    except Exception:
+        pass
+    return 24.0
+
+
 def wire_breathing_rig(
     prefix: str,
     bone_name_to_node: Optional[Dict[str, str]],
     overhead_ctrl: Optional[str],
     rig_main: Optional[str] = None,
 ) -> None:
-    """Pure core-Maya DG procedural breathing (`eulerToQuat` sine wave, zero scriptJobs)."""
+    """Pure core-Maya DG procedural breathing (`sin` sine wave, zero scriptJobs)."""
     if not overhead_ctrl or not cmds.objExists(overhead_ctrl) or not bone_name_to_node:
         return
     bmap = bone_name_to_node
@@ -292,14 +317,23 @@ def wire_breathing_rig(
     cmds.addAttr(overhead_ctrl, longName="BreathRate", niceName="呼吸频率", attributeType="double", min=0.1, max=5.0, defaultValue=0.35, keyable=True)
     cmds.addAttr(overhead_ctrl, longName="BreathAmp", niceName="呼吸幅度", attributeType="double", min=0.0, max=3.0, defaultValue=1.0, keyable=True)
 
-    # time1.outTime (sec) -> angle = outTime * BreathRate * 2*pi -> sin.input -> sin.output
+    # Maya's auto-inserted `timeToUnitConversion` freezes the conversion factor at connection time
+    # (`build_fps` ticks/sec, even if scene FPS changes later), so divide by build-time `_scene_fps()`!
+    build_fps = _scene_fps()
+    md_sec = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathSecMD"))
+    cmds.setAttr(f"{md_sec}.operation", 2)  # Divide
+    cmds.connectAttr("time1.outTime", f"{md_sec}.input1X", force=True)
+    cmds.setAttr(f"{md_sec}.input2X", build_fps)
+
+    # time_sec -> angle_deg = time_sec * BreathRate * 360.0 -> sin.input -> sin.output
     md_freq = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathFreqMD"))
-    cmds.connectAttr("time1.outTime", f"{md_freq}.input1X", force=True)
+    cmds.connectAttr(f"{md_sec}.outputX", f"{md_freq}.input1X", force=True)
     cmds.connectAttr(f"{overhead_ctrl}.BreathRate", f"{md_freq}.input2X", force=True)
 
     md_rad = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_breathRadMD"))
     cmds.connectAttr(f"{md_freq}.outputX", f"{md_rad}.input1X", force=True)
-    cmds.setAttr(f"{md_rad}.input2X", 6.2831853)
+    # Maya DG `sin` node expects angle degrees (360 deg per full cycle) when driven by a double plug
+    cmds.setAttr(f"{md_rad}.input2X", 360.0)
 
     sin_n = cmds.createNode("sin", name=sanitize_maya_name(f"{prefix}_breathSin"))
     cmds.connectAttr(f"{md_rad}.outputX", f"{sin_n}.input", force=True)
@@ -359,7 +393,8 @@ def wire_breathing_rig(
         if cmds.objExists(f"{adv_ns}:FKChest_M"):
             chest_ctrl = f"{adv_ns}:FKChest_M"
     if not chest_ctrl:
-        hits = cmds.ls(f"*|{sanitize_maya_name(f'{prefix}_FKChest_M')}", type="transform", long=True) or []
+        ch_short = sanitize_maya_name(f"{prefix}_FKChest_M")
+        hits = cmds.ls(ch_short, f"*:{ch_short}", type="transform", long=True) or []
         if hits:
             chest_ctrl = hits[0]
     if chest_ctrl and cmds.objExists(chest_ctrl):
@@ -382,8 +417,7 @@ def build_proxy_cage_rig(
     if not bone_name_to_node or not overhead_ctrl or not cmds.objExists(overhead_ctrl):
         return None
     bmap = bone_name_to_node
-    proxy_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ProxyCage_GRP"), parent=root_group)
-    proxy_grp = f"{root_group}|{proxy_grp.split('|')[-1]}"
+    proxy_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ProxyCage_GRP"), parent=root_group), long=True)[0]
 
     specs = [
         ("cf_j_head", "Head", (13.0, 16.0, 14.0)),
