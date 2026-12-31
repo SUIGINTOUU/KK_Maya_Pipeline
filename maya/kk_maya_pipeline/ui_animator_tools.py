@@ -281,8 +281,14 @@ def _build_overlap_and_snap_groups(dlg, lay):
     ar_ik = QtWidgets.QHBoxLayout()
     ar_ik.addWidget(QtWidgets.QLabel("肢体:"))
     dlg.cmb_snap_limb = QtWidgets.QComboBox()
-    dlg.cmb_snap_limb.setToolTip("选择需要无缝匹配 IK/FK 的四肢")
-    for l_lbl, l_val in (("左臂 (Arm_L)", "Arm_L"), ("右臂 (Arm_R)", "Arm_R"), ("左腿 (Leg_L)", "Leg_L"), ("右腿 (Leg_R)", "Leg_R")):
+    dlg.cmb_snap_limb.setToolTip("选择需要无缝匹配 IK/FK 的四肢或躯干脊柱")
+    for l_lbl, l_val in (
+        ("左臂 (Arm_L)", "Arm_L"),
+        ("右臂 (Arm_R)", "Arm_R"),
+        ("左腿 (Leg_L)", "Leg_L"),
+        ("右腿 (Leg_R)", "Leg_R"),
+        ("躯干脊柱 (Spine_M)", "Spine_M"),
+    ):
         dlg.cmb_snap_limb.addItem(l_lbl, l_val)
     ar_ik.addWidget(dlg.cmb_snap_limb)
     for lbl, tip, to_ik in (
