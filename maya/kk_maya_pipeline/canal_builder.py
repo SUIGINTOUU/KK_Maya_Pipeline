@@ -80,6 +80,12 @@ def _restore_body_shader_connections(prefix: str) -> None:
 
 def _cleanup_previous_canal(prefix: str) -> None:
     """Losslessly restore body shaders and delete any existing `{prefix}_Canal_*` DAG/DG nodes."""
+    # LIFO unwrap rear anus canal cutout BEFORE restoring front canal cutout
+    try:
+        from .anus_canal_builder import cleanup_previous_anus_canal
+        cleanup_previous_anus_canal(prefix)
+    except Exception as exc:
+        print(f"[KK_Maya] Anus canal cleanup skipped: {exc}")
     _restore_body_shader_connections(prefix)
 
     for geo_hit in cmds.ls(f"{prefix}_Canal_Geo", long=True) or []:
@@ -103,6 +109,7 @@ def _cleanup_previous_canal(prefix: str) -> None:
         "CutUVSq", "CutUVRadSum", "CutUVSR", "CutUVClp", "CutFactorBC", "CutOpenSum", "CutOpenClp",
         "CutOpenSR", "CutAutoGate", "CutAlwaysGate", "CutEffSum", "CutEffClp",
         "GlowSR", "GlowMD", "PulseSecMD", "PulseFreqMD", "PulseRadMD", "PulseAmpMD", "PulseEnMD", "PulseGainMD",
+        "VaginaOpenNormMD", "Tongdao_KaiheNormMD", "Open_AllNormMD", "Entrance_OpenNormMD",
     ]
     for i in range(6):
         suffixes.extend([
@@ -864,6 +871,27 @@ def _find_body_skin_params(prefix: str) -> Optional[str]:
     return cands[0] if cands else None
 
 
+def _norm_ctrl_attr(prefix: str, ctrl: str, attr: str) -> Optional[str]:
+    """Normalize a 0..10 animator slider to 0..1 while keeping legacy 0..1 sliders untouched."""
+    if not cmds.attributeQuery(attr, node=ctrl, exists=True):
+        return None
+    has_max = False
+    try:
+        has_max = bool(cmds.addAttr(f"{ctrl}.{attr}", q=True, hasMaxValue=True))
+    except Exception:
+        has_max = False
+    max_val = float(cmds.addAttr(f"{ctrl}.{attr}", q=True, maxValue=True)) if has_max else 1.0
+    if max_val >= 5.0:
+        md_name = f"{prefix}_Canal_{attr}NormMD"
+        if not cmds.objExists(md_name):
+            md = cmds.createNode("multiplyDivide", name=md_name)
+            cmds.setAttr(f"{md}.operation", 2)
+            cmds.connectAttr(f"{ctrl}.{attr}", f"{md}.input1X", force=True)
+            cmds.setAttr(f"{md}.input2X", max_val)
+        return f"{md_name}.outputX"
+    return f"{ctrl}.{attr}"
+
+
 def _wire_body_cutout(
     prefix: str,
     ctrl: str,
@@ -887,8 +915,9 @@ def _wire_body_cutout(
     open_sum = cmds.createNode("plusMinusAverage", name=f"{prefix}_Canal_CutOpenSum")
     idx_in = 0
     for attr in ("VaginaOpen", "Tongdao_Kaihe"):
-        if cmds.attributeQuery(attr, node=ctrl, exists=True):
-            cmds.connectAttr(f"{ctrl}.{attr}", f"{open_sum}.input1D[{idx_in}]", force=True)
+        plug_n = _norm_ctrl_attr(prefix, ctrl, attr)
+        if plug_n:
+            cmds.connectAttr(plug_n, f"{open_sum}.input1D[{idx_in}]", force=True)
             idx_in += 1
     if auto_md0_plug:
         cmds.connectAttr(auto_md0_plug, f"{open_sum}.input1D[{idx_in}]", force=True)
@@ -1315,12 +1344,15 @@ def build_auto_internal_canal(
             if i == 0:
                 auto_md0_plug = f"{md_auto}.outputX"
             idx_in += 1
-        if cmds.attributeQuery(open_attr, node=ctrl, exists=True):
-            cmds.connectAttr(f"{ctrl}.{open_attr}", f"{pma}.input1D[{idx_in}]", force=True)
+        open_n = _norm_ctrl_attr(prefix, ctrl, open_attr)
+        if open_n:
+            cmds.connectAttr(open_n, f"{pma}.input1D[{idx_in}]", force=True)
             idx_in += 1
         include_ent = (i == 1) if rim_info else (i <= 1)
-        if include_ent and cmds.attributeQuery(ent_attr, node=ctrl, exists=True):
-            cmds.connectAttr(f"{ctrl}.{ent_attr}", f"{pma}.input1D[{idx_in}]", force=True)
+        if include_ent:
+            ent_n = _norm_ctrl_attr(prefix, ctrl, ent_attr)
+            if ent_n:
+                cmds.connectAttr(ent_n, f"{pma}.input1D[{idx_in}]", force=True)
 
         clp = cmds.createNode("clamp", name=f"{prefix}_Canal_Clp_{i:02d}")
         cmds.setAttr(f"{clp}.minR", 0.0)
@@ -1381,6 +1413,22 @@ def build_auto_internal_canal(
         except Exception:
             pass
 
+    anus_res = None
+    if not standalone_demo and bmap and ctrl and cmds.objExists(ctrl):
+        try:
+            from .anus_canal_builder import build_anus_internal_canal
+            anus_res = build_anus_internal_canal(
+                bone_name_to_node=bmap,
+                body_shaders=body_shaders,
+                geo_group=geo_group,
+                root_group=root_group,
+                prefix=prefix,
+                intimate_ctrl=ctrl,
+                skin_rgb=skin_rgb,
+            )
+        except Exception as exc:
+            print(f"[KK_Maya] Anus canal build skipped: {exc}")
+
     return {
         "group": grp,
         "geo": geo,
@@ -1390,4 +1438,5 @@ def build_auto_internal_canal(
         "probe": probe,
         "textures": tex_paths,
         "metrics": frame,
+        "anus_canal": anus_res,
     }

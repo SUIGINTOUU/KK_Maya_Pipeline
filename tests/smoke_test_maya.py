@@ -440,15 +440,17 @@ def main():
                 ],
             },
         }
-        for unit, expect_fps, expect_end in (("film", 24.0, 4.8), ("ntsc", 30.0, 6.0), ("ntscf", 60.0, 12.0)):
+        for unit, expect_fps, expect_frames, expect_end in (("film", 24.0, 6, 5.0), ("ntsc", 30.0, 7, 6.0), ("ntscf", 60.0, 13, 12.0)):
             cmds.currentUnit(time=unit)
             st = {}
             n_f = apply_animation_clip(prefix, clip, start_frame=0.0, loops=2, apply_expression=True, stats_out=st)
-            assert n_f == 7, f"{unit}: expected 7 frames (skip dup closing frame), got {n_f}"
+            assert n_f == expect_frames, f"{unit}: expected {expect_frames} integer frames (skip dup closing frame), got {n_f}"
             assert st.get("skipped_dup_frame") is True
+            assert st.get("aligned_integer_frames") is True
             assert abs(st.get("maya_fps", 0.0) - expect_fps) < 0.01
             assert abs(st.get("end_frame", 0.0) - expect_end) < 0.05, f"{unit}: end_frame={st.get('end_frame')} != {expect_end}"
-        # Single loop keeps all 4 frames
+        # Single loop at source 30fps keeps all 4 frames
+        cmds.currentUnit(time="ntsc")
         st1 = {}
         assert apply_animation_clip(prefix, clip, start_frame=0.0, loops=1, stats_out=st1) == 4
         assert st1.get("skipped_dup_frame") is False

@@ -926,6 +926,59 @@ def _solve_ik_limb_targets_ws(
     return p0, p1, p2, world_mats[0], world_mats[1], world_mats[2]
 
 
+def _capture_hips_offset_in_ctrl_parent(rig: dict) -> Optional[Tuple[float, float, float]]:
+    """Capture (cf_j_hips - RootX_M_pivot) in RootX_M's parent frame while at clean T-Pose."""
+    if om2 is None or rig.get("mode") == "skeleton":
+        return None
+    hips_c = (rig.get("ctrls") or {}).get("hips")
+    hips_j = (rig.get("joints") or {}).get("hips")
+    if not (hips_c and hips_j and cmds.objExists(hips_c) and cmds.objExists(hips_j)):
+        return None
+    pars = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
+    if not pars:
+        return None
+    try:
+        p_j = cmds.xform(hips_j, q=True, ws=True, translation=True)
+        m_off = om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True))
+        v = om2.MPoint(float(p_j[0]), float(p_j[1]), float(p_j[2])) * m_off.inverse()
+        return (float(v.x), float(v.y), float(v.z))
+    except Exception:
+        return None
+
+
+def _capture_ik_rest_offsets(rig: dict, active_ik_limbs: List[str]) -> Dict[str, Any]:
+    """Snapshot clean T-Pose offset m_offset = m_ik_cur * m_ref_cur^-1 for each active IK limb."""
+    offsets: Dict[str, Any] = {}
+    if om2 is None:
+        return offsets
+    ik_ctrls = rig.get("ik_ctrls") or {}
+    for limb in active_ik_limbs:
+        ik_c = ik_ctrls.get(limb)
+        if not ik_c or not cmds.objExists(ik_c):
+            continue
+        side = limb.split("_")[-1]
+        is_arm = limb.startswith("Arm_")
+        rot_drv = ik_c
+        if not is_arm:
+            ank_drvs = [
+                ch for ch in (cmds.listRelatives(ik_c, allDescendents=True, type="transform", fullPath=True) or [])
+                if ch.split("|")[-1].split(":")[-1].endswith(f"_ankleDrv_{side}")
+            ]
+            if ank_drvs:
+                rot_drv = ank_drvs[0]
+        ikhs = cmds.listRelatives(ik_c, allDescendents=True, type="ikHandle", fullPath=True) or []
+        try:
+            m_ref = om2.MMatrix(cmds.xform(rot_drv, q=True, ws=True, matrix=True))
+            if ikhs:
+                ip = cmds.xform(ikhs[0], q=True, ws=True, translation=True)
+                m_ref[12], m_ref[13], m_ref[14] = float(ip[0]), float(ip[1]), float(ip[2])
+            m_ik = om2.MMatrix(cmds.xform(ik_c, q=True, ws=True, matrix=True))
+            offsets[limb] = m_ik * m_ref.inverse()
+        except Exception:
+            pass
+    return offsets
+
+
 def _apply_ik_limb_pose(
     rig: dict,
     limb: str,
@@ -935,8 +988,10 @@ def _apply_ik_limb_pose(
     set_keyframe: bool,
     anim_layer: Optional[str],
     warns: List[str],
+    ik_rest_offsets: Optional[Dict[str, Any]] = None,
+    prev_euler_cache: Optional[Dict[str, Tuple[float, float, float]]] = None,
 ) -> Tuple[int, int]:
-    """Drive IK controller (with Bind/OC/ikHandle offset compensation) & PoleVector in live parent space."""
+    """Drive IK controller (with clean rest offset, closed-loop position refine & ToeTap) & PoleVector."""
     ik_c = (rig.get("ik_ctrls") or {}).get(limb)
     pole_c = (rig.get("pole_ctrls") or {}).get(limb)
     if not ik_c or not cmds.objExists(ik_c):
@@ -951,66 +1006,111 @@ def _apply_ik_limb_pose(
     is_arm = limb.startswith("Arm_")
     j2_key = _LIMB_KEY_MAP[limb][2]
     j2 = rig["joints"].get(j2_key)
+    ident_q = (0.0, 0.0, 0.0, 1.0)
+
+    def _update_pole(p0_w, p1_w, p2_w) -> None:
+        if not (pole_c and cmds.objExists(pole_c)):
+            return
+        p_pole_ws = _compute_pole_pos_robust(p0_w, p1_w, p2_w, m_j0_ws, m_j1_ws, is_arm)
+        pole_pars = cmds.listRelatives(pole_c, parent=True, fullPath=True) or []
+        if pole_pars:
+            m_pole_par_ws = om2.MMatrix(cmds.xform(pole_pars[0], q=True, ws=True, matrix=True))
+            p_loc = om2.MPoint(p_pole_ws[0], p_pole_ws[1], p_pole_ws[2]) * m_pole_par_ws.inverse()
+            cmds.setAttr(f"{pole_c}.translate", float(p_loc.x), float(p_loc.y), float(p_loc.z), type="double3")
+        else:
+            cmds.setAttr(f"{pole_c}.translate", p_pole_ws[0], p_pole_ws[1], p_pole_ws[2], type="double3")
 
     try:
         m_oc_off = _get_orient_constraint_offset_mat(j2) if j2 else om2.MMatrix()
         m_drv_target = m_oc_off.inverse() * _orthonormal_rot_mat16(om2.MMatrix(m_j2_ws))
         m_drv_target[12], m_drv_target[13], m_drv_target[14] = p2[0], p2[1], p2[2]
 
-        rot_drv = ik_c
-        if not is_arm:
-            ank_drvs = [
-                ch for ch in (cmds.listRelatives(ik_c, allDescendents=True, type="transform", fullPath=True) or [])
-                if ch.split("|")[-1].split(":")[-1].endswith(f"_ankleDrv_{side}")
-            ]
-            if ank_drvs:
-                rot_drv = ank_drvs[0]
-
-        ikhs = cmds.listRelatives(ik_c, allDescendents=True, type="ikHandle", fullPath=True) or []
-        m_ref_cur = om2.MMatrix(cmds.xform(rot_drv, q=True, ws=True, matrix=True))
-        if ikhs:
-            ip = cmds.xform(ikhs[0], q=True, ws=True, translation=True)
-            m_ref_cur[12], m_ref_cur[13], m_ref_cur[14] = float(ip[0]), float(ip[1]), float(ip[2])
-
-        m_ik_cur = om2.MMatrix(cmds.xform(ik_c, q=True, ws=True, matrix=True))
-        m_offset = m_ik_cur * m_ref_cur.inverse()
+        m_offset = (ik_rest_offsets or {}).get(limb)
+        if m_offset is None:
+            rot_drv = ik_c
+            if not is_arm:
+                ank_drvs = [
+                    ch for ch in (cmds.listRelatives(ik_c, allDescendents=True, type="transform", fullPath=True) or [])
+                    if ch.split("|")[-1].split(":")[-1].endswith(f"_ankleDrv_{side}")
+                ]
+                if ank_drvs:
+                    rot_drv = ank_drvs[0]
+            ikhs = cmds.listRelatives(ik_c, allDescendents=True, type="ikHandle", fullPath=True) or []
+            m_ref_cur = om2.MMatrix(cmds.xform(rot_drv, q=True, ws=True, matrix=True))
+            if ikhs:
+                ip = cmds.xform(ikhs[0], q=True, ws=True, translation=True)
+                m_ref_cur[12], m_ref_cur[13], m_ref_cur[14] = float(ip[0]), float(ip[1]), float(ip[2])
+            m_ik_cur = om2.MMatrix(cmds.xform(ik_c, q=True, ws=True, matrix=True))
+            m_offset = m_ik_cur * m_ref_cur.inverse()
         m_ik_target_ws = m_offset * m_drv_target
 
         ik_pars = cmds.listRelatives(ik_c, parent=True, fullPath=True) or []
-        if ik_pars:
-            m_ik_par_ws = om2.MMatrix(cmds.xform(ik_pars[0], q=True, ws=True, matrix=True))
-            m_ik_loc = m_ik_target_ws * m_ik_par_ws.inverse()
-        else:
-            m_ik_loc = m_ik_target_ws
+        m_ik_par_ws = om2.MMatrix(cmds.xform(ik_pars[0], q=True, ws=True, matrix=True)) if ik_pars else om2.MMatrix()
+        m_ik_loc = m_ik_target_ws * m_ik_par_ws.inverse() if ik_pars else m_ik_target_ws
 
         cmds.setAttr(f"{ik_c}.translate", float(m_ik_loc[12]), float(m_ik_loc[13]), float(m_ik_loc[14]), type="double3")
         ro = int(cmds.getAttr(f"{ik_c}.rotateOrder"))
-        cur_r = cmds.getAttr(f"{ik_c}.rotate")[0]
-        eu_cur = om2.MEulerRotation(math.radians(cur_r[0]), math.radians(cur_r[1]), math.radians(cur_r[2]), ro)
+        if prev_euler_cache is not None and ik_c in prev_euler_cache:
+            prev_r = prev_euler_cache[ik_c]
+        else:
+            cr = cmds.getAttr(f"{ik_c}.rotate")[0]
+            prev_r = (float(cr[0]), float(cr[1]), float(cr[2]))
+        eu_cur = om2.MEulerRotation(math.radians(prev_r[0]), math.radians(prev_r[1]), math.radians(prev_r[2]), ro)
         eu_tgt = om2.MTransformationMatrix(_orthonormal_rot_mat16(m_ik_loc)).rotation(asQuaternion=False).reorder(ro)
         eu_tgt.setToClosestSolution(eu_cur)
-        cmds.setAttr(f"{ik_c}.rotate", math.degrees(eu_tgt.x), math.degrees(eu_tgt.y), math.degrees(eu_tgt.z), type="double3")
-        applied += 1
-        if set_keyframe:
-            keyed += _key_unlocked_attrs(ik_c, ("tx", "ty", "tz", "rx", "ry", "rz"), anim_layer=anim_layer)
-    except Exception as exc:
-        warns.append(f"{ik_c}: {exc}")
+        euler_deg = (math.degrees(eu_tgt.x), math.degrees(eu_tgt.y), math.degrees(eu_tgt.z))
+        cmds.setAttr(f"{ik_c}.rotate", euler_deg[0], euler_deg[1], euler_deg[2], type="double3")
+        if prev_euler_cache is not None:
+            prev_euler_cache[ik_c] = euler_deg
 
-    if pole_c and cmds.objExists(pole_c):
+        # Set pole before closed-loop ankle refinement
         try:
-            p_pole_ws = _compute_pole_pos_robust(p0, p1, p2, m_j0_ws, m_j1_ws, is_arm)
-            pole_pars = cmds.listRelatives(pole_c, parent=True, fullPath=True) or []
-            if pole_pars:
-                # Re-evaluate live parent (includes PoleLeg_FollowSpace after IKLeg was updated!)
-                m_pole_par_ws = om2.MMatrix(cmds.xform(pole_pars[0], q=True, ws=True, matrix=True))
-                p_loc = om2.MPoint(p_pole_ws[0], p_pole_ws[1], p_pole_ws[2]) * m_pole_par_ws.inverse()
-                cmds.setAttr(f"{pole_c}.translate", float(p_loc.x), float(p_loc.y), float(p_loc.z), type="double3")
-            else:
-                cmds.setAttr(f"{pole_c}.translate", p_pole_ws[0], p_pole_ws[1], p_pole_ws[2], type="double3")
-            if set_keyframe:
-                keyed += _key_unlocked_attrs(pole_c, ("tx", "ty", "tz"), anim_layer=anim_layer)
+            _update_pole(p0, p1, p2)
         except Exception as exc:
             warns.append(f"{pole_c}: {exc}")
+
+        # Closed-loop refine compensates helper-chain pre-bend residual (e.g. +0.35cm knee pre-bend -> <0.02cm)
+        if j2 and cmds.objExists(j2):
+            m_par_inv = m_ik_par_ws.inverse()
+            for _ in range(3):
+                p_act = cmds.xform(j2, q=True, ws=True, translation=True)
+                ex = p2[0] - float(p_act[0])
+                ey = p2[1] - float(p_act[1])
+                ez = p2[2] - float(p_act[2])
+                err = math.sqrt(ex * ex + ey * ey + ez * ez)
+                if err <= 0.01 or err > 6.0:
+                    break
+                d_loc = om2.MVector(ex, ey, ez) * m_par_inv
+                cur_t = cmds.getAttr(f"{ik_c}.translate")[0]
+                cmds.setAttr(f"{ik_c}.translate", cur_t[0] + float(d_loc.x), cur_t[1] + float(d_loc.y), cur_t[2] + float(d_loc.z), type="double3")
+                try:
+                    _update_pole(p0, p1, p2)
+                except Exception:
+                    pass
+
+        # Drive ToeTap from toes_L/R delta when in IK leg mode
+        if not is_arm and cmds.attributeQuery("ToeTap", node=ik_c, exists=True) and not cmds.getAttr(f"{ik_c}.ToeTap", lock=True):
+            toe_key = f"toes_{side}"
+            if toe_key in eff_deltas:
+                qd_toe = quat_slerp(ident_q, eff_deltas[toe_key], weight)
+                toe_euler = mat3_to_euler_xyz_deg(quat_to_mat3(qd_toe))
+                toe_val = max(-45.0, min(60.0, -float(toe_euler[0])))
+                cmds.setAttr(f"{ik_c}.ToeTap", toe_val)
+            else:
+                cmds.setAttr(f"{ik_c}.ToeTap", 0.0)
+
+        applied += 1
+        if set_keyframe:
+            ik_attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
+            if not is_arm:
+                for fa in ("FootRoll", "ToeTap", "HeelPivot"):
+                    if cmds.attributeQuery(fa, node=ik_c, exists=True):
+                        ik_attrs.append(fa)
+            keyed += _key_unlocked_attrs(ik_c, tuple(ik_attrs), anim_layer=anim_layer)
+            if pole_c and cmds.objExists(pole_c):
+                keyed += _key_unlocked_attrs(pole_c, ("tx", "ty", "tz"), anim_layer=anim_layer)
+    except Exception as exc:
+        warns.append(f"{ik_c}: {exc}")
     return applied, keyed
 
 
@@ -1023,13 +1123,19 @@ def _collect_layer_plugs(rig: dict, eff_scope: str, limb_modes: Dict[str, str], 
     ik_fk_keys = set()
     for limb, mode in limb_modes.items():
         if mode == "ik":
-            ik_fk_keys.update(_LIMB_KEY_MAP.get(limb, ()))
-            if limb in ik_ctrls:
-                for a in ("tx", "ty", "tz", "rx", "ry", "rz"):
-                    plugs.append(f"{ik_ctrls[limb]}.{a}")
-            if limb in pole_ctrls:
-                for a in ("tx", "ty", "tz"):
-                    plugs.append(f"{pole_ctrls[limb]}.{a}")
+            if (limb.startswith("Arm_") and eff_scope in ("full", "upper")) or (limb.startswith("Leg_") and eff_scope in ("full", "lower")):
+                ik_fk_keys.update(_LIMB_KEY_MAP.get(limb, ()))
+                if limb in ik_ctrls:
+                    ik_n = ik_ctrls[limb]
+                    for a in ("tx", "ty", "tz", "rx", "ry", "rz"):
+                        plugs.append(f"{ik_n}.{a}")
+                    if limb.startswith("Leg_"):
+                        for fa in ("FootRoll", "ToeTap", "HeelPivot"):
+                            if cmds.attributeQuery(fa, node=ik_n, exists=True):
+                                plugs.append(f"{ik_n}.{fa}")
+                if limb in pole_ctrls:
+                    for a in ("tx", "ty", "tz"):
+                        plugs.append(f"{pole_ctrls[limb]}.{a}")
 
     for ck in _APPLY_ORDER:
         if not _scope_allows(ck, eff_scope) or ck in ik_fk_keys:
@@ -1046,6 +1152,18 @@ def _collect_layer_plugs(rig: dict, eff_scope: str, limb_modes: Dict[str, str], 
             if cmds.attributeQuery(a, node=hc, exists=True) and not cmds.getAttr(f"{hc}.{a}", lock=True):
                 plugs.append(f"{hc}.{a}")
 
+    f_sides = ()
+    if eff_scope in ("full", "upper", "hands", "hand_l"):
+        f_sides += ("L",)
+    if eff_scope in ("full", "upper", "hands", "hand_r"):
+        f_sides += ("R",)
+    for sd in f_sides:
+        fc_f = _find_char_node(rig["prefix"], f"Fingers_{sd}")
+        if fc_f and cmds.objExists(fc_f):
+            for fa in ("Fist", "Spread", "CurlThumb", "CurlIndex", "CurlMiddle", "CurlRing", "CurlPinky"):
+                if cmds.attributeQuery(fa, node=fc_f, exists=True) and not cmds.getAttr(f"{fc_f}.{fa}", lock=True):
+                    plugs.append(f"{fc_f}.{fa}")
+
     if apply_expression:
         fc = _find_char_node(rig["prefix"], "CTRL_Face")
         if fc:
@@ -1056,10 +1174,15 @@ def _collect_layer_plugs(rig: dict, eff_scope: str, limb_modes: Dict[str, str], 
 
 
 def _create_override_anim_layer(base_name: str, plugs: List[str]) -> Tuple[str, List[str]]:
-    """Create an independent Override animLayer, add plugs, and select it."""
+    """Create an independent ASCII-safe Override animLayer, add plugs, and select it."""
     prev_sel = cmds.ls(type="animLayer") or []
     prev_selected = [l for l in prev_sel if cmds.animLayer(l, q=True, selected=True)]
-    clean = "".join(c if (c.isalnum() or c == "_") else "_" for c in base_name).strip("_") or "KK_PoseLayer"
+    clean = "".join(c if (c.isascii() and (c.isalnum() or c == "_")) else "_" for c in str(base_name))
+    clean = "_".join(part for part in clean.split("_") if part)
+    if not clean or clean in ("KK_Anim", "KK_Pose"):
+        clean = f"{clean}_Clip" if clean else "KK_PoseLayer"
+    if not clean[0].isalpha():
+        clean = f"KK_{clean}"
     lyr = cmds.animLayer(clean, override=True, passthrough=False)
     for l in prev_sel:
         try:
@@ -1109,64 +1232,210 @@ def _apply_layer_fade_curve(lyr: str, t_start: float, t_end: float, fade_in: flo
         cmds.setKeyframe(lyr, attribute="weight", time=t_end + fo, value=0.0)
 
 
-def _euler_filter_anim_layer(lyr: str) -> int:
-    if not lyr or not cmds.objExists(lyr):
-        return 0
-    curves = cmds.animLayer(lyr, q=True, animCurves=True) or []
-    rot_groups: Dict[str, List[str]] = {}
-    for crv in curves:
+def _euler_filter_curves(curves: List[str]) -> int:
+    """Euler-filter rotation triples for both direct .rotateX/Y/Z and animBlendNode inputAX/BX/Y/Z."""
+    rot_groups: Dict[Tuple[str, str], List[str]] = {}
+    for crv in dict.fromkeys(c for c in (curves or []) if c and cmds.objExists(c)):
         plugs = cmds.listConnections(f"{crv}.output", s=False, d=True, plugs=True) or []
         for p in plugs:
             if p.endswith((".rotateX", ".rotateY", ".rotateZ")):
-                node = p.rsplit(".", 1)[0]
-                rot_groups.setdefault(node, []).append(crv)
+                rot_groups.setdefault((p.rsplit(".", 1)[0], "rot"), []).append(crv)
+            elif p.endswith((".inputAX", ".inputAY", ".inputAZ")):
+                rot_groups.setdefault((p.rsplit(".", 1)[0], "A"), []).append(crv)
+            elif p.endswith((".inputBX", ".inputBY", ".inputBZ")):
+                rot_groups.setdefault((p.rsplit(".", 1)[0], "B"), []).append(crv)
     cnt = 0
     for grp_curves in rot_groups.values():
-        if len(grp_curves) >= 2:
+        uniq = list(dict.fromkeys(grp_curves))
+        if len(uniq) >= 2:
             try:
-                cmds.filterCurve(*grp_curves)
+                cmds.filterCurve(*uniq)
                 cnt += 1
             except Exception:
                 pass
     return cnt
 
 
+def _euler_filter_anim_layer(lyr: str) -> int:
+    if not lyr or not cmds.objExists(lyr):
+        return 0
+    return _euler_filter_curves(cmds.animLayer(lyr, q=True, animCurves=True) or [])
+
+
+def _resolve_curve_attr_info(crv: str) -> Tuple[str, str]:
+    """Return (attr_short_name, attr_type) following 1 hop past animBlendNode if present."""
+    visited = set()
+    queue = cmds.listConnections(f"{crv}.output", s=False, d=True, plugs=True) or []
+    hops = 0
+    while queue and hops < 3:
+        hops += 1
+        nxt_q = []
+        for plug in queue:
+            if plug in visited:
+                continue
+            visited.add(plug)
+            node, _, attr = plug.rpartition(".")
+            nt = cmds.nodeType(node) if cmds.objExists(node) else ""
+            if "animBlendNode" in nt:
+                for out_a in ("output", "outputX", "outputY", "outputZ"):
+                    if cmds.attributeQuery(out_a, node=node, exists=True):
+                        nxt_q.extend(cmds.listConnections(f"{node}.{out_a}", s=False, d=True, plugs=True) or [])
+                continue
+            try:
+                atype = str(cmds.getAttr(plug, type=True) or "")
+            except Exception:
+                atype = ""
+            return attr, atype
+        queue = nxt_q
+    return "", ""
+
+
+def _rdp_keep_indices(times: List[float], vals: List[float], i0: int, i1: int, tol: float, keep: set) -> None:
+    if i1 <= i0 + 1:
+        return
+    t0, v0 = times[i0], vals[i0]
+    dt = max(1e-8, times[i1] - t0)
+    worst_err = -1.0
+    worst_i = -1
+    for i in range(i0 + 1, i1):
+        interp = v0 + ((times[i] - t0) / dt) * (vals[i1] - v0)
+        err = abs(vals[i] - interp)
+        if err > worst_err:
+            worst_err = err
+            worst_i = i
+    if worst_err > tol and worst_i >= 0:
+        keep.add(worst_i)
+        _rdp_keep_indices(times, vals, i0, worst_i, tol, keep)
+        _rdp_keep_indices(times, vals, worst_i, i1, tol, keep)
+
+
+def _cut_curve_indices_batched(crv: str, drop_indices: List[int]) -> None:
+    if not drop_indices:
+        return
+    runs: List[Tuple[int, int]] = []
+    s = e = drop_indices[0]
+    for idx in drop_indices[1:]:
+        if idx == e + 1:
+            e = idx
+        else:
+            runs.append((s, e))
+            s = e = idx
+    runs.append((s, e))
+    for s, e in reversed(runs):
+        cmds.cutKey(crv, clear=True, index=(s, e))
+
+
+def _simplify_anim_curves(
+    curves: List[str],
+    pos_tol: float = 0.05,
+    rot_tol: float = 0.25,
+    other_tol: float = 0.02,
+) -> Tuple[int, int, int]:
+    """Loss-bounded curve simplification: preserve extrema + RDP + auto tangents + eval verification."""
+    _DISCRETE_NAMES = {"IKFKBlend", "FKIKBlend", "Global", "Follow", "visibility"}
+    _ANGLE_NAMES = {"FootRoll", "ToeTap", "HeelPivot", "Fist", "Spread", "HeelPitchOffset", "ToeCounterOffset"}
+    keys_before = 0
+    keys_after = 0
+    removed = 0
+    for crv in dict.fromkeys(c for c in (curves or []) if c and cmds.objExists(c)):
+        times = list(cmds.keyframe(crv, q=True, timeChange=True) or [])
+        vals = list(cmds.keyframe(crv, q=True, valueChange=True) or [])
+        n = len(times)
+        keys_before += n
+        if n <= 2 or n != len(vals):
+            keys_after += n
+            continue
+        attr_n, atype = _resolve_curve_attr_info(crv)
+        if attr_n in _DISCRETE_NAMES or attr_n.endswith("Pattern") or atype in ("enum", "bool", "long", "short", "byte"):
+            keys_after += n
+            continue
+        nt = cmds.nodeType(crv)
+        if nt == "animCurveTL":
+            tol = float(pos_tol)
+        elif nt == "animCurveTA" or attr_n in _ANGLE_NAMES or attr_n.startswith("Curl"):
+            tol = float(rot_tol)
+        else:
+            tol = float(other_tol)
+        if tol <= 0.0:
+            keys_after += n
+            continue
+
+        span = max(vals) - min(vals)
+        if span <= tol * 0.5:
+            keep = {0, n - 1}
+        else:
+            anchors = [0]
+            for i in range(1, n - 1):
+                d0 = vals[i] - vals[i - 1]
+                d1 = vals[i + 1] - vals[i]
+                if d0 * d1 < 0.0 and max(abs(d0), abs(d1)) >= tol * 0.25:
+                    anchors.append(i)
+            anchors.append(n - 1)
+            keep = set(anchors)
+            inner_tol = tol * 0.65
+            for ai in range(len(anchors) - 1):
+                _rdp_keep_indices(times, vals, anchors[ai], anchors[ai + 1], inner_tol, keep)
+
+        drop = [i for i in range(n) if i not in keep]
+        if drop:
+            _cut_curve_indices_batched(crv, drop)
+            if span <= tol * 0.5:
+                cmds.keyTangent(crv, itt="flat", ott="flat")
+            else:
+                cmds.keyTangent(crv, itt="auto", ott="auto")
+            # Closed-loop accuracy guard: re-insert worst deviating original sample until max_err <= tol
+            for _ in range(6):
+                worst_err = 0.0
+                worst_i = -1
+                for i in range(n):
+                    ev = cmds.keyframe(crv, q=True, eval=True, time=(times[i],))
+                    if not ev:
+                        continue
+                    err = abs(float(ev[0]) - float(vals[i]))
+                    if err > worst_err:
+                        worst_err = err
+                        worst_i = i
+                if worst_err <= tol or worst_i < 0:
+                    break
+                tw = times[worst_i]
+                cmds.setKeyframe(crv, time=tw, value=vals[worst_i])
+                cmds.keyTangent(crv, time=(tw, tw), itt="auto", ott="auto")
+            else:
+                # Fallback to linear tangents if spline overshoot still exceeds tol
+                cmds.keyTangent(crv, itt="linear", ott="linear")
+                for _ in range(4):
+                    worst_err = 0.0
+                    worst_i = -1
+                    for i in range(n):
+                        ev = cmds.keyframe(crv, q=True, eval=True, time=(times[i],))
+                        if not ev:
+                            continue
+                        err = abs(float(ev[0]) - float(vals[i]))
+                        if err > worst_err:
+                            worst_err = err
+                            worst_i = i
+                    if worst_err <= tol or worst_i < 0:
+                        break
+                    tw = times[worst_i]
+                    cmds.setKeyframe(crv, time=tw, value=vals[worst_i])
+                    cmds.keyTangent(crv, time=(tw, tw), itt="linear", ott="linear")
+
+        cur_n = int(cmds.keyframe(crv, q=True, keyframeCount=True) or 0)
+        keys_after += cur_n
+        removed += max(0, n - cur_n)
+    return keys_before, keys_after, removed
+
+
 def _thin_anim_layer_keys(lyr: str, tolerance: float) -> int:
     if not lyr or not cmds.objExists(lyr) or tolerance <= 0.0:
         return 0
-    curves = cmds.animLayer(lyr, q=True, animCurves=True) or []
-    removed = 0
-    for crv in curves:
-        times = cmds.keyframe(crv, q=True, timeChange=True) or []
-        vals = cmds.keyframe(crv, q=True, valueChange=True) or []
-        if len(times) < 3 or len(times) != len(vals):
-            continue
-        to_cut: List[float] = []
-        i = 0
-        while i + 2 < len(times):
-            t0, v0 = times[i], vals[i]
-            j = i + 2
-            while j < len(times):
-                t2, v2 = times[j], vals[j]
-                dt = max(1e-6, t2 - t0)
-                max_err = 0.0
-                for k in range(i + 1, j):
-                    alpha = (times[k] - t0) / dt
-                    interp = v0 + alpha * (v2 - v0)
-                    max_err = max(max_err, abs(vals[k] - interp))
-                if max_err <= tolerance:
-                    to_cut.append(times[j - 1])
-                    j += 1
-                else:
-                    break
-            i = j - 1
-        for t_c in to_cut:
-            try:
-                cmds.cutKey(crv, time=(t_c, t_c), clear=True)
-                removed += 1
-            except Exception:
-                pass
-    return removed
+    _b, _a, rem = _simplify_anim_curves(
+        cmds.animLayer(lyr, q=True, animCurves=True) or [],
+        pos_tol=tolerance,
+        rot_tol=tolerance,
+        other_tol=tolerance,
+    )
+    return rem
 
 
 def _apply_fk_ctrl_from_target_ws(
@@ -1178,9 +1447,11 @@ def _apply_fk_ctrl_from_target_ws(
     rig_mode: str,
     bind_mat16_cache: Dict[str, List[float]],
     warns: List[str],
+    prev_euler_cache: Optional[Dict[str, Tuple[float, float, float]]] = None,
 ) -> int:
     """Solve and set local rotate for one FK controller from its target joint world rotation."""
     try:
+        prev_e = prev_euler_cache.get(c) if prev_euler_cache is not None else None
         if j and cmds.objExists(j) and om2 is not None:
             r_j_tgt = _compute_fk_target_rot_ws(prefix, j, qd, bind_mat16_cache)
             if rig_mode == "skeleton":
@@ -1188,10 +1459,12 @@ def _apply_fk_ctrl_from_target_ws(
             else:
                 m_j_in_c = _get_ctrl_to_joint_rot_offset(c, j)
                 m_c_tgt = m_j_in_c.inverse() * r_j_tgt
-            euler = _solve_local_euler_from_target_ws(c, m_c_tgt)
+            euler = _solve_local_euler_from_target_ws(c, m_c_tgt, prev_euler=prev_e)
         else:
             euler = _mat3_to_euler_for_node(quat_to_mat3(qd), c)
         cmds.setAttr(f"{c}.rotate", euler[0], euler[1], euler[2], type="double3")
+        if prev_euler_cache is not None:
+            prev_euler_cache[c] = euler
         return 1
     except Exception as exc:
         warns.append(f"{c}.rotate: {exc}")
@@ -1212,8 +1485,11 @@ def _apply_pose_frame_state_aware(
     set_keyframe: bool,
     anim_layer: Optional[str],
     warns: List[str],
+    hips_v_off_in_off: Optional[Tuple[float, float, float]] = None,
+    ik_rest_offsets: Optional[Dict[str, Any]] = None,
+    prev_euler_cache: Optional[Dict[str, Tuple[float, float, float]]] = None,
 ) -> Tuple[int, int]:
-    """Apply one pose/anim frame in strict parent-to-child order with Global-invariant & IK-aware solving."""
+    """Apply one pose/anim frame in strict parent-to-child order with lever-arm & IK-accurate solving."""
     joints, ctrls, rig_mode = rig["joints"], rig["ctrls"], rig["mode"]
     ident_q = (0.0, 0.0, 0.0, 1.0)
     applied = 0
@@ -1230,10 +1506,10 @@ def _apply_pose_frame_state_aware(
         if any(cmds.getAttr(f"{c}.{a}", lock=True) for a in ("rx", "ry", "rz")):
             return
         qd = quat_slerp(ident_q, eff_deltas.get(ck, ident_q), weight)
-        applied += _apply_fk_ctrl_from_target_ws(prefix, ck, c, joints.get(ck), qd, rig_mode, bind_mat16_cache, warns)
+        applied += _apply_fk_ctrl_from_target_ws(prefix, ck, c, joints.get(ck), qd, rig_mode, bind_mat16_cache, warns, prev_euler_cache=prev_euler_cache)
         keyed_ctrls.append(c)
 
-    # 1. Hips (rotation + translation) -> Spine -> Neck -> Head
+    # 1. Hips (rotation FIRST, then lever-arm-compensated character-local translation) -> Spine -> Neck -> Head
     _do_fk("hips")
     if eff_scope in ("full", "lower") and "hips" in ctrls and "hips" in joints:
         hips_c, hips_j = ctrls["hips"], joints["hips"]
@@ -1245,12 +1521,23 @@ def _apply_pose_frame_state_aware(
                 rp = _bind_pose_world_pos(prefix, hips_j)
                 cmds.xform(hips_j, ws=True, translation=(rp[0] + dx, rp[1] + dy, rp[2] + dz))
             else:
+                d_in_off = (dx, dy, dz)
+                main_c = rig.get("main_ctrl") or ""
                 pars = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
-                m_p = _node_world_mat3(pars[0]) if pars else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-                m_pt = mat3_transpose(m_p)
-                lx = m_pt[0][0] * dx + m_pt[0][1] * dy + m_pt[0][2] * dz
-                ly = m_pt[1][0] * dx + m_pt[1][1] * dy + m_pt[1][2] * dz
-                lz = m_pt[2][0] * dx + m_pt[2][1] * dy + m_pt[2][2] * dz
+                if om2 is not None and main_c and cmds.objExists(main_c) and pars:
+                    r_main = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(main_c, q=True, ws=True, matrix=True)))
+                    r_off = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True)))
+                    dv = om2.MVector(dx, dy, dz) * (r_main * r_off.inverse())
+                    d_in_off = (float(dv.x), float(dv.y), float(dv.z))
+                if om2 is not None and hips_v_off_in_off is not None:
+                    vx, vy, vz = hips_v_off_in_off
+                    r_rx = _orthonormal_rot_mat16(om2.MMatrix(cmds.getAttr(f"{hips_c}.matrix")))
+                    v_rot = om2.MVector(vx, vy, vz) * r_rx
+                    lx = d_in_off[0] + (vx - float(v_rot.x))
+                    ly = d_in_off[1] + (vy - float(v_rot.y))
+                    lz = d_in_off[2] + (vz - float(v_rot.z))
+                else:
+                    lx, ly, lz = d_in_off
                 cmds.setAttr(f"{hips_c}.translate", lx, ly, lz, type="double3")
             if set_keyframe:
                 keyed += _key_unlocked_attrs(hips_c, ("tx", "ty", "tz"), anim_layer=anim_layer)
@@ -1272,14 +1559,21 @@ def _apply_pose_frame_state_aware(
                 r_clav_tgt = _compute_fk_target_rot_ws(prefix, j_shd, qd_shd, bind_mat16_cache)
                 m_clav_off = _get_ctrl_to_joint_rot_offset(c_shd, j_shd)
                 m_arm_off = _get_ctrl_to_joint_rot_offset(c_arm, j_arm)
+                e_c = prev_euler_cache.get(c_shd) if prev_euler_cache is not None else None
+                e_a = prev_euler_cache.get(c_arm) if prev_euler_cache is not None else None
                 for _ in range(5):
                     if not any(cmds.getAttr(f"{c_shd}.{a}", lock=True) for a in ("rx", "ry", "rz")):
-                        e_c = _solve_local_euler_from_target_ws(c_shd, m_clav_off.inverse() * r_clav_tgt)
+                        e_c = _solve_local_euler_from_target_ws(c_shd, m_clav_off.inverse() * r_clav_tgt, prev_euler=e_c)
                         cmds.setAttr(f"{c_shd}.rotate", e_c[0], e_c[1], e_c[2], type="double3")
                     r_arm_tgt = _compute_fk_target_rot_ws(prefix, j_arm, qd_arm, bind_mat16_cache)
                     if not any(cmds.getAttr(f"{c_arm}.{a}", lock=True) for a in ("rx", "ry", "rz")):
-                        e_a = _solve_local_euler_from_target_ws(c_arm, m_arm_off.inverse() * r_arm_tgt)
+                        e_a = _solve_local_euler_from_target_ws(c_arm, m_arm_off.inverse() * r_arm_tgt, prev_euler=e_a)
                         cmds.setAttr(f"{c_arm}.rotate", e_a[0], e_a[1], e_a[2], type="double3")
+                if prev_euler_cache is not None:
+                    if e_c is not None:
+                        prev_euler_cache[c_shd] = e_c
+                    if e_a is not None:
+                        prev_euler_cache[c_arm] = e_a
                 keyed_ctrls.extend([c_shd, c_arm])
                 applied += 2
             else:
@@ -1305,7 +1599,10 @@ def _apply_pose_frame_state_aware(
 
     # 4. IK Limbs (after torso/clavicle evaluated; IKLeg before PoleLeg)
     for limb in active_ik_limbs:
-        a_ik, k_ik = _apply_ik_limb_pose(rig, limb, eff_deltas, weight, bind_mat16_cache, set_keyframe, anim_layer, warns)
+        a_ik, k_ik = _apply_ik_limb_pose(
+            rig, limb, eff_deltas, weight, bind_mat16_cache, set_keyframe, anim_layer, warns,
+            ik_rest_offsets=ik_rest_offsets, prev_euler_cache=prev_euler_cache,
+        )
         applied += a_ik
         keyed += k_ik
 
@@ -1326,8 +1623,9 @@ def apply_pose_entry(
     fade_in: float = 0.0,
     fade_out: float = 0.0,
     euler_filter: bool = True,
+    reset_before_apply: bool = True,
 ) -> int:
-    """Apply a normalized pose or hand preset onto a Maya character rig (state-aware + optional Override layer)."""
+    """Apply a normalized pose or hand preset onto a Maya character rig (atomic T-Pose reset + Undo chunk)."""
     if cmds is None:
         raise RuntimeError("Maya cmds is not available.")
     pose = load_pose_entry(entry)
@@ -1390,19 +1688,28 @@ def apply_pose_entry(
     anim_layer: Optional[str] = None
     prev_layers: List[str] = []
     cur_t = float(cmds.currentTime(q=True))
-    if set_keyframe and use_override_layer:
-        plugs = _collect_layer_plugs(rig, eff_scope, limb_modes, apply_expression)
-        if plugs:
-            anim_layer, prev_layers = _create_override_anim_layer(
-                layer_name or f"KK_Pose_{pose['name']}", plugs
-            )
-
-    cmds.undoInfo(openChunk=True, chunkName="KK_ApplyPose")
     applied = 0
     keyed = 0
     warns: List[str] = []
     bind_mat16_cache: Dict[str, List[float]] = {}
+    prev_euler_cache: Dict[str, Tuple[float, float, float]] = {}
+
+    cmds.undoInfo(openChunk=True, chunkName="KK_ApplyPose")
     try:
+        if reset_before_apply:
+            _reset_character_to_tpose_unlocked(
+                prefix, rig, eff_scope, set_keyframe=False, mute_override_layers=True
+            )
+        hips_v_off = _capture_hips_offset_in_ctrl_parent(rig) if eff_scope in ("full", "lower") else None
+        ik_rest_offsets = _capture_ik_rest_offsets(rig, active_ik_limbs) if reset_before_apply else None
+
+        if set_keyframe and use_override_layer:
+            plugs = _collect_layer_plugs(rig, eff_scope, limb_modes, apply_expression)
+            if plugs:
+                anim_layer, prev_layers = _create_override_anim_layer(
+                    layer_name or f"KK_Pose_{pose['name']}", plugs
+                )
+
         _zero_finger_masters(prefix, eff_scope)
         if set_keyframe:
             for sd in (("L",) if eff_scope in ("full", "upper", "hands", "hand_l") else ()) + (("R",) if eff_scope in ("full", "upper", "hands", "hand_r") else ()):
@@ -1413,6 +1720,7 @@ def apply_pose_entry(
         a_fr, k_fr = _apply_pose_frame_state_aware(
             prefix, rig, eff_deltas, pose["hips_delta_norm"], eff_scope, weight, mirror,
             ik_fk_keys, active_ik_limbs, bind_mat16_cache, set_keyframe, anim_layer, warns,
+            hips_v_off_in_off=hips_v_off, ik_rest_offsets=ik_rest_offsets, prev_euler_cache=prev_euler_cache,
         )
         applied += a_fr
         keyed += k_fr
@@ -1542,7 +1850,7 @@ def _handle_override_layers_for_reset(
 
         if (not others) and mute_override_layers and (not set_keyframe):
             try:
-                cmds.animLayer(lyr, edit=True, mute=True)
+                cmds.setAttr(f"{lyr}.mute", True)
                 muted_layers.append(lyr)
                 continue
             except Exception:
@@ -1566,24 +1874,17 @@ def _handle_override_layers_for_reset(
     return muted_layers, cleared_layers
 
 
-def reset_character_to_tpose(
+def _reset_character_to_tpose_unlocked(
     prefix: str,
-    scope: str = "full",
+    rig: dict,
+    eff_scope: str,
     set_keyframe: bool = False,
     mute_override_layers: bool = True,
-    stats_out: Optional[dict] = None,
-) -> int:
-    """Reset FK, IK, Pole, FootRoll, per-foot HeelOffset, and Finger controls to T-Pose across all modes without touching IKFKBlend/Global/Main Heels."""
-    if cmds is None:
-        return 0
-    eff_scope = "full" if scope in ("auto", "", None) else scope
-    rig = detect_character_rig(prefix)
+) -> Tuple[int, List[str], List[str]]:
+    """Reset controls/bones to T-Pose without opening an undoInfo chunk (caller owns Undo scope)."""
     targets = _collect_reset_targets(rig, eff_scope)
-
     all_layers = cmds.ls(type="animLayer") or []
     prev_selected = [l for l in all_layers if cmds.animLayer(l, q=True, selected=True)]
-
-    cmds.undoInfo(openChunk=True, chunkName="KK_ResetTPose")
     cnt = 0
     muted_layers: List[str] = []
     cleared_layers: List[str] = []
@@ -1640,6 +1941,27 @@ def reset_character_to_tpose(
                 cmds.animLayer(l, edit=True, selected=(l in prev_selected), preferred=(l in prev_selected))
             except Exception:
                 pass
+    return cnt, muted_layers, cleared_layers
+
+
+def reset_character_to_tpose(
+    prefix: str,
+    scope: str = "full",
+    set_keyframe: bool = False,
+    mute_override_layers: bool = True,
+    stats_out: Optional[dict] = None,
+) -> int:
+    """Reset FK, IK, Pole, FootRoll, per-foot HeelOffset, and Finger controls to T-Pose across all modes without touching IKFKBlend/Global/Main Heels."""
+    if cmds is None:
+        return 0
+    eff_scope = "full" if scope in ("auto", "", None) else scope
+    rig = detect_character_rig(prefix)
+    cmds.undoInfo(openChunk=True, chunkName="KK_ResetTPose")
+    try:
+        cnt, muted_layers, cleared_layers = _reset_character_to_tpose_unlocked(
+            prefix, rig, eff_scope, set_keyframe=set_keyframe, mute_override_layers=mute_override_layers
+        )
+    finally:
         cmds.undoInfo(closeChunk=True)
 
     if stats_out is not None:
@@ -1658,6 +1980,8 @@ def import_local_json_config(
     mirror: bool = False,
     apply_expression: bool = False,
     set_keyframe: bool = False,
+    simplify_keys: bool = True,
+    align_integer_frames: bool = True,
 ) -> dict:
     """Auto-detect and apply a local KK JSON config (render_profile/camera/layout/anim/pose/hand)."""
     if not file_path or not os.path.isfile(file_path):
@@ -1686,8 +2010,12 @@ def import_local_json_config(
             return {"ok": False, "error": "套用动作片段需要先选择目标角色"}
         sc = "full" if scope == "auto" else scope
         st: dict = {}
-        fc = apply_animation_clip(prefix, {"kind": "anim", "file": file_path, "name": data.get("name", os.path.basename(file_path))}, scope=sc, weight=weight, mirror=mirror, apply_expression=apply_expression, stats_out=st)
-        return {"ok": True, "detectedType": "anim", "summary": f"已套用动作片段 ({fc} 帧，范围 {st.get('start_frame', 0):.0f}-{st.get('end_frame', 0):.0f})", "detail": st}
+        fc = apply_animation_clip(
+            prefix, {"kind": "anim", "file": file_path, "name": data.get("name", os.path.basename(file_path))},
+            scope=sc, weight=weight, mirror=mirror, apply_expression=apply_expression,
+            simplify_keys=simplify_keys, align_integer_frames=align_integer_frames, stats_out=st,
+        )
+        return {"ok": True, "detectedType": "anim", "summary": f"已套用动作片段 ({fc} 帧，范围 {st.get('start_frame', 0):.0f}-{st.get('end_frame', 0):.0f}，关键帧 {st.get('keys_before', 0)}→{st.get('keys_after', 0)})", "detail": st}
     if "presets" in data:
         return {"ok": True, "detectedType": "hand_presets_bundle", "summary": f"检测到手势合集 ({len(data.get('presets', []))} 个)，请放入 _PoseLibrary 目录后刷新列表使用", "detail": {}}
     if "deltaRot" in data:
@@ -1918,6 +2246,95 @@ def _prepare_frame_deltas(
     return eff_deltas
 
 
+def _interp_anim_frame(fr0: dict, fr1: dict, alpha: float) -> dict:
+    """SLERP deltaRot and lerp hipsDeltaNorm between two animation frame dicts."""
+    if alpha <= 1e-6:
+        return fr0
+    if alpha >= 1.0 - 1e-6:
+        return fr1
+    ident = (0.0, 0.0, 0.0, 1.0)
+    dr0 = fr0.get("deltaRot") or {}
+    dr1 = fr1.get("deltaRot") or {}
+    dr_out: Dict[str, List[float]] = {}
+    for k in set(dr0.keys()) | set(dr1.keys()):
+        q0 = dr0.get(k) or ident
+        q1 = dr1.get(k) or ident
+        qs = quat_slerp(tuple(q0[:4]), tuple(q1[:4]), alpha)
+        dr_out[k] = [qs[0], qs[1], qs[2], qs[3]]
+    h0 = fr0.get("hipsDeltaNorm") or [0.0, 0.0, 0.0]
+    h1 = fr1.get("hipsDeltaNorm") or [0.0, 0.0, 0.0]
+    hd_out = [
+        float(h0[i] if i < len(h0) else 0.0) * (1.0 - alpha) + float(h1[i] if i < len(h1) else 0.0) * alpha
+        for i in range(3)
+    ]
+    ex0 = fr0.get("expression") or {}
+    ex1 = fr1.get("expression") or {}
+    ex_out: Dict[str, Any] = {}
+    for k in set(ex0.keys()) | set(ex1.keys()):
+        v0 = ex0.get(k)
+        v1 = ex1.get(k)
+        if isinstance(v0, float) and isinstance(v1, float) and not k.endswith("Ptn"):
+            ex_out[k] = v0 * (1.0 - alpha) + v1 * alpha
+        else:
+            ex_out[k] = v0 if alpha < 0.5 else v1
+    return {"deltaRot": dr_out, "hipsDeltaNorm": hd_out, "expression": ex_out}
+
+
+def _build_resampled_clip_frames(
+    frames: List[dict],
+    n_loops: int,
+    skip_dup_frame: bool,
+    t0: float,
+    step_scale: float,
+    align_integer_frames: bool,
+) -> List[Tuple[float, dict]]:
+    """Expand loops and optionally SLERP-resample onto exact integer Maya timeline frames."""
+    if not align_integer_frames:
+        out: List[Tuple[float, dict]] = []
+        cursor = float(t0)
+        for lp_idx in range(n_loops):
+            loop_frames = frames[:-1] if (skip_dup_frame and lp_idx < n_loops - 1) else frames
+            for fi, fr in enumerate(loop_frames):
+                out.append((cursor + fi * step_scale, fr))
+            cursor += len(loop_frames) * step_scale
+        return out
+
+    t0_int = float(round(t0))
+    src_seq: List[dict] = []
+    for lp_idx in range(n_loops):
+        loop_frames = frames[:-1] if (skip_dup_frame and lp_idx < n_loops - 1) else frames
+        src_seq.extend(loop_frames)
+    if not src_seq:
+        return []
+    if len(src_seq) == 1:
+        return [(t0_int, src_seq[0])]
+    if abs(step_scale - 1.0) <= 1e-4:
+        return [(t0_int + float(i), fr) for i, fr in enumerate(src_seq)]
+    n_steps = max(1, int(round((len(src_seq) - 1) * step_scale)))
+    max_idx = len(src_seq) - 1
+    out_int: List[Tuple[float, dict]] = []
+    for k in range(n_steps + 1):
+        src_pos = min(float(max_idx), (float(k) / float(n_steps)) * float(max_idx))
+        i0 = int(math.floor(src_pos))
+        i1 = min(max_idx, i0 + 1)
+        alpha = src_pos - float(i0)
+        out_int.append((t0_int + float(k), _interp_anim_frame(src_seq[i0], src_seq[i1], alpha)))
+    return out_int
+
+
+def _collect_direct_anim_curves(plugs: List[str]) -> List[str]:
+    curves: List[str] = []
+    seen = set()
+    for p in plugs:
+        if not cmds.objExists(p):
+            continue
+        for c in cmds.listConnections(p, s=True, d=False, type="animCurve") or []:
+            if c not in seen:
+                seen.add(c)
+                curves.append(c)
+    return curves
+
+
 def apply_animation_clip(
     prefix: str,
     entry: dict,
@@ -1936,8 +2353,13 @@ def apply_animation_clip(
     fade_out: float = 0.0,
     thin_tolerance: float = 0.0,
     euler_filter: bool = True,
+    reset_before_apply: bool = True,
+    align_integer_frames: bool = True,
+    simplify_keys: bool = True,
+    simplify_pos_tol: float = 0.05,
+    simplify_rot_tol: float = 0.25,
 ) -> int:
-    """Apply a kk_maya_anim_v1 clip onto a Maya character rig with state-aware keying & Override animLayer."""
+    """Apply a kk_maya_anim_v1 clip with T-Pose reset, IK accuracy, integer-frame SLERP, Euler filter & simplification."""
     if cmds is None:
         raise RuntimeError("Maya cmds is not available.")
     data = entry.get("data")
@@ -1951,19 +2373,26 @@ def apply_animation_clip(
     orig_time = float(cmds.currentTime(q=True))
     tl_start = _get_timeline_selection_start() if start_frame is None else None
     t0 = float(start_frame) if start_frame is not None else (tl_start if tl_start is not None else orig_time)
+    if align_integer_frames:
+        t0 = float(round(t0))
     src_fps = float((data or {}).get("fps", 30.0)) or 30.0
     maya_fps = _get_maya_scene_fps()
     step_scale = (maya_fps / src_fps) / max(0.05, float(speed))
     n_loops = max(1, int(loops))
     skip_dup_frame = n_loops > 1 and len(frames) >= 2 and _pose_frames_close(frames[0], frames[-1])
+    sampled_frames = _build_resampled_clip_frames(
+        frames, n_loops, skip_dup_frame, t0, step_scale, align_integer_frames
+    )
+    if not sampled_frames:
+        return 0
+    planned_end = sampled_frames[-1][0]
 
     rig = detect_character_rig(prefix)
     joints, ctrls = rig["joints"], rig["ctrls"]
     limb_modes, global_spaces = _read_live_rig_states(rig)
     bind_mat_cache: Dict[str, Tuple[Tuple[float, float, float], ...]] = {}
     bind_mat16_cache: Dict[str, List[float]] = {}
-    ident_m = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    ident_q = (0.0, 0.0, 0.0, 1.0)
+    prev_euler_cache: Dict[str, Tuple[float, float, float]] = {}
 
     ik_fk_keys = set()
     active_ik_limbs: List[str] = []
@@ -1999,103 +2428,125 @@ def apply_animation_clip(
         ("mouthOpenMax", "MouthOpen"),
     )
 
+    plugs = _collect_layer_plugs(rig, scope, limb_modes, bool(face_ctrl))
     anim_layer: Optional[str] = None
     prev_layers: List[str] = []
-    if use_override_layer:
-        plugs = _collect_layer_plugs(rig, scope, limb_modes, bool(face_ctrl))
-        if plugs:
+    thinned_keys = 0
+    keys_before = 0
+    keys_after = 0
+    euler_filtered = 0
+
+    cmds.undoInfo(openChunk=True, chunkName="KK_ApplyAnimClip")
+    try:
+        if reset_before_apply:
+            _reset_character_to_tpose_unlocked(
+                prefix, rig, scope, set_keyframe=False, mute_override_layers=True
+            )
+            if not use_override_layer:
+                for node, attrs in _collect_reset_targets(rig, scope):
+                    if not cmds.objExists(node):
+                        continue
+                    for a in attrs:
+                        if cmds.attributeQuery(a, node=node, exists=True) and not cmds.getAttr(f"{node}.{a}", lock=True):
+                            try:
+                                cmds.cutKey(node, attribute=a, time=(t0 - 0.5, planned_end + 0.5), clear=True)
+                            except Exception:
+                                pass
+
+        hips_v_off = _capture_hips_offset_in_ctrl_parent(rig) if scope in ("full", "lower") else None
+        ik_rest_offsets = _capture_ik_rest_offsets(rig, active_ik_limbs) if reset_before_apply else None
+
+        if use_override_layer and plugs:
             anim_layer, prev_layers = _create_override_anim_layer(
                 layer_name or f"KK_Anim_{entry.get('name', 'Clip')}", plugs
             )
 
-    thinned_keys = 0
-    euler_filtered = 0
-    cmds.undoInfo(openChunk=True, chunkName="KK_ApplyAnimClip")
-    try:
         _zero_finger_masters(prefix, scope)
         for sd in (("L",) if scope in ("full", "upper", "hands", "hand_l") else ()) + (("R",) if scope in ("full", "upper", "hands", "hand_r") else ()):
             cand = _find_char_node(prefix, f"Fingers_{sd}")
             if cand and cmds.objExists(cand):
                 total_keyed += _key_unlocked_attrs(cand, ("Fist", "Spread", "CurlThumb", "CurlIndex", "CurlMiddle", "CurlRing", "CurlPinky"), anim_layer=anim_layer)
 
-        scoped_items: List[Tuple[str, str, Optional[str], Optional[str], Tuple[float, float, float]]] = []
+        cycle_targets: List[str] = []
         for ck in _APPLY_ORDER:
             if not _scope_allows(ck, scope) or ck in ik_fk_keys:
                 continue
             c = ctrls.get(ck)
-            if not c or not cmds.objExists(c):
-                continue
-            if any(cmds.getAttr(f"{c}.{a}", lock=True) for a in ("rx", "ry", "rz")):
-                continue
-            pars = cmds.listRelatives(c, parent=True, fullPath=True) or []
-            p_node = pars[0] if pars else None
-            if rig["mode"] == "skeleton":
-                m_p_b = _bind_pose_world_mat3(prefix, p_node) if (p_node and cmds.nodeType(p_node) == "joint") else ident_m
-                m_j_b = _bind_pose_world_mat3(prefix, c)
-                rest_e = _mat3_to_euler_for_node(mat3_mul(mat3_transpose(m_p_b), m_j_b), c)
-            else:
-                rest_e = (0.0, 0.0, 0.0)
-            scoped_items.append((ck, c, joints.get(ck), p_node, rest_e))
+            if c and cmds.objExists(c) and not any(cmds.getAttr(f"{c}.{a}", lock=True) for a in ("rx", "ry", "rz")):
+                cycle_targets.append(c)
+        for limb in active_ik_limbs:
+            if limb in (rig.get("ik_ctrls") or {}):
+                cycle_targets.append(rig["ik_ctrls"][limb])
+            if limb in (rig.get("pole_ctrls") or {}):
+                cycle_targets.append(rig["pole_ctrls"][limb])
 
-        hips_c = ctrls.get("hips") if (scope in ("full", "lower") and "hips" in ctrls and "hips" in joints) else None
-        hips_j = joints.get("hips") if hips_c else None
-        hips_rest_pos = _bind_pose_world_pos(prefix, hips_j) if (hips_j and cmds.objExists(hips_j)) else (0.0, 72.0, 0.0)
-        hips_y_cm = abs(hips_rest_pos[1]) or 72.0
-        hips_parent = None
-        if hips_c and cmds.objExists(hips_c):
-            hp = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
-            hips_parent = hp[0] if hp else None
+        for ft, fr in sampled_frames:
+            cmds.currentTime(ft, edit=True)
+            end_frame = ft
 
-        frame_cursor = t0
-        for lp_idx in range(n_loops):
-            loop_frames = frames[:-1] if (skip_dup_frame and lp_idx < n_loops - 1) else frames
-            for fi, fr in enumerate(loop_frames):
-                ft = frame_cursor + fi * step_scale
-                cmds.currentTime(ft, edit=True)
-                end_frame = ft
-
-                norm_p = load_pose_entry({
+            norm_p = load_pose_entry({
+                "kind": "pose",
+                "data": {
                     "kind": "pose",
-                    "data": {
-                        "kind": "pose",
-                        "name": (data or {}).get("name", "Anim"),
-                        "deltaRot": fr.get("deltaRot") or {},
-                        "hipsDeltaNorm": fr.get("hipsDeltaNorm") or [0.0, 0.0, 0.0],
-                        "expression": fr.get("expression") or {},
-                    },
-                })
-                eff_deltas = _prepare_frame_deltas(
-                    prefix, norm_p["delta_maya"], joints, ctrls, scope, mirror, heel_pitch_deg, bind_mat_cache
-                )
+                    "name": (data or {}).get("name", "Anim"),
+                    "deltaRot": fr.get("deltaRot") or {},
+                    "hipsDeltaNorm": fr.get("hipsDeltaNorm") or [0.0, 0.0, 0.0],
+                    "expression": fr.get("expression") or {},
+                },
+            })
+            eff_deltas = _prepare_frame_deltas(
+                prefix, norm_p["delta_maya"], joints, ctrls, scope, mirror, heel_pitch_deg, bind_mat_cache
+            )
 
-                _a_fr, k_fr = _apply_pose_frame_state_aware(
-                    prefix, rig, eff_deltas, norm_p["hips_delta_norm"], scope, weight, mirror,
-                    ik_fk_keys, active_ik_limbs, bind_mat16_cache, True, anim_layer, warns,
-                )
-                total_keyed += k_fr
+            _a_fr, k_fr = _apply_pose_frame_state_aware(
+                prefix, rig, eff_deltas, norm_p["hips_delta_norm"], scope, weight, mirror,
+                ik_fk_keys, active_ik_limbs, bind_mat16_cache, True, anim_layer, warns,
+                hips_v_off_in_off=hips_v_off, ik_rest_offsets=ik_rest_offsets, prev_euler_cache=prev_euler_cache,
+            )
+            total_keyed += k_fr
 
-                if face_ctrl and norm_p["expression"]:
-                    ex = norm_p["expression"]
-                    for src_k, dst_a in expr_map:
-                        if src_k in ex and cmds.attributeQuery(dst_a, node=face_ctrl, exists=True):
-                            try:
-                                cmds.setAttr(f"{face_ctrl}.{dst_a}", ex[src_k])
-                                total_keyed += _key_unlocked_attrs(face_ctrl, (dst_a,), anim_layer=anim_layer)
-                            except Exception as exc:
-                                warns.append(f"{face_ctrl}.{dst_a}@{ft:g}: {exc}")
+            if face_ctrl and norm_p["expression"]:
+                ex = norm_p["expression"]
+                for src_k, dst_a in expr_map:
+                    if src_k in ex and cmds.attributeQuery(dst_a, node=face_ctrl, exists=True):
+                        try:
+                            cmds.setAttr(f"{face_ctrl}.{dst_a}", ex[src_k])
+                            total_keyed += _key_unlocked_attrs(face_ctrl, (dst_a,), anim_layer=anim_layer)
+                        except Exception as exc:
+                            warns.append(f"{face_ctrl}.{dst_a}@{ft:g}: {exc}")
 
-                applied_frames += 1
-            frame_cursor += len(loop_frames) * step_scale
+            applied_frames += 1
+
+        target_curves = (
+            (cmds.animLayer(anim_layer, q=True, animCurves=True) or [])
+            if anim_layer else _collect_direct_anim_curves(plugs)
+        )
+        if euler_filter and target_curves:
+            euler_filtered = _euler_filter_curves(target_curves)
+
+        keys_before = sum(int(cmds.keyframe(c, q=True, keyframeCount=True) or 0) for c in dict.fromkeys(target_curves) if cmds.objExists(c))
+        if (simplify_keys or thin_tolerance > 0.0) and target_curves:
+            if thin_tolerance > 0.0 and not simplify_keys:
+                p_tol = r_tol = o_tol = float(thin_tolerance)
+            elif thin_tolerance > 0.0:
+                p_tol = min(float(simplify_pos_tol), float(thin_tolerance))
+                r_tol = max(float(simplify_rot_tol), float(thin_tolerance) * 5.0)
+                o_tol = float(thin_tolerance)
+            else:
+                p_tol = float(simplify_pos_tol)
+                r_tol = float(simplify_rot_tol)
+                o_tol = 0.02
+            keys_before, keys_after, thinned_keys = _simplify_anim_curves(
+                target_curves, pos_tol=p_tol, rot_tol=r_tol, other_tol=o_tol
+            )
+        else:
+            keys_after = keys_before
 
         if anim_layer:
-            if euler_filter:
-                euler_filtered = _euler_filter_anim_layer(anim_layer)
-            if thin_tolerance > 0.0:
-                thinned_keys = _thin_anim_layer_keys(anim_layer, thin_tolerance)
             _apply_layer_fade_curve(anim_layer, t0, end_frame, fade_in, fade_out)
 
         if post_infinity_loop:
-            for _ck, c, _j, _p, _rest_e in scoped_items:
+            for c in dict.fromkeys(cycle_targets):
                 try:
                     cmds.setInfinity(c, poi="cycle", pri="constant")
                 except Exception:
@@ -2109,6 +2560,8 @@ def apply_animation_clip(
     if stats_out is not None:
         stats_out["frames"] = applied_frames
         stats_out["keyed"] = total_keyed
+        stats_out["keys_before"] = keys_before
+        stats_out["keys_after"] = keys_after
         stats_out["start_frame"] = round(t0, 2)
         stats_out["end_frame"] = round(end_frame, 2)
         stats_out["maya_fps"] = round(maya_fps, 3)
@@ -2119,6 +2572,8 @@ def apply_animation_clip(
         stats_out["global_spaces"] = global_spaces
         stats_out["thinned_keys"] = thinned_keys
         stats_out["euler_filtered"] = euler_filtered
+        stats_out["simplified"] = bool(simplify_keys or thin_tolerance > 0.0)
+        stats_out["aligned_integer_frames"] = bool(align_integer_frames)
         stats_out["warnings"] = warns
     return applied_frames
 

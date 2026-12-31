@@ -12,6 +12,7 @@ cf_s_* body-shape bones, twist bones, physics chains, facial BlendShapes, and ou
 - Eye Aim Look-At (CTRL_EyeAim + L/R targets) driving cf_J_hitomi_tx_L/R
 """
 
+import math
 from typing import Dict, List, Optional, Tuple
 
 import maya.cmds as cmds
@@ -20,12 +21,15 @@ from .materials import sanitize_maya_name
 
 
 # Maya overrideColor indices matching ADV convention
-COL_CENTER = 17      # Yellow
-COL_MAIN_MID = 21    # Warm orange-yellow
-COL_MAIN_INNER = 22  # Light yellow-gold
-COL_LEFT = 6         # Blue
-COL_RIGHT = 13       # Red
-COL_SWITCH = 18      # Cyan
+COL_CENTER = 17       # Yellow
+COL_MAIN_MID = 21     # Warm orange-yellow
+COL_MAIN_INNER = 22   # Light yellow-gold
+COL_LEFT = 6          # Blue
+COL_RIGHT = 13        # Red
+COL_SWITCH = 18       # Cyan
+COL_ACC_DIAMOND = 18  # Cyan-blue (rigid accessories/props)
+COL_CLOTH_TRI = 23    # Emerald green (skirt/ribbon/tail secondary FK)
+COL_HAIR_TRI = 30     # Purple (hair secondary FK)
 
 
 def _set_color(node: str, color_idx: int, line_width: float = 2.0, on_top: bool = False) -> None:
@@ -91,6 +95,539 @@ def _make_diamond(name: str, radius: float, color: int) -> str:
     crv = cmds.curve(degree=1, point=pts, name=name)
     _set_color(crv, color)
     return crv
+
+
+def _make_square(
+    name: str,
+    half_size: float,
+    normal: Tuple[float, float, float],
+    color: int,
+    line_width: float = 2.0,
+) -> str:
+    """Create a clean single-layer closed square wireframe (5 CVs, degree=1)."""
+    h = float(half_size)
+    nx, ny, nz = abs(normal[0]), abs(normal[1]), abs(normal[2])
+    if ny >= nx and ny >= nz:
+        pts = [(-h, 0.0, -h), (h, 0.0, -h), (h, 0.0, h), (-h, 0.0, h), (-h, 0.0, -h)]
+    elif nz >= nx:
+        pts = [(-h, -h, 0.0), (h, -h, 0.0), (h, h, 0.0), (-h, h, 0.0), (-h, -h, 0.0)]
+    else:
+        pts = [(0.0, -h, -h), (0.0, h, -h), (0.0, h, h), (0.0, -h, h), (0.0, -h, -h)]
+    crv = cmds.curve(degree=1, point=pts, name=name)
+    _set_color(crv, color, line_width=line_width, on_top=False)
+    return crv
+
+
+def _make_flat_diamond(
+    name: str,
+    radius: float,
+    color: int,
+    plane: str = "xy",
+    line_width: float = 2.0,
+) -> str:
+    """Create a clean single-layer closed 4-corner diamond wireframe (5 CVs, degree=1)."""
+    r = float(radius)
+    if plane.lower() == "xz":
+        pts = [(0.0, 0.0, r), (r, 0.0, 0.0), (0.0, 0.0, -r), (-r, 0.0, 0.0), (0.0, 0.0, r)]
+    else:
+        pts = [(0.0, r, 0.0), (r, 0.0, 0.0), (0.0, -r, 0.0), (-r, 0.0, 0.0), (0.0, r, 0.0)]
+    crv = cmds.curve(degree=1, point=pts, name=name)
+    _set_color(crv, color, line_width=line_width, on_top=False)
+    return crv
+
+
+def _make_triangle(
+    name: str,
+    radius: float,
+    apex_dir: Tuple[float, float, float],
+    normal_hint: Tuple[float, float, float],
+    color: int,
+    offset: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    line_width: float = 1.8,
+) -> str:
+    """Create a clean single-layer closed triangle wireframe with sharp apex strictly along apex_dir."""
+    def _norm(vec: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        ln = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+        if ln < 1e-6:
+            return (0.0, 0.0, 0.0)
+        return (vec[0] / ln, vec[1] / ln, vec[2] / ln)
+
+    def _cross(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+    u = _norm(apex_dir)
+    if u == (0.0, 0.0, 0.0):
+        u = (0.0, 1.0, 0.0)
+
+    w = (0.0, 0.0, 0.0)
+    for cand in (normal_hint, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)):
+        c_n = _norm(cand)
+        if c_n == (0.0, 0.0, 0.0):
+            continue
+        dot_cu = c_n[0] * u[0] + c_n[1] * u[1] + c_n[2] * u[2]
+        perp = (c_n[0] - u[0] * dot_cu, c_n[1] - u[1] * dot_cu, c_n[2] - u[2] * dot_cu)
+        w = _norm(perp)
+        if w != (0.0, 0.0, 0.0):
+            break
+    if w == (0.0, 0.0, 0.0):
+        w = (0.0, 0.0, 1.0)
+    v = _norm(_cross(w, u))
+    if v == (0.0, 0.0, 0.0):
+        v = (1.0, 0.0, 0.0)
+
+    r = float(radius)
+    ox, oy, oz = float(offset[0]), float(offset[1]), float(offset[2])
+    p_apex = (ox + u[0] * (1.25 * r), oy + u[1] * (1.25 * r), oz + u[2] * (1.25 * r))
+    p_bl = (ox - u[0] * (0.65 * r) + v[0] * (0.80 * r), oy - u[1] * (0.65 * r) + v[1] * (0.80 * r), oz - u[2] * (0.65 * r) + v[2] * (0.80 * r))
+    p_br = (ox - u[0] * (0.65 * r) - v[0] * (0.80 * r), oy - u[1] * (0.65 * r) - v[1] * (0.80 * r), oz - u[2] * (0.65 * r) - v[2] * (0.80 * r))
+    crv = cmds.curve(degree=1, point=[p_apex, p_bl, p_br, p_apex], name=name)
+    _set_color(crv, color, line_width=line_width, on_top=False)
+    return crv
+
+
+def _replace_ctrl_curve_shape(ctrl: str, new_crv: str, color: int, line_width: float = 1.8) -> bool:
+    """Replace existing NURBS curve shape(s) on ctrl with new_crv's shape(s), preserving visibility links."""
+    if not ctrl or not cmds.objExists(ctrl) or not new_crv or not cmds.objExists(new_crv):
+        return False
+    old_shps = [
+        s for s in (cmds.listRelatives(ctrl, shapes=True, type="nurbsCurve", fullPath=True) or [])
+        if not (cmds.attributeQuery("intermediateObject", node=s, exists=True) and cmds.getAttr(f"{s}.intermediateObject"))
+    ]
+    new_shps = cmds.listRelatives(new_crv, shapes=True, type="nurbsCurve", fullPath=True) or []
+    if not new_shps:
+        cmds.delete(new_crv)
+        return False
+
+    saved_vis_src = None
+    if old_shps:
+        vis_con = cmds.listConnections(f"{old_shps[0]}.visibility", s=True, d=False, plugs=True) or []
+        if vis_con:
+            saved_vis_src = vis_con[0]
+
+    parented: List[str] = []
+    for nshp in new_shps:
+        res = cmds.parent(nshp, ctrl, shape=True, relative=True) or []
+        if res:
+            parented.append(cmds.ls(res[0], long=True)[0])
+    cmds.delete(new_crv)
+    if old_shps:
+        cmds.delete(old_shps)
+
+    base_name = f"{_strip_ns(ctrl)}Shape"
+    for idx_s, pshp in enumerate(parented):
+        try:
+            pshp = cmds.rename(pshp, base_name if idx_s == 0 else f"{base_name}{idx_s + 1}")
+        except Exception:
+            pass
+        if saved_vis_src:
+            try:
+                cmds.connectAttr(saved_vis_src, f"{pshp}.visibility", force=True)
+            except Exception:
+                pass
+    _set_color(ctrl, color, line_width=line_width, on_top=False)
+    return True
+
+
+def _restyle_minimal_scene_controllers(root_group: Optional[str], h_scale: float = 1.0) -> Dict[str, int]:
+    """Restyle rigid accessory controls to cyan diamonds and secondary FK controls to directional triangles."""
+    import maya.api.OpenMaya as om2
+
+    stats: Dict[str, int] = {"acc_diamond": 0, "hair_tri": 0, "cloth_tri": 0}
+    if not root_group or not cmds.objExists(root_group):
+        return stats
+    hs = max(0.45, min(1.65, float(h_scale)))
+
+    def _shape_bbox_metrics(tr: str) -> Tuple[float, Tuple[float, float, float]]:
+        xs: List[float] = []
+        ys: List[float] = []
+        zs: List[float] = []
+        for shp in cmds.listRelatives(tr, shapes=True, type="nurbsCurve", fullPath=True) or []:
+            if cmds.attributeQuery("intermediateObject", node=shp, exists=True) and cmds.getAttr(f"{shp}.intermediateObject"):
+                continue
+            try:
+                sel = om2.MSelectionList()
+                sel.add(shp)
+                cvs = om2.MFnNurbsCurve(sel.getDagPath(0)).cvPositions(om2.MSpace.kObject)
+                for p in cvs:
+                    xs.append(float(p.x))
+                    ys.append(float(p.y))
+                    zs.append(float(p.z))
+            except Exception:
+                continue
+        if not xs:
+            return 3.0 * hs, (0.0, 0.0, 0.0)
+        cx = 0.5 * (min(xs) + max(xs))
+        cy = 0.5 * (min(ys) + max(ys))
+        cz = 0.5 * (min(zs) + max(zs))
+        cur_r = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) * 0.5
+        return cur_r, (cx, cy, cz)
+
+    def _find_driven_joint_dir_local(tr: str) -> Tuple[float, float, float]:
+        skip_j_kw = ("cf_s_", "cm_s_", "hit_", "collider")
+        driven_jnt: Optional[str] = None
+        cons: List[str] = []
+        for ctype in ("orientConstraint", "parentConstraint"):
+            cons.extend(cmds.listConnections(tr, s=False, d=True, type=ctype) or [])
+        seen_c = set()
+        for cn in cons:
+            if cn in seen_c:
+                continue
+            seen_c.add(cn)
+            for out_attr in ("constraintRotateX", "constraintTranslateX", "constraintRotate"):
+                if not cmds.attributeQuery(out_attr, node=cn, exists=True):
+                    continue
+                for dst in cmds.listConnections(f"{cn}.{out_attr}", s=False, d=True) or []:
+                    if cmds.nodeType(dst) == "joint":
+                        driven_jnt = (cmds.ls(dst, long=True) or [dst])[0]
+                        break
+                if driven_jnt:
+                    break
+            if driven_jnt:
+                break
+
+        vec_w: Optional[Tuple[float, float, float]] = None
+        if driven_jnt and cmds.objExists(driven_jnt):
+            p_cur = _wpos(driven_jnt)
+            best_d = 1e-3
+            best_v = None
+            for ch in cmds.listRelatives(driven_jnt, children=True, type="joint", fullPath=True) or []:
+                ch_low = _strip_ns(ch).lower()
+                if any(k in ch_low for k in skip_j_kw):
+                    continue
+                p_ch = _wpos(ch)
+                dv = (p_ch[0] - p_cur[0], p_ch[1] - p_cur[1], p_ch[2] - p_cur[2])
+                dist = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
+                if dist > best_d:
+                    best_d = dist
+                    best_v = dv
+            if best_v is not None:
+                vec_w = best_v
+            else:
+                jpars = cmds.listRelatives(driven_jnt, parent=True, type="joint", fullPath=True) or []
+                if jpars:
+                    p_par = _wpos(jpars[0])
+                    dv = (p_cur[0] - p_par[0], p_cur[1] - p_par[1], p_cur[2] - p_par[2])
+                    if math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]) > 1e-3:
+                        vec_w = dv
+
+        if vec_w is None:
+            p_tr = _wpos(tr)
+            for desc in cmds.listRelatives(tr, allDescendents=True, type="transform", fullPath=True) or []:
+                if not cmds.listRelatives(desc, shapes=True, type="nurbsCurve", fullPath=True):
+                    continue
+                p_d = _wpos(desc)
+                dv = (p_d[0] - p_tr[0], p_d[1] - p_tr[1], p_d[2] - p_tr[2])
+                if math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]) > 1e-3:
+                    vec_w = dv
+                    break
+
+        if vec_w is None:
+            return (0.0, 1.0, 0.0)
+        m_inv = om2.MMatrix(cmds.xform(tr, q=True, ws=True, matrix=True)).inverse()
+        v_loc = om2.MVector(*vec_w) * m_inv
+        ln = v_loc.length()
+        if ln < 1e-5:
+            return (0.0, 1.0, 0.0)
+        v_loc.normalize()
+        return (float(v_loc.x), float(v_loc.y), float(v_loc.z))
+
+    all_desc = cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or []
+
+    # 1. Rigid accessories -> single-layer cyan-blue diamond
+    for acc_grp in [n for n in all_desc if _strip_ns(n).endswith("_AccessoryCtrls_GRP")]:
+        for tr in cmds.listRelatives(acc_grp, allDescendents=True, type="transform", fullPath=True) or []:
+            shps = [
+                s for s in (cmds.listRelatives(tr, shapes=True, type="nurbsCurve", fullPath=True) or [])
+                if not (cmds.attributeQuery("intermediateObject", node=s, exists=True) and cmds.getAttr(f"{s}.intermediateObject"))
+            ]
+            if not shps:
+                continue
+            raw_r, offset = _shape_bbox_metrics(tr)
+            rad = max(2.0 * hs, min(8.5 * hs, raw_r))
+            tmp = _make_flat_diamond(f"{_strip_ns(tr)}_tmpDia", rad, COL_ACC_DIAMOND, plane="xy", line_width=1.8)
+            if abs(offset[0]) > 1e-4 or abs(offset[1]) > 1e-4 or abs(offset[2]) > 1e-4:
+                cmds.move(offset[0], offset[1], offset[2], f"{tmp}.cv[*]", r=True)
+            if _replace_ctrl_curve_shape(tr, tmp, COL_ACC_DIAMOND, line_width=1.8):
+                stats["acc_diamond"] += 1
+
+    # 2. Secondary FK (hair=purple, skirt/ribbon/tail/cloth=emerald green) -> directional single-layer triangle
+    hair_kw = ("hair", "kami", "bang", "twintail", "ponytail", "ahoge")
+    skip_sec_kw = ("_fk_bust_grp|", "_fk_butt_grp|", "ctrl_bust", "ctrl_butt")
+    for sec_grp in [n for n in all_desc if _strip_ns(n).endswith("_SecondaryFK_GRP")]:
+        for tr in cmds.listRelatives(sec_grp, allDescendents=True, type="transform", fullPath=True) or []:
+            full_low = tr.lower()
+            short_low = _strip_ns(tr).lower()
+            if any(k in full_low or k in short_low for k in skip_sec_kw):
+                continue
+            shps = [
+                s for s in (cmds.listRelatives(tr, shapes=True, type="nurbsCurve", fullPath=True) or [])
+                if not (cmds.attributeQuery("intermediateObject", node=s, exists=True) and cmds.getAttr(f"{s}.intermediateObject"))
+            ]
+            if not shps:
+                continue
+            is_hair = ("_fk_hair_grp|" in full_low) or any(k in short_low for k in hair_kw)
+            col = COL_HAIR_TRI if is_hair else COL_CLOTH_TRI
+            raw_r, offset = _shape_bbox_metrics(tr)
+            rad = max(1.2 * hs, min(6.0 * hs, raw_r))
+            apex_dir = _find_driven_joint_dir_local(tr)
+            tmp = _make_triangle(
+                f"{_strip_ns(tr)}_tmpTri",
+                rad,
+                apex_dir=apex_dir,
+                normal_hint=(0.0, 0.0, 1.0),
+                color=col,
+                offset=offset,
+                line_width=1.8,
+            )
+            if _replace_ctrl_curve_shape(tr, tmp, col, line_width=1.8):
+                stats["hair_tri" if is_hair else "cloth_tri"] += 1
+
+    return stats
+
+
+def _build_spine_ik_rig(
+    prefix: str,
+    j_hips: str,
+    j_sp1: str,
+    j_sp2: Optional[str],
+    j_sp3: str,
+    rootx_ctrl: str,
+    fk_spine_grp: str,
+    fk_sp1: str,
+    fk_sp2: Optional[str],
+    fk_chest: str,
+    r_sp1: float,
+    r_sp2: float,
+    r_chest: float,
+    main_ctrl: str,
+    body_ctrls_grp: str,
+    mech_grp: str,
+    hip_swinger: Optional[str],
+    clothed_pts: List[Tuple[float, float, float]],
+    hs: float,
+) -> Tuple[str, str]:
+    """Build dual IK/FK spline spine with chest-hip separation, Advanced Twist, and zero-pop sockets.
+
+    Uses separate orientConstraint + pointConstraint on cf_j_spine01/02/03 so ctrl_master.wire_breathing_rig
+    remains 100% compatible with cf_j_spine03's orientConstraint.offsetX.
+
+    Returns:
+        (hips_drv_grp, chest_drv_grp, hip_swinger_updated) full DAG paths.
+    """
+    _ensure_twist_plugins()
+    p0 = _wpos(j_sp1)
+    p2 = _wpos(j_sp3)
+    p_mid = _wpos(j_sp2) if j_sp2 else (
+        0.5 * (p0[0] + p2[0]),
+        0.5 * (p0[1] + p2[1]),
+        0.5 * (p0[2] + p2[2]),
+    )
+
+    # 1. Spine FK/IK switch control (default 0 = FK for zero-loss game Pose/Anim import)
+    waist_band_xs = [abs(p[0]) for p in clothed_pts if abs(p[1] - p_mid[1]) < 10.0 * hs and abs(p[0]) < 60.0 * hs]
+    waist_band_xs.sort()
+    waist_outer_x = waist_band_xs[int(0.95 * (len(waist_band_xs) - 1))] if waist_band_xs else 18.0 * hs
+    sw_pos = (max(24.0 * hs, waist_outer_x + 7.5 * hs), p_mid[1], p0[2])
+    sw_sp_crv = _make_flat_diamond(sanitize_maya_name(f"{prefix}_FKIKSpine_M"), 3.6 * hs, COL_SWITCH, plane="xy", line_width=2.0)
+    sw_sp_off, sw_sp_ctrl, _ = _wrap_ctrl(sw_sp_crv, sw_pos, (0.0, 0.0, 0.0), parent=rootx_ctrl)
+    _lock_hide(sw_sp_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
+    _lock_hide(sw_sp_off, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
+    cmds.addAttr(sw_sp_ctrl, longName="IKFKBlend", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+
+    rev_sp = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_spineIKFKRev_M"))
+    cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{rev_sp}.inputX", force=True)
+    cmds.connectAttr(f"{rev_sp}.outputX", f"{fk_spine_grp}.visibility", force=True)
+
+    # 2. IK Spine controls (siblings under IKSpine_M_GRP for independent chest-hip separation)
+    ik_spine_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKSpine_M_GRP"), parent=rootx_ctrl), long=True)[0]
+    cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{ik_spine_grp}.visibility", force=True)
+
+    ik_hip_crv = _make_square(sanitize_maya_name(f"{prefix}_IKSpineHip_M"), r_sp1 * 1.06, (0.0, 1.0, 0.0), COL_CENTER, line_width=2.0)
+    _, ik_sp_hip, _ = _wrap_ctrl(ik_hip_crv, p0, (0.0, 0.0, 0.0), parent=ik_spine_grp)
+    _lock_hide(ik_sp_hip, ("sx", "sy", "sz", "v"))
+
+    ik_ch_crv = _make_square(sanitize_maya_name(f"{prefix}_IKSpineChest_M"), r_chest * 1.06, (0.0, 1.0, 0.0), COL_CENTER, line_width=2.0)
+    _, ik_sp_chest, _ = _wrap_ctrl(ik_ch_crv, p2, (0.0, 0.0, 0.0), parent=ik_spine_grp)
+    _lock_hide(ik_sp_chest, ("sx", "sy", "sz", "v"))
+
+    ik_mid_crv = _make_square(sanitize_maya_name(f"{prefix}_IKSpineMid_M"), r_sp2 * 0.96, (0.0, 1.0, 0.0), COL_SWITCH, line_width=1.8)
+    ik_mid_off, ik_sp_mid, _ = _wrap_ctrl(ik_mid_crv, p_mid, (0.0, 0.0, 0.0), parent=ik_spine_grp)
+    _lock_hide(ik_sp_mid, ("sx", "sy", "sz", "v"))
+
+    cmds.pointConstraint(ik_sp_hip, ik_sp_chest, ik_mid_off, name=sanitize_maya_name(f"{prefix}_ikSpMidPtC"), maintainOffset=True)
+    oc_mid = cmds.orientConstraint(ik_sp_hip, ik_sp_chest, ik_mid_off, name=sanitize_maya_name(f"{prefix}_ikSpMidOrC"), maintainOffset=True)[0]
+    cmds.setAttr(f"{oc_mid}.interpType", 2)
+
+    # 3. Degree-2 3-CV spline curve (C(0.5) == p_mid exactly) driven by worldMatrix -> controlPoints
+    p1_ctrl = (
+        2.0 * p_mid[0] - 0.5 * (p0[0] + p2[0]),
+        2.0 * p_mid[1] - 0.5 * (p0[1] + p2[1]),
+        2.0 * p_mid[2] - 0.5 * (p0[2] + p2[2]),
+    )
+    spline_crv = cmds.curve(
+        degree=2,
+        point=[p0, p1_ctrl, p2],
+        knot=[0, 0, 1, 1],
+        name=sanitize_maya_name(f"{prefix}_ikSpine_CRV"),
+    )
+    spline_crv = cmds.ls(cmds.parent(spline_crv, mech_grp)[0], long=True)[0]
+    cmds.setAttr(f"{spline_crv}.inheritsTransform", 0)
+    cmds.setAttr(f"{spline_crv}.visibility", 0)
+    spline_shp = cmds.listRelatives(spline_crv, shapes=True, type="nurbsCurve", fullPath=True)[0]
+    if cmds.attributeQuery("alwaysDrawOnTop", node=spline_shp, exists=True):
+        cmds.setAttr(f"{spline_shp}.alwaysDrawOnTop", 0)
+
+    cv_locs: List[str] = []
+    for idx_cv, (par_ctrl, cv_pos, cv_tag) in enumerate((
+        (ik_sp_hip, p0, "cv0"),
+        (ik_sp_mid, p1_ctrl, "cv1"),
+        (ik_sp_chest, p2, "cv2"),
+    )):
+        loc = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ikSpine_{cv_tag}_LOC"), parent=par_ctrl), long=True)[0]
+        cmds.xform(loc, ws=True, translation=cv_pos)
+        cmds.setAttr(f"{loc}.visibility", 0)
+        dm = cmds.createNode("decomposeMatrix", name=sanitize_maya_name(f"{prefix}_ikSpine_{cv_tag}_DM"))
+        cmds.connectAttr(f"{loc}.worldMatrix[0]", f"{dm}.inputMatrix", force=True)
+        cmds.connectAttr(f"{dm}.outputTranslate", f"{spline_shp}.controlPoints[{idx_cv}]", force=True)
+        cv_locs.append(loc)
+
+    # 4. Helper IK spine chain inside RigMech_GRP oriented on Koikatsu +Y forward / +Z up axes
+    ik_sp_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKSpineChain_M_GRP"), parent=mech_grp), long=True)[0]
+    cmds.xform(ik_sp_chain_grp, ws=True, translation=p0)
+    cmds.setAttr(f"{ik_sp_chain_grp}.visibility", 0)
+    cmds.pointConstraint(cv_locs[0], ik_sp_chain_grp, name=sanitize_maya_name(f"{prefix}_ikSpChainPtC"), maintainOffset=False)
+
+    cmds.select(ik_sp_chain_grp, replace=True)
+    ik_sp1 = cmds.ls(cmds.joint(name=sanitize_maya_name(f"{prefix}_ikSpine1_M"), position=p0), long=True)[0]
+    ik_sp2 = cmds.ls(cmds.joint(name=sanitize_maya_name(f"{prefix}_ikSpine2_M"), position=p_mid), long=True)[0]
+    ik_sp3 = cmds.ls(cmds.joint(name=sanitize_maya_name(f"{prefix}_ikSpine3_M"), position=p2), long=True)[0]
+    cmds.joint(ik_sp1, e=True, orientJoint="yzx", secondaryAxisOrient="zup", children=True, zso=True)
+    cmds.setAttr(f"{ik_sp3}.jointOrient", 0.0, 0.0, 0.0, type="double3")
+
+    rest_ty2 = float(cmds.getAttr(f"{ik_sp2}.translateY"))
+    rest_ty3 = float(cmds.getAttr(f"{ik_sp3}.translateY"))
+
+    ikh_sp = cmds.ikHandle(
+        name=sanitize_maya_name(f"{prefix}_ikSpineH_M"),
+        startJoint=ik_sp1,
+        endEffector=ik_sp3,
+        curve=spline_crv,
+        solver="ikSplineSolver",
+        createCurve=False,
+        parentCurve=False,
+        rootOnCurve=True,
+    )[0]
+    ikh_sp = cmds.ls(cmds.parent(ikh_sp, mech_grp)[0], long=True)[0]
+    cmds.setAttr(f"{ikh_sp}.visibility", 0)
+
+    # Advanced Twist (Maya 2027 verified: dWorldUpType=4 Object Rotation Up Start/End, dForwardAxis=2 +Y, dWorldUpAxis=6 +X)
+    # Use lateral +X (not forward +Z) as up axis so sagittal forward/back bends (e.g. rx=85°) never hit +Y/+Z collinear flip!
+    start_up_loc = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ikSpine_startUp_LOC"), parent=ik_sp_hip), long=True)[0]
+    cmds.xform(start_up_loc, ws=True, translation=p0, rotation=(0.0, 0.0, 0.0))
+    cmds.setAttr(f"{start_up_loc}.visibility", 0)
+    end_up_loc = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ikSpine_endUp_LOC"), parent=ik_sp_chest), long=True)[0]
+    cmds.xform(end_up_loc, ws=True, translation=p2, rotation=(0.0, 0.0, 0.0))
+    cmds.setAttr(f"{end_up_loc}.visibility", 0)
+
+    cmds.setAttr(f"{ikh_sp}.dTwistControlEnable", 1)
+    cmds.setAttr(f"{ikh_sp}.dWorldUpType", 4)
+    cmds.setAttr(f"{ikh_sp}.dForwardAxis", 2)
+    cmds.setAttr(f"{ikh_sp}.dWorldUpAxis", 6)
+    cmds.setAttr(f"{ikh_sp}.dWorldUpVector", 1.0, 0.0, 0.0, type="double3")
+    cmds.setAttr(f"{ikh_sp}.dWorldUpVectorEnd", 1.0, 0.0, 0.0, type="double3")
+    cmds.connectAttr(f"{start_up_loc}.worldMatrix[0]", f"{ikh_sp}.dWorldUpMatrix", force=True)
+    cmds.connectAttr(f"{end_up_loc}.worldMatrix[0]", f"{ikh_sp}.dWorldUpMatrixEnd", force=True)
+
+    # Pure-DG Main.scale-safe arc-length stretch
+    cinfo = cmds.createNode("curveInfo", name=sanitize_maya_name(f"{prefix}_ikSpine_CI"))
+    cmds.connectAttr(f"{spline_shp}.worldSpace[0]", f"{cinfo}.inputCurve", force=True)
+    rest_arc = max(float(cmds.getAttr(f"{cinfo}.arcLength")), 1e-3)
+    md_base = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_ikSpStretchBase_MD"))
+    cmds.setAttr(f"{md_base}.operation", 1)
+    cmds.connectAttr(f"{main_ctrl}.scaleY", f"{md_base}.input1X", force=True)
+    cmds.setAttr(f"{md_base}.input2X", rest_arc)
+
+    md_ratio = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_ikSpStretchRatio_MD"))
+    cmds.setAttr(f"{md_ratio}.operation", 2)
+    cmds.connectAttr(f"{cinfo}.arcLength", f"{md_ratio}.input1X", force=True)
+    cmds.connectAttr(f"{md_base}.outputX", f"{md_ratio}.input2X", force=True)
+
+    clp_str = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_ikSpStretch_CLP"))
+    cmds.setAttr(f"{clp_str}.minR", 0.5)
+    cmds.setAttr(f"{clp_str}.maxR", 2.0)
+    cmds.connectAttr(f"{md_ratio}.outputX", f"{clp_str}.inputR", force=True)
+
+    md_ty = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_ikSpStretchTY_MD"))
+    cmds.connectAttr(f"{clp_str}.outputR", f"{md_ty}.input1X", force=True)
+    cmds.setAttr(f"{md_ty}.input2X", rest_ty2)
+    cmds.connectAttr(f"{clp_str}.outputR", f"{md_ty}.input1Y", force=True)
+    cmds.setAttr(f"{md_ty}.input2Y", rest_ty3)
+    cmds.connectAttr(f"{md_ty}.outputX", f"{ik_sp2}.translateY", force=True)
+    cmds.connectAttr(f"{md_ty}.outputY", f"{ik_sp3}.translateY", force=True)
+
+    # 5. Zero-pop matched sockets (created AFTER ikSplineSolver is active so rest poses are exact)
+    def _mk_socket(name: str, parent: str, match_node: str) -> str:
+        s = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(name), parent=parent), long=True)[0]
+        cmds.xform(s, ws=True, translation=_wpos(match_node), rotation=_wrot(match_node))
+        return s
+
+    fk_hips_drv = _mk_socket(f"{prefix}_FKHips_Drv", rootx_ctrl, j_hips)
+    ik_hips_drv = _mk_socket(f"{prefix}_IKHips_Drv", ik_sp_hip, j_hips)
+    ik_sp1_drv = _mk_socket(f"{prefix}_ikSpine1_Drv", ik_sp1, j_sp1)
+    ik_sp2_drv = _mk_socket(f"{prefix}_ikSpine2_Drv", ik_sp2, j_sp2) if j_sp2 else None
+    ik_sp3_drv = _mk_socket(f"{prefix}_ikSpine3_Drv", ik_sp_chest, j_sp3)
+    ik_hips_ref = _mk_socket(f"{prefix}_IKHipsRef_M", ik_sp_hip, rootx_ctrl)
+    ik_chest_ref = _mk_socket(f"{prefix}_IKChestRef_M", ik_sp_chest, fk_chest)
+
+    # 6. Driver groups under BodyCtrls_GRP so HipSwinger, Neck, and Arms follow FK & IK seamlessly
+    hips_drv_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_HipsDrv_GRP"), parent=body_ctrls_grp), long=True)[0]
+    cmds.xform(hips_drv_grp, ws=True, translation=_wpos(rootx_ctrl), rotation=_wrot(rootx_ctrl))
+    pc_hd = cmds.parentConstraint(rootx_ctrl, ik_hips_ref, hips_drv_grp, name=sanitize_maya_name(f"{prefix}_hipsDrvPC"), maintainOffset=False)[0]
+    cmds.setAttr(f"{pc_hd}.interpType", 2)
+    whd = cmds.parentConstraint(pc_hd, q=True, weightAliasList=True)
+    cmds.connectAttr(f"{rev_sp}.outputX", f"{pc_hd}.{whd[0]}", force=True)
+    cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{pc_hd}.{whd[1]}", force=True)
+    if hip_swinger and cmds.objExists(hip_swinger):
+        sw_par = cmds.listRelatives(hip_swinger, parent=True, fullPath=True) or []
+        if sw_par and cmds.objExists(sw_par[0]):
+            new_sw_par = cmds.ls(cmds.parent(sw_par[0], hips_drv_grp)[0], long=True)[0]
+            sw_kids = cmds.listRelatives(new_sw_par, children=True, type="transform", fullPath=True) or []
+            if sw_kids:
+                hip_swinger = sw_kids[0]
+
+    chest_drv_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ChestDrv_GRP"), parent=body_ctrls_grp), long=True)[0]
+    cmds.xform(chest_drv_grp, ws=True, translation=_wpos(fk_chest), rotation=_wrot(fk_chest))
+    pc_cd = cmds.parentConstraint(fk_chest, ik_chest_ref, chest_drv_grp, name=sanitize_maya_name(f"{prefix}_chestDrvPC"), maintainOffset=False)[0]
+    cmds.setAttr(f"{pc_cd}.interpType", 2)
+    wcd = cmds.parentConstraint(pc_cd, q=True, weightAliasList=True)
+    cmds.connectAttr(f"{rev_sp}.outputX", f"{pc_cd}.{wcd[0]}", force=True)
+    cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{pc_cd}.{wcd[1]}", force=True)
+
+    # 7. Deform bone constraints: parentConstraint on hips, SEPARATE orientConstraint + pointConstraint on spine01/02/03
+    pc_h = cmds.parentConstraint(fk_hips_drv, ik_hips_drv, j_hips, name=sanitize_maya_name(f"{prefix}_hipsBlendPC"), maintainOffset=False)[0]
+    cmds.setAttr(f"{pc_h}.interpType", 2)
+    wh = cmds.parentConstraint(pc_h, q=True, weightAliasList=True)
+    cmds.connectAttr(f"{rev_sp}.outputX", f"{pc_h}.{wh[0]}", force=True)
+    cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{pc_h}.{wh[1]}", force=True)
+
+    def _blend_orient_point(fk_src: str, ik_src: str, jnt: str, tag: str) -> None:
+        oc = cmds.orientConstraint(fk_src, ik_src, jnt, name=sanitize_maya_name(f"{prefix}_{tag}_blendOC"), maintainOffset=False)[0]
+        cmds.setAttr(f"{oc}.interpType", 2)
+        wo = cmds.orientConstraint(oc, q=True, weightAliasList=True)
+        cmds.connectAttr(f"{rev_sp}.outputX", f"{oc}.{wo[0]}", force=True)
+        cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{oc}.{wo[1]}", force=True)
+
+        ptc = cmds.pointConstraint(fk_src, ik_src, jnt, name=sanitize_maya_name(f"{prefix}_{tag}_blendPtC"), maintainOffset=False)[0]
+        wp = cmds.pointConstraint(ptc, q=True, weightAliasList=True)
+        cmds.connectAttr(f"{rev_sp}.outputX", f"{ptc}.{wp[0]}", force=True)
+        cmds.connectAttr(f"{sw_sp_ctrl}.IKFKBlend", f"{ptc}.{wp[1]}", force=True)
+
+    _blend_orient_point(fk_sp1, ik_sp1_drv, j_sp1, "sp1")
+    if j_sp2 and fk_sp2 and ik_sp2_drv:
+        _blend_orient_point(fk_sp2, ik_sp2_drv, j_sp2, "sp2")
+    _blend_orient_point(fk_chest, ik_sp3_drv, j_sp3, "sp3")
+
+    return hips_drv_grp, chest_drv_grp, hip_swinger
 
 
 def _make_arrow_circle(name: str, radius: float, color: int) -> str:
@@ -439,7 +976,6 @@ def build_adv_style_rig(
         _set_color(rootx_raw, COL_CENTER, line_width=2.0)
         _, rootx_ctrl, _ = _wrap_ctrl(rootx_raw, pelvis_pos, (0, 0, 0), parent=body_ctrls_grp)
         _lock_hide(rootx_ctrl, ("sx", "sy", "sz", "v"))
-        _constrain_parent(rootx_ctrl, j_hips)
 
         hip_swinger = None
         if j_waist02:
@@ -451,18 +987,70 @@ def build_adv_style_rig(
             _lock_hide(hip_swinger, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
             _constrain_orient(hip_swinger, j_waist02)
 
-        # Spine chain: Spine1 -> Spine2 -> Chest (Spine3) -> Neck -> Head (Head gets Global 0..10!)
-        spine_specs = [
+        # Spine FK chain (Spine1/2/Chest use clean single-layer squares; Neck/Head remain circles)
+        use_spine_ik = bool(j_hips and j_sp1 and j_sp3)
+        fk_spine_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKSpine_M_GRP"), parent=rootx_ctrl), long=True)[0]
+        body_spine_specs = [
             (j_sp1, "FKSpine1_M", "torso_spine1", 16.0 * hs, (0, 1, 0), 3.0 * hs, 22.0 * hs),
             (j_sp2, "FKSpine2_M", "torso_spine2", 15.5 * hs, (0, 1, 0), 3.0 * hs, 21.5 * hs),
             (j_sp3, "FKChest_M",  "torso_chest",  18.0 * hs, (0, 1, 0), 3.5 * hs, 24.5 * hs),
-            (j_neck, "FKNeck_M",  "torso_neck",    8.0 * hs, (0, 1, 0), 2.2 * hs, 11.5 * hs),
-            (j_head, "FKHead_M",  "torso_head",   14.5 * hs, (0, 1, 0), 3.0 * hs, 19.0 * hs),
         ]
-        prev_parent = rootx_ctrl
-        ctrl_chest = rootx_ctrl
-        ctrl_head = rootx_ctrl
-        for jnt, label, clamp_cat, min_rad, nrm, margin, max_r in spine_specs:
+        prev_sp_parent = fk_spine_grp
+        fk_sp_ctrls: Dict[str, str] = {}
+        fk_sp_rads: Dict[str, float] = {}
+        for jnt, label, clamp_cat, min_rad, nrm, margin, max_r in body_spine_specs:
+            if not jnt:
+                continue
+            jp = _wpos(jnt)
+            rad = clamp_ctrl_radius(clamp_cat, _local_torso_radius(clothed_pts, jp[1], min_rad, margin=margin, max_r=max_r), hs)
+            crv = _make_square(sanitize_maya_name(f"{prefix}_{label}"), rad, nrm, COL_CENTER, line_width=2.0)
+            _, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_sp_parent)
+            _lock_hide(ctrl, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
+            fk_sp_ctrls[label] = ctrl
+            fk_sp_rads[label] = rad
+            prev_sp_parent = ctrl
+
+        fk_sp1_ctrl = fk_sp_ctrls.get("FKSpine1_M")
+        fk_sp2_ctrl = fk_sp_ctrls.get("FKSpine2_M")
+        fk_chest_ctrl = fk_sp_ctrls.get("FKChest_M") or prev_sp_parent
+
+        if use_spine_ik and fk_sp1_ctrl and fk_chest_ctrl != fk_spine_grp:
+            _, ctrl_chest, hip_swinger = _build_spine_ik_rig(
+                prefix=prefix,
+                j_hips=j_hips,
+                j_sp1=j_sp1,
+                j_sp2=j_sp2,
+                j_sp3=j_sp3,
+                rootx_ctrl=rootx_ctrl,
+                fk_spine_grp=fk_spine_grp,
+                fk_sp1=fk_sp1_ctrl,
+                fk_sp2=fk_sp2_ctrl,
+                fk_chest=fk_chest_ctrl,
+                r_sp1=fk_sp_rads.get("FKSpine1_M", 16.0 * hs),
+                r_sp2=fk_sp_rads.get("FKSpine2_M", 15.5 * hs),
+                r_chest=fk_sp_rads.get("FKChest_M", 18.0 * hs),
+                main_ctrl=main_ctrl,
+                body_ctrls_grp=body_ctrls_grp,
+                mech_grp=mech_grp,
+                hip_swinger=hip_swinger,
+                clothed_pts=clothed_pts,
+                hs=hs,
+            )
+        else:
+            _constrain_parent(rootx_ctrl, j_hips)
+            for jnt, label in ((j_sp1, "FKSpine1_M"), (j_sp2, "FKSpine2_M"), (j_sp3, "FKChest_M")):
+                c_fb = fk_sp_ctrls.get(label)
+                if jnt and c_fb:
+                    _constrain_orient(c_fb, jnt)
+            ctrl_chest = fk_chest_ctrl
+
+        # Neck -> Head (Head gets Global 0..10!; parented under ChestDrv_GRP so it tracks both FK & IK spine)
+        prev_nh_parent = ctrl_chest
+        ctrl_head = ctrl_chest
+        for jnt, label, clamp_cat, min_rad, nrm, margin, max_r in (
+            (j_neck, "FKNeck_M", "torso_neck",  8.0 * hs, (0, 1, 0), 2.2 * hs, 11.5 * hs),
+            (j_head, "FKHead_M", "torso_head", 14.5 * hs, (0, 1, 0), 3.0 * hs, 19.0 * hs),
+        ):
             if not jnt:
                 continue
             jp = _wpos(jnt)
@@ -474,15 +1062,13 @@ def build_adv_style_rig(
             _set_color(crv, COL_CENTER, line_width=2.0)
             if label == "FKHead_M":
                 cmds.move(0.0, 10.0, 0.0, f"{crv}.cv[*]", r=True)
-            off, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_parent)
+            off, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_nh_parent)
             _lock_hide(ctrl, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
             if label == "FKHead_M":
-                ctrl = _add_global_space_switch(prefix, "head", ctrl, off, prev_parent, main_inner_ctrl)
+                ctrl = _add_global_space_switch(prefix, "head", ctrl, off, prev_nh_parent, main_inner_ctrl)
             _constrain_orient(ctrl, jnt)
-            prev_parent = ctrl
-            if label == "FKChest_M":
-                ctrl_chest = ctrl
-            elif label == "FKHead_M":
+            prev_nh_parent = ctrl
+            if label == "FKHead_M":
                 ctrl_head = ctrl
 
         # 3. Arms (Dual IK/FK + Scapula + AutoClavicle + Global on Upper Arm + Pole Vector + Fingers)
@@ -495,7 +1081,7 @@ def build_adv_style_rig(
         foot_floor_y = float(metrics.get("foot_floor_y", 0.0))
         leg_parent = hip_swinger if hip_swinger else rootx_ctrl
         for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
-            _build_leg_rig(prefix, side, col, sign_x, bone_name_to_node, leg_parent, main_ctrl, body_ctrls_grp, mech_grp, geo_pts, foot_floor_y=foot_floor_y, hs=hs, space_ref=heel_lift_grp)
+            _build_leg_rig(prefix, side, col, sign_x, bone_name_to_node, leg_parent, main_ctrl, body_ctrls_grp, mech_grp, geo_pts, foot_floor_y=foot_floor_y, hs=hs, space_ref=heel_lift_grp, clothed_pts=clothed_pts)
 
         # 5. Eye Aim Look-At Controller (independent under Main_Inner + follows Head -> toggleable separately via Shixian_Kongzhiqi!)
         _build_eye_aim_rig(prefix, bone_name_to_node, ctrl_head, main_inner_ctrl, geo_group=geo_group)
@@ -539,6 +1125,7 @@ def build_adv_style_rig(
 
         _tr_t4 = _time.perf_counter()
         normalize_secondary_fk_ctrl_radii(root_group, hs)
+        _restyle_minimal_scene_controllers(root_group, hs)
         if out_timings is not None:
             out_timings["ctrl_sizing"] = round(_time.perf_counter() - _tr_t4, 3)
 
@@ -882,7 +1469,7 @@ def _build_leg_rig(
     color: int,
     sign_x: float,
     bmap: Dict[str, str],
-    rootx_ctrl: str,
+    hip_parent_ctrl: str,
     main_ctrl: str,
     body_ctrls_grp: str,
     mech_grp: str,
@@ -890,6 +1477,7 @@ def _build_leg_rig(
     foot_floor_y: float = 0.0,
     hs: float = 1.0,
     space_ref: Optional[str] = None,
+    clothed_pts: Optional[List[Tuple[float, float, float]]] = None,
 ) -> None:
     j_hip = _find_bone(bmap, f"cf_j_thigh00_{side}", f"cm_j_thigh00_{side}")
     j_knee = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
@@ -898,21 +1486,32 @@ def _build_leg_rig(
     if not (j_hip and j_knee and j_ankle):
         return
 
-    # Switch Control (default 1 = IK for legs; cleanly outside hips/skirt + draw on top!)
+    # Switch Control (default 1 = IK for legs; pushed outward beyond puffy skirt/dress + channels locked!)
     p_hip = _wpos(j_hip)
     p_knee = _wpos(j_knee)
     p_ankle = _wpos(j_ankle)
-    sw_crv = _make_diamond(sanitize_maya_name(f"{prefix}_FKIKLeg_{side}"), 3.5, COL_SWITCH)
-    _set_color(sw_crv, COL_SWITCH, line_width=2.0)
-    _, sw_ctrl, _ = _wrap_ctrl(sw_crv, (p_hip[0] + sign_x * 22.0, p_hip[1] - 4.0, p_hip[2]), (0, 0, 0), parent=rootx_ctrl)
+    pts_for_sw = clothed_pts if clothed_pts else geo_pts
+    band_xs = [
+        abs(p[0]) for p in pts_for_sw
+        if (p_hip[1] - 28.0 * hs) <= p[1] <= (p_hip[1] + 8.0 * hs)
+        and (p[0] * sign_x) > 0.0
+        and abs(p[0]) < 75.0 * hs
+    ]
+    band_xs.sort()
+    outer_x = band_xs[int(0.95 * (len(band_xs) - 1))] if band_xs else 0.0
+    sw_abs_x = max(abs(p_hip[0]) + 30.0 * hs, min(65.0 * hs, outer_x + 9.0 * hs))
+    sw_pos = (sign_x * sw_abs_x, p_hip[1] - 4.0 * hs, p_hip[2] + 4.0 * hs)
+    sw_crv = _make_flat_diamond(sanitize_maya_name(f"{prefix}_FKIKLeg_{side}"), 3.8 * hs, COL_SWITCH, plane="xy", line_width=2.0)
+    sw_off, sw_ctrl, _ = _wrap_ctrl(sw_crv, sw_pos, (0, 0, 0), parent=hip_parent_ctrl)
     _lock_hide(sw_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
+    _lock_hide(sw_off, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
     cmds.addAttr(sw_ctrl, longName="IKFKBlend", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
 
     rev = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_legIKFKRev_{side}"))
     cmds.connectAttr(f"{sw_ctrl}.IKFKBlend", f"{rev}.inputX", force=True)
 
-    # FK Leg Controls (sleek commercial radii + draw on top!)
-    fk_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKLeg_{side}_GRP"), parent=rootx_ctrl), long=True)[0]
+    # FK Leg Controls (sleek commercial radii + default alwaysDrawOnTop=False!)
+    fk_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKLeg_{side}_GRP"), parent=hip_parent_ctrl), long=True)[0]
     cmds.connectAttr(f"{rev}.outputX", f"{fk_grp}.visibility", force=True)
 
     from .rig_sizing import clamp_ctrl_radius
@@ -963,12 +1562,13 @@ def _build_leg_rig(
             else:
                 cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{fk_toe_heel_grp}.rotateX", force=True)
 
-    # IK Helper Joint Chain (tiny +0.35cm forward knee pre-bend; driven by rootx_ctrl so ZERO DG cycles!)
-    ik_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKLegChain_{side}_GRP"), parent=mech_grp), long=True)[0]
+    # IK Helper Joint Chain parented directly under HipSwinger_M (zero hip-swing/lying thigh-root drift!)
+    ik_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKLegChain_{side}_GRP"), parent=hip_parent_ctrl), long=True)[0]
     cmds.xform(ik_chain_grp, ws=True, translation=p_hip)
-    cmds.parentConstraint(rootx_ctrl, ik_chain_grp, maintainOffset=True)
+    cmds.setAttr(f"{ik_chain_grp}.visibility", 0)
+    _lock_hide(ik_chain_grp, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
 
-    p_knee_bend = (p_knee[0], p_knee[1], p_knee[2] + 0.35)
+    p_knee_bend = (p_knee[0], p_knee[1], p_knee[2] + 0.05)
     p_toes = _wpos(j_toes) if j_toes else (p_ankle[0], 2.0, p_ankle[2] + 9.0)
 
     cmds.select(ik_chain_grp, replace=True)
@@ -1869,8 +2469,16 @@ def _add_external_targets(prefix: str, rig_grp: Optional[str] = None, main_space
             or sanitize_maya_name(f"{prefix}_Main")
         )
     )
-    chest_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_FKChest_M")) or sanitize_maya_name(f"{prefix}_FKChest_M")
-    pelvis_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_RootX_M")) or sanitize_maya_name(f"{prefix}_RootX_M")
+    chest_c = (
+        ctrl_map.get(sanitize_maya_name(f"{prefix}_ChestDrv_GRP"))
+        or ctrl_map.get(sanitize_maya_name(f"{prefix}_FKChest_M"))
+        or sanitize_maya_name(f"{prefix}_FKChest_M")
+    )
+    pelvis_c = (
+        ctrl_map.get(sanitize_maya_name(f"{prefix}_HipsDrv_GRP"))
+        or ctrl_map.get(sanitize_maya_name(f"{prefix}_RootX_M"))
+        or sanitize_maya_name(f"{prefix}_RootX_M")
+    )
     head_c = ctrl_map.get(sanitize_maya_name(f"{prefix}_FKHead_M")) or sanitize_maya_name(f"{prefix}_FKHead_M")
     world_ref = rig_grp if (rig_grp and cmds.objExists(rig_grp)) else (main_c if cmds.objExists(main_c) else None)
 
@@ -2061,14 +2669,15 @@ def _find_char_ctrl(prefix: str, short_name: str) -> Optional[str]:
 
 
 def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optional[Dict[str, str]] = None) -> bool:
-    """Snap FK/IK limbs bidirectionally in place without frame pop, R-side flip, or multi-char leak."""
+    """Snap FK/IK limbs (and dual spline Spine_M) bidirectionally in place without frame pop, R-side flip, or multi-char leak."""
     import maya.api.OpenMaya as om2
     _, bare_prefix = _split_ns_prefix(prefix)
-    sw = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKIK{limb_side}"))
+    limb_key = "Spine_M" if limb_side in ("Spine", "Spine_M") else limb_side
+    sw = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKIK{limb_key}"))
     if not sw or not cmds.attributeQuery("IKFKBlend", node=sw, exists=True):
         return False
     cur = float(cmds.getAttr(f"{sw}.IKFKBlend"))
-    side = limb_side.split("_")[-1]
+    side = limb_key.split("_")[-1]
     main_c = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_Main"))
 
     def _world_dir_from_char(local_axis: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -2080,7 +2689,105 @@ def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optiona
                 return (float(v.x), float(v.y), float(v.z))
         return local_axis
 
-    if limb_side.startswith("Arm_"):
+    if limb_key == "Spine_M":
+        rootx = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_RootX_M"))
+        fk_sp1 = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKSpine1_M"))
+        fk_sp2 = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKSpine2_M"))
+        fk_ch = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKChest_M"))
+        ik_hip = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_IKSpineHip_M"))
+        ik_mid = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_IKSpineMid_M"))
+        ik_ch = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_IKSpineChest_M"))
+        j_hips = _find_char_joint(prefix, "cf_j_hips", bone_name_to_node) or _find_char_joint(prefix, "cm_j_hips", bone_name_to_node)
+        j_sp1 = _find_char_joint(prefix, "cf_j_spine01", bone_name_to_node) or _find_char_joint(prefix, "cm_j_spine01", bone_name_to_node)
+        j_sp2 = _find_char_joint(prefix, "cf_j_spine02", bone_name_to_node) or _find_char_joint(prefix, "cm_j_spine02", bone_name_to_node)
+        j_sp3 = _find_char_joint(prefix, "cf_j_spine03", bone_name_to_node) or _find_char_joint(prefix, "cm_j_spine03", bone_name_to_node)
+        if not (j_hips and j_sp1 and j_sp3):
+            return False
+
+        def _find_child_suffix(parent_node: Optional[str], suffix: str) -> Optional[str]:
+            if not parent_node or not cmds.objExists(parent_node):
+                return None
+            for ch in cmds.listRelatives(parent_node, children=True, type="transform", fullPath=True) or []:
+                if _strip_ns(ch).endswith(suffix):
+                    return ch
+            return None
+
+        if cur < 0.5 and ik_hip and ik_ch:
+            m_hips = list(cmds.xform(j_hips, q=True, ws=True, matrix=True))
+            m_sp1 = list(cmds.xform(j_sp1, q=True, ws=True, matrix=True))
+            m_sp2 = list(cmds.xform(j_sp2, q=True, ws=True, matrix=True)) if j_sp2 else None
+            m_sp3 = list(cmds.xform(j_sp3, q=True, ws=True, matrix=True))
+            p_sp2_tgt = _wpos(j_sp2) if j_sp2 else None
+
+            ik_hips_drv = _find_child_suffix(ik_hip, "_IKHips_Drv")
+            if ik_hips_drv:
+                m_off = om2.MMatrix(cmds.xform(ik_hip, q=True, ws=True, matrix=True)) * om2.MMatrix(cmds.xform(ik_hips_drv, q=True, ws=True, matrix=True)).inverse()
+                cmds.xform(ik_hip, ws=True, matrix=list(m_off * om2.MMatrix(m_hips)))
+            else:
+                cmds.xform(ik_hip, ws=True, translation=(m_sp1[12], m_sp1[13], m_sp1[14]))
+
+            ik_sp3_drv = _find_child_suffix(ik_ch, "_ikSpine3_Drv")
+            if ik_sp3_drv:
+                m_off = om2.MMatrix(cmds.xform(ik_ch, q=True, ws=True, matrix=True)) * om2.MMatrix(cmds.xform(ik_sp3_drv, q=True, ws=True, matrix=True)).inverse()
+                cmds.xform(ik_ch, ws=True, matrix=list(m_off * om2.MMatrix(m_sp3)))
+            else:
+                cmds.xform(ik_ch, ws=True, translation=(m_sp3[12], m_sp3[13], m_sp3[14]))
+
+            cv0_loc = _find_child_suffix(ik_hip, "_ikSpine_cv0_LOC")
+            cv1_loc = _find_child_suffix(ik_mid, "_ikSpine_cv1_LOC")
+            cv2_loc = _find_child_suffix(ik_ch, "_ikSpine_cv2_LOC")
+            if ik_mid and p_sp2_tgt is not None and cv0_loc and cv1_loc and cv2_loc:
+                cmds.setAttr(f"{ik_mid}.translate", 0.0, 0.0, 0.0, type="double3")
+                cmds.setAttr(f"{ik_mid}.rotate", 0.0, 0.0, 0.0, type="double3")
+                p_cv0 = _wpos(cv0_loc)
+                p_cv2 = _wpos(cv2_loc)
+                p1_tgt = (
+                    2.0 * p_sp2_tgt[0] - 0.5 * (p_cv0[0] + p_cv2[0]),
+                    2.0 * p_sp2_tgt[1] - 0.5 * (p_cv0[1] + p_cv2[1]),
+                    2.0 * p_sp2_tgt[2] - 0.5 * (p_cv0[2] + p_cv2[2]),
+                )
+                p_cv1_now = _wpos(cv1_loc)
+                p_mid_now = _wpos(ik_mid)
+                cmds.xform(ik_mid, ws=True, translation=(
+                    p_mid_now[0] + (p1_tgt[0] - p_cv1_now[0]),
+                    p_mid_now[1] + (p1_tgt[1] - p_cv1_now[1]),
+                    p_mid_now[2] + (p1_tgt[2] - p_cv1_now[2]),
+                ))
+
+            cmds.setAttr(f"{sw}.IKFKBlend", 1.0)
+            if ik_mid and j_sp2 and p_sp2_tgt is not None and m_sp2 is not None:
+                for _ in range(2):
+                    p_now = _wpos(j_sp2)
+                    p_mid_now = _wpos(ik_mid)
+                    err = (p_sp2_tgt[0] - p_now[0], p_sp2_tgt[1] - p_now[1], p_sp2_tgt[2] - p_now[2])
+                    if math.sqrt(err[0] * err[0] + err[1] * err[1] + err[2] * err[2]) < 1e-4:
+                        break
+                    cmds.xform(ik_mid, ws=True, translation=(
+                        p_mid_now[0] + 2.0 * err[0],
+                        p_mid_now[1] + 2.0 * err[1],
+                        p_mid_now[2] + 2.0 * err[2],
+                    ))
+            return True
+        elif cur >= 0.5 and rootx and fk_sp1 and fk_ch:
+            m_hips = list(cmds.xform(j_hips, q=True, ws=True, matrix=True))
+            snap_pairs = [(fk_sp1, j_sp1, list(cmds.xform(j_sp1, q=True, ws=True, matrix=True)))]
+            if fk_sp2 and j_sp2:
+                snap_pairs.append((fk_sp2, j_sp2, list(cmds.xform(j_sp2, q=True, ws=True, matrix=True))))
+            snap_pairs.append((fk_ch, j_sp3, list(cmds.xform(j_sp3, q=True, ws=True, matrix=True))))
+
+            fk_hips_drv = _find_child_suffix(rootx, "_FKHips_Drv")
+            if fk_hips_drv:
+                m_off = om2.MMatrix(cmds.xform(rootx, q=True, ws=True, matrix=True)) * om2.MMatrix(cmds.xform(fk_hips_drv, q=True, ws=True, matrix=True)).inverse()
+                cmds.xform(rootx, ws=True, matrix=list(m_off * om2.MMatrix(m_hips)))
+            for fk_c, jn, m_j in snap_pairs:
+                _match_fk_ctrl_to_joint(fk_c, jn, "M", snap_mat=m_j)
+            cmds.setAttr(f"{sw}.IKFKBlend", 0.0)
+            for fk_c, jn, m_j in snap_pairs:
+                _match_fk_ctrl_to_joint(fk_c, jn, "M", snap_mat=m_j)
+            return True
+        return False
+
+    if limb_key.startswith("Arm_"):
         fk_s = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKShoulder_{side}"))
         fk_e = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKElbow_{side}"))
         fk_w = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKWrist_{side}"))
@@ -2144,7 +2851,7 @@ def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optiona
                 for fk_c, jn, m_j in snap_mats:
                     _match_fk_ctrl_to_joint(fk_c, jn, side, snap_mat=m_j)
             return True
-    elif limb_side.startswith("Leg_"):
+    elif limb_key.startswith("Leg_"):
         fk_h = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKHip_{side}"))
         fk_k = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKKnee_{side}"))
         fk_a = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKAnkle_{side}"))
