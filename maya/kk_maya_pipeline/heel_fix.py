@@ -423,13 +423,13 @@ def read_root_heel_state(prefix: str) -> dict:
 
 
 def _zero_per_foot_heel_offsets(prefix: str) -> List[str]:
-    """Zero IKLeg_L/R.HeelPitchOffset and ToeCounterOffset (supports Referenced namespaces)."""
+    """Zero IKLeg_L/R heel attributes (HeelPitch/HeelHeightOffset/HeelPitchOffset/ToeCounterOffset)."""
     zeroed: List[str] = []
     for sd in ("L", "R"):
         ik_leg = _find_node(prefix, f"IKLeg_{sd}")
         if not ik_leg or not cmds.objExists(ik_leg):
             continue
-        for attr in ("HeelPitchOffset", "ToeCounterOffset"):
+        for attr in ("HeelPitch", "HeelHeightOffset", "HeelPitchOffset", "ToeCounterOffset"):
             if cmds.attributeQuery(attr, node=ik_leg, exists=True) and not cmds.getAttr(f"{ik_leg}.{attr}", lock=True):
                 cmds.setAttr(f"{ik_leg}.{attr}", 0.0)
                 zeroed.append(f"{ik_leg}.{attr}")

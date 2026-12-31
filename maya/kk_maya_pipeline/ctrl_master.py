@@ -38,6 +38,35 @@ def _connect_shapes_vis_safe(src_plug: str, transform_nodes: List[str]) -> int:
     return count
 
 
+def _wire_controller_xray_toggle(ctrl: str, roots_to_scan: List[Optional[str]]) -> int:
+    """Disable alwaysDrawOnTop by default on every nurbsCurve shape and wire to Kongzhiqi_Toushi."""
+    src_plug = f"{ctrl}.Kongzhiqi_Toushi"
+    seen: set = set()
+    wired = 0
+    for node in roots_to_scan:
+        if not node or not cmds.objExists(node):
+            continue
+        shapes = list(cmds.listRelatives(node, shapes=True, type="nurbsCurve", fullPath=True) or [])
+        shapes.extend(cmds.listRelatives(node, allDescendents=True, type="nurbsCurve", fullPath=True) or [])
+        for shp in shapes:
+            if shp in seen:
+                continue
+            seen.add(shp)
+            try:
+                if cmds.attributeQuery("intermediateObject", node=shp, exists=True) and cmds.getAttr(f"{shp}.intermediateObject"):
+                    continue
+                if not cmds.attributeQuery("alwaysDrawOnTop", node=shp, exists=True):
+                    continue
+                if cmds.getAttr(f"{shp}.alwaysDrawOnTop", lock=True):
+                    continue
+                cmds.setAttr(f"{shp}.alwaysDrawOnTop", False)
+                cmds.connectAttr(src_plug, f"{shp}.alwaysDrawOnTop", force=True)
+                wired += 1
+            except Exception:
+                pass
+    return wired
+
+
 def build_overhead_master_controller(
     prefix: str,
     root_group: str,
@@ -109,7 +138,7 @@ def build_overhead_master_controller(
     cmds.parent(star_shp, outer_ring, shape=True, relative=True)
     cmds.delete(star_crv)
 
-    _set_color(outer_ring, 17, line_width=2.4, on_top=True)
+    _set_color(outer_ring, 17, line_width=2.4, on_top=False)
     ctrl = cmds.ls(cmds.parent(outer_ring, off)[0], long=True)[0]
     cmds.setAttr(f"{ctrl}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{ctrl}.rotate", 0.0, 0.0, 0.0)
@@ -130,20 +159,39 @@ def build_overhead_master_controller(
     if rig_main and ":" in rig_main:
         adv_ns_prefix = rig_main.split("|")[-1].rsplit(":", 1)[0] + ":"
 
-    # --- Section 1: Controller Toggles ---
+    # --- Section 1: Controller Toggles (Clean Viewport Defaults) ---
     _add_divider("Kongzhiqi_Kaiguan", "=== 控制器开关 ===", "===_Kongzhiqi_===")
-    for aname, nice_n in (
-        ("Shenti_Kongzhiqi", "身体主控制器"),
-        ("Jianbang_Kongzhiqi", "肩膀控制"),
-        ("Shixian_Kongzhiqi", "视线控制"),
-        ("Lianbu_Kongzhiqi", "脸部直控"),
-        ("Biaoqing_Mianban", "表情面板"),
-        ("Huanzhuang_Kongzhiqi", "换装控制"),
-        ("Shipin_Kongzhiqi", "饰品抓取控制"),
-        ("Sichu_Kongzhiqi", "私处控制"),
-        ("Wuli_Kongzhiqi", "物理控制"),
+    for aname, nice_n, def_on in (
+        ("Shenti_Kongzhiqi", "身体主控制器", True),
+        ("Jianbang_Kongzhiqi", "肩膀控制", True),
+        ("Shixian_Kongzhiqi", "视线控制", True),
+        ("Lianbu_Kongzhiqi", "脸部直控", False),
+        ("Biaoqing_Mianban", "表情面板", False),
+        ("Huanzhuang_Kongzhiqi", "换装控制", True),
+        ("Shipin_Kongzhiqi", "饰品抓取与FK", False),
+        ("Ciji_FK_Kongzhiqi", "头发裙摆次级FK", False),
+        ("Sichu_Kongzhiqi", "私处控制", False),
+        ("Wuli_Kongzhiqi", "物理控制", False),
     ):
-        cmds.addAttr(ctrl, longName=aname, niceName=nice_n, attributeType="bool", defaultValue=True, keyable=True)
+        cmds.addAttr(ctrl, longName=aname, niceName=nice_n, attributeType="bool", defaultValue=def_on, keyable=True)
+
+    def _gate_vis_mul(attr_plug: str, target_node: str, tag: str) -> None:
+        if not target_node or not cmds.objExists(target_node):
+            return
+        vis_plug = f"{target_node}.visibility"
+        try:
+            if cmds.getAttr(vis_plug, lock=True):
+                cmds.setAttr(vis_plug, lock=False)
+            existing = cmds.listConnections(vis_plug, s=True, d=False, plugs=True) or []
+            if not existing:
+                cmds.connectAttr(attr_plug, vis_plug, force=True)
+            else:
+                md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_{tag}_visGate"))
+                cmds.connectAttr(existing[0], f"{md}.input1X", force=True)
+                cmds.connectAttr(attr_plug, f"{md}.input2X", force=True)
+                cmds.connectAttr(f"{md}.outputX", vis_plug, force=True)
+        except Exception:
+            pass
 
     root_desc = cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or []
     desc_map: Dict[str, List[str]] = {}
@@ -195,7 +243,25 @@ def build_overhead_master_controller(
 
     acc_ctrl_grp_hits = desc_map.get(sanitize_maya_name(f"{prefix}_AccessoryCtrls_GRP")) or []
     if acc_ctrl_grp_hits:
-        _connect_vis_safe(f"{ctrl}.Shipin_Kongzhiqi", acc_ctrl_grp_hits[0])
+        _gate_vis_mul(f"{ctrl}.Shipin_Kongzhiqi", acc_ctrl_grp_hits[0], "accGrab")
+    fk_acc_hits = desc_map.get(sanitize_maya_name(f"{prefix}_FK_accessory_GRP")) or []
+    for _i, _fa in enumerate(fk_acc_hits):
+        _gate_vis_mul(f"{ctrl}.Shipin_Kongzhiqi", _fa, f"fkAcc{_i}")
+
+    sec_fk_hits = desc_map.get(sanitize_maya_name(f"{prefix}_SecondaryFK_GRP")) or []
+    acc_fk_short = sanitize_maya_name(f"{prefix}_FK_accessory_GRP")
+    ciji_targets: List[str] = []
+    for _sg in sec_fk_hits:
+        for _ch in cmds.listRelatives(_sg, children=True, type="transform", fullPath=True) or []:
+            _cs = _ch.split("|")[-1].split(":")[-1]
+            if _cs == acc_fk_short or "fk_accessory" in _cs.lower():
+                continue
+            ciji_targets.append(_ch)
+    if not ciji_targets:
+        for _gn in ("FK_hair_GRP", "FK_clothes_GRP", "FK_bust_butt_GRP"):
+            ciji_targets.extend(desc_map.get(sanitize_maya_name(f"{prefix}_{_gn}")) or [])
+    for _i, _ct in enumerate(dict.fromkeys(ciji_targets)):
+        _gate_vis_mul(f"{ctrl}.Ciji_FK_Kongzhiqi", _ct, f"cijiFK{_i}")
 
     if intimate_ctrl and cmds.objExists(intimate_ctrl):
         int_pars = cmds.listRelatives(intimate_ctrl, parent=True, fullPath=True) or []
@@ -255,14 +321,29 @@ def build_overhead_master_controller(
         except Exception:
             pass
 
-    cmds.addAttr(ctrl, longName="Kongzhiqi_ZhiDing", niceName="控制器置顶", attributeType="bool", defaultValue=True, keyable=True)
-    for shp in cmds.listRelatives(root_group, allDescendents=True, type="nurbsCurve", fullPath=True) or []:
-        try:
-            if cmds.getAttr(f"{shp}.template"):
-                continue
-            cmds.connectAttr(f"{ctrl}.Kongzhiqi_ZhiDing", f"{shp}.alwaysDrawOnTop", force=True)
-        except Exception:
-            pass
+    cmds.addAttr(
+        ctrl,
+        longName="Kongzhiqi_Toushi",
+        shortName="Kongzhiqi_ZhiDing",
+        niceName="控制器透视显示",
+        attributeType="bool",
+        defaultValue=False,
+        keyable=True,
+    )
+    _wire_controller_xray_toggle(
+        ctrl,
+        [
+            root_group,
+            ctrl,
+            rig_main,
+            outfit_ctrl,
+            face_ctrl,
+            face_board_off,
+            on_face_grp,
+            intimate_ctrl,
+            physics_ctrl,
+        ],
+    )
 
     if rig_main and cmds.objExists(rig_main):
         def_proxies = [

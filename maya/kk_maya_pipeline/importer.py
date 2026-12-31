@@ -221,6 +221,23 @@ def _tag_part_v5_attrs(mesh_tr: str, part_meta: dict) -> None:
         pass
 
 
+def _apply_export_inactive_guard(mesh_tr: str, part_meta: dict) -> None:
+    """Hide sub-meshes exported with active==False and tag kkExportInactive=True."""
+    if not mesh_tr or not cmds.objExists(mesh_tr):
+        return
+    if not bool(part_meta.get("active", True)):
+        cmds.setAttr(f"{mesh_tr}.visibility", 0)
+        if not cmds.attributeQuery("kkExportInactive", node=mesh_tr, exists=True):
+            cmds.addAttr(
+                mesh_tr,
+                longName="kkExportInactive",
+                attributeType="bool",
+                defaultValue=True,
+                keyable=False,
+            )
+        cmds.setAttr(f"{mesh_tr}.kkExportInactive", True)
+
+
 def _collect_winding_flipped_meshes(part_records: List[Tuple[dict, str]]) -> List[str]:
     """Collect deduplicated full DAG paths for meshes with `negativeScale.windingFlipped == True`."""
     out: List[str] = []
@@ -1180,6 +1197,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
 
@@ -1194,6 +1212,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
 
@@ -1247,6 +1266,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
                                 part_meshes.append(mtr)
@@ -1334,6 +1354,7 @@ def import_character(
                 res.outfit_ctrl = build_outfit_controller(
                     outfits_to_import, outfit_slot_groups, body_shaders, base_dir, root_grp, prefix,
                     bone_name_to_node=bone_name_to_node,
+                    body_tr=body_tr,
                 )
             except Exception as exc:
                 unified_ledger.append(make_imp_ledger_entry(

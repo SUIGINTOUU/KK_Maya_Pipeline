@@ -1,7 +1,9 @@
 """Outfit slot, garment Off/Half/On, and grabbable accessory controllers."""
 from __future__ import annotations
 
+import json
 import math
+import re
 from typing import Dict, List, Optional, Tuple
 
 import maya.cmds as cmds
@@ -89,6 +91,189 @@ def _build_acc_state_gate_plug(
     return f"{cond}.outColorR"
 
 
+def _find_body_mesh_in_root(root_group: str) -> Optional[str]:
+    if not root_group or not cmds.objExists(root_group):
+        return None
+    for tr in cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or []:
+        short = tr.split("|")[-1].split(":")[-1].lower()
+        if "o_body" not in short:
+            continue
+        shps = [
+            s for s in (cmds.listRelatives(tr, shapes=True, type="mesh", fullPath=True) or [])
+            if not cmds.getAttr(f"{s}.intermediateObject")
+        ]
+        if shps:
+            return tr
+    return None
+
+
+def wire_clothed_body_fit_drivers(
+    outfit_ctrl: str,
+    outfits_meta: List[dict],
+    outfit_slot_groups: Dict[int, dict],
+    body_tr: Optional[str],
+    prefix: str,
+    slot_conds: Optional[Dict[int, str]] = None,
+) -> Dict[str, object]:
+    """Wire o_body_a `ClothedBodyFit_s{slot}_{full|bra}` blendShape targets via pure DG nodes.
+
+    When both `_full` and `_bra` exist on a slot, `Top=On` activates `_full` and mutually
+    excludes `_bra` (zero double-stacking). Writes `kkClothedBodyFitMap` JSON on `outfit_ctrl`.
+    """
+    result: Dict[str, object] = {"wired": [], "slot_map": {}}
+    if not outfit_ctrl or not cmds.objExists(outfit_ctrl) or not body_tr or not cmds.objExists(body_tr):
+        return result
+
+    bs_nodes = [h for h in (cmds.listHistory(body_tr, pdo=True) or []) if cmds.nodeType(h) == "blendShape"]
+    if not bs_nodes:
+        return result
+
+    pat = re.compile(r"^ClothedBodyFit_s(\d+)_(full|bra)$")
+    found: Dict[Tuple[int, str], Tuple[str, str]] = {}
+    for bs in bs_nodes:
+        pairs = cmds.aliasAttr(bs, q=True) or []
+        for i in range(0, len(pairs) - 1, 2):
+            alias = str(pairs[i])
+            m = pat.match(alias)
+            if m:
+                found[(int(m.group(1)), m.group(2))] = (bs, alias)
+    if not found:
+        return result
+
+    def _make_eq2_cond(attr_name: str, name_tag: str) -> str:
+        c = cmds.createNode("condition", name=sanitize_maya_name(name_tag))
+        cmds.setAttr(f"{c}.operation", 0)
+        cmds.setAttr(f"{c}.secondTerm", 2.0)
+        cmds.setAttr(f"{c}.colorIfTrueR", 1.0)
+        cmds.setAttr(f"{c}.colorIfFalseR", 0.0)
+        cmds.connectAttr(f"{outfit_ctrl}.{attr_name}", f"{c}.firstTerm", force=True)
+        return c
+
+    def _mul(plug_a: str, plug_b: str, name_tag: str) -> str:
+        md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(name_tag))
+        cmds.connectAttr(plug_a, f"{md}.input1X", force=True)
+        cmds.connectAttr(plug_b, f"{md}.input2X", force=True)
+        return f"{md}.outputX"
+
+    slot_map: Dict[str, dict] = {}
+    wired_list: List[str] = []
+    for sel_idx, om in enumerate(outfits_meta):
+        slot_idx = int(om.get("slotIndex", sel_idx))
+        full_e = found.get((slot_idx, "full"))
+        bra_e = found.get((slot_idx, "bra"))
+        if not full_e and not bra_e:
+            continue
+
+        sc = (slot_conds or {}).get(sel_idx)
+        if sc and cmds.objExists(sc):
+            slot_plug = f"{sc}.outColorR"
+        else:
+            sc = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_cbf_s{sel_idx}_slotC"))
+            cmds.setAttr(f"{sc}.operation", 0)
+            cmds.setAttr(f"{sc}.secondTerm", float(sel_idx))
+            cmds.setAttr(f"{sc}.colorIfTrueR", 1.0)
+            cmds.setAttr(f"{sc}.colorIfFalseR", 0.0)
+            cmds.connectAttr(f"{outfit_ctrl}.OutfitSlot", f"{sc}.firstTerm", force=True)
+            slot_plug = f"{sc}.outColorR"
+
+        clothes_map = (outfit_slot_groups.get(slot_idx) or {}).get("clothes") or {}
+        has_top = bool(clothes_map.get("top"))
+        has_bra = bool(clothes_map.get("bra"))
+
+        top_target_name = ""
+        bra_target_name = ""
+        bs_name_used = ""
+
+        if full_e and bra_e:
+            c_top = _make_eq2_cond("Top", f"{prefix}_cbf_s{sel_idx}_topOnC")
+            c_bra = _make_eq2_cond("Bra", f"{prefix}_cbf_s{sel_idx}_braOnC")
+            full_out = _mul(slot_plug, f"{c_top}.outColorR", f"{prefix}_cbf_s{sel_idx}_fullMD")
+            cmds.connectAttr(full_out, f"{full_e[0]}.{full_e[1]}", force=True)
+
+            rev_top = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_cbf_s{sel_idx}_noTopR"))
+            cmds.connectAttr(f"{c_top}.outColorR", f"{rev_top}.inputX", force=True)
+            bra_gate = _mul(slot_plug, f"{c_bra}.outColorR", f"{prefix}_cbf_s{sel_idx}_braGateMD")
+            bra_out = _mul(bra_gate, f"{rev_top}.outputX", f"{prefix}_cbf_s{sel_idx}_braExclMD")
+            cmds.connectAttr(bra_out, f"{bra_e[0]}.{bra_e[1]}", force=True)
+
+            bs_name_used = full_e[0]
+            top_target_name = full_e[1]
+            bra_target_name = bra_e[1]
+            wired_list.extend([full_e[1], bra_e[1]])
+        elif full_e:
+            if has_bra and not has_top:
+                c_bra = _make_eq2_cond("Bra", f"{prefix}_cbf_s{sel_idx}_braOnC")
+                full_out = _mul(slot_plug, f"{c_bra}.outColorR", f"{prefix}_cbf_s{sel_idx}_fullMD")
+                bra_target_name = full_e[1]
+            else:
+                c_top = _make_eq2_cond("Top", f"{prefix}_cbf_s{sel_idx}_topOnC")
+                full_out = _mul(slot_plug, f"{c_top}.outColorR", f"{prefix}_cbf_s{sel_idx}_fullMD")
+                top_target_name = full_e[1]
+            cmds.connectAttr(full_out, f"{full_e[0]}.{full_e[1]}", force=True)
+            bs_name_used = full_e[0]
+            wired_list.append(full_e[1])
+        elif bra_e:
+            c_bra = _make_eq2_cond("Bra", f"{prefix}_cbf_s{sel_idx}_braOnC")
+            bra_gate = _mul(slot_plug, f"{c_bra}.outColorR", f"{prefix}_cbf_s{sel_idx}_braGateMD")
+            if has_top:
+                c_top = _make_eq2_cond("Top", f"{prefix}_cbf_s{sel_idx}_topOnC")
+                rev_top = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_cbf_s{sel_idx}_noTopR"))
+                cmds.connectAttr(f"{c_top}.outColorR", f"{rev_top}.inputX", force=True)
+                bra_out = _mul(bra_gate, f"{rev_top}.outputX", f"{prefix}_cbf_s{sel_idx}_braExclMD")
+            else:
+                bra_out = bra_gate
+            cmds.connectAttr(bra_out, f"{bra_e[0]}.{bra_e[1]}", force=True)
+            bs_name_used = bra_e[0]
+            bra_target_name = bra_e[1]
+            wired_list.append(bra_e[1])
+
+        slot_map[str(sel_idx)] = {
+            "slot_idx": slot_idx,
+            "bs_node": bs_name_used,
+            "top_target": top_target_name,
+            "bra_target": bra_target_name,
+        }
+
+    if slot_map:
+        if not cmds.attributeQuery("kkClothedBodyFitMap", node=outfit_ctrl, exists=True):
+            cmds.addAttr(outfit_ctrl, longName="kkClothedBodyFitMap", dataType="string", keyable=False)
+        cmds.setAttr(f"{outfit_ctrl}.kkClothedBodyFitMap", json.dumps(slot_map, ensure_ascii=False), type="string")
+
+    result["wired"] = wired_list
+    result["slot_map"] = slot_map
+    return result
+
+
+def _is_export_inactive(node: str) -> bool:
+    """Return True if node carries kkExportInactive=True written by exporter/importer."""
+    if not node or not cmds.objExists(node):
+        return False
+    if cmds.attributeQuery("kkExportInactive", node=node, exists=True):
+        try:
+            return bool(cmds.getAttr(f"{node}.kkExportInactive"))
+        except Exception:
+            return False
+    return False
+
+
+def _enforce_inactive_subtree_hidden(root_node: str) -> None:
+    """Ensure any kkExportInactive=True transform/mesh stays visibility=0 with no incoming driver."""
+    if not root_node or not cmds.objExists(root_node):
+        return
+    nodes = [root_node] + (cmds.listRelatives(root_node, allDescendents=True, type="transform", fullPath=True) or [])
+    for n in nodes:
+        if _is_export_inactive(n):
+            try:
+                vp = f"{n}.visibility"
+                for src in cmds.listConnections(vp, s=True, d=False, plugs=True) or []:
+                    cmds.disconnectAttr(src, vp)
+                if cmds.getAttr(vp, lock=True):
+                    cmds.setAttr(vp, lock=False)
+                cmds.setAttr(vp, 0)
+            except Exception:
+                pass
+
+
 def build_outfit_controller(
     outfits_meta: List[dict],
     outfit_slot_groups: Dict[int, dict],
@@ -98,6 +283,7 @@ def build_outfit_controller(
     prefix: str,
     bone_name_to_node: Optional[Dict[str, str]] = None,
     char_name: str = "",
+    body_tr: Optional[str] = None,
 ) -> Optional[str]:
     """Create CTRL_Outfit and wire OutfitSlot + Off/Half/On + Accessories + Auto BodyAlphaMask + AutoFlattenNipple."""
     if not outfits_meta:
@@ -151,6 +337,7 @@ def build_outfit_controller(
         cmds.addAttr(ctrl, longName=_ln, niceName=_nn, attributeType="double", min=-0.5, max=2.0, defaultValue=0.0, keyable=True)
 
     outfit_masks: List[Tuple[int, str]] = []
+    slot_conds: Dict[int, str] = {}
     has_lower_garments = False
 
     for sel_idx, om in enumerate(outfits_meta):
@@ -167,6 +354,7 @@ def build_outfit_controller(
         cmds.setAttr(f"{slot_cond}.colorIfTrueR", 1.0)
         cmds.setAttr(f"{slot_cond}.colorIfFalseR", 0.0)
         cmds.connectAttr(f"{ctrl}.OutfitSlot", f"{slot_cond}.firstTerm", force=True)
+        slot_conds[sel_idx] = slot_cond
 
         slot_root = slot_data.get("root")
         if slot_root and cmds.objExists(slot_root):
@@ -184,26 +372,34 @@ def build_outfit_controller(
             has_half = bool(cdata.get("has_half", False)) and bool(half_grp)
 
             if on_grp and cmds.objExists(on_grp):
-                on_cond = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_s{sel_idx}_{kind_key}_onCond"))
-                if has_half:
-                    cmds.setAttr(f"{on_cond}.operation", 0)
-                    cmds.setAttr(f"{on_cond}.secondTerm", 2)
+                _enforce_inactive_subtree_hidden(on_grp)
+                if _is_export_inactive(on_grp):
+                    cmds.setAttr(f"{on_grp}.visibility", 0)
                 else:
-                    cmds.setAttr(f"{on_cond}.operation", 3)
-                    cmds.setAttr(f"{on_cond}.secondTerm", 1)
-                cmds.setAttr(f"{on_cond}.colorIfTrueR", 1.0)
-                cmds.setAttr(f"{on_cond}.colorIfFalseR", 0.0)
-                cmds.connectAttr(f"{ctrl}.{attr_name}", f"{on_cond}.firstTerm", force=True)
-                cmds.connectAttr(f"{on_cond}.outColorR", f"{on_grp}.visibility", force=True)
+                    on_cond = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_s{sel_idx}_{kind_key}_onCond"))
+                    if has_half:
+                        cmds.setAttr(f"{on_cond}.operation", 0)
+                        cmds.setAttr(f"{on_cond}.secondTerm", 2)
+                    else:
+                        cmds.setAttr(f"{on_cond}.operation", 3)
+                        cmds.setAttr(f"{on_cond}.secondTerm", 1)
+                    cmds.setAttr(f"{on_cond}.colorIfTrueR", 1.0)
+                    cmds.setAttr(f"{on_cond}.colorIfFalseR", 0.0)
+                    cmds.connectAttr(f"{ctrl}.{attr_name}", f"{on_cond}.firstTerm", force=True)
+                    cmds.connectAttr(f"{on_cond}.outColorR", f"{on_grp}.visibility", force=True)
 
             if has_half and half_grp and cmds.objExists(half_grp):
-                half_cond = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_s{sel_idx}_{kind_key}_halfCond"))
-                cmds.setAttr(f"{half_cond}.operation", 0)
-                cmds.setAttr(f"{half_cond}.secondTerm", 1)
-                cmds.setAttr(f"{half_cond}.colorIfTrueR", 1.0)
-                cmds.setAttr(f"{half_cond}.colorIfFalseR", 0.0)
-                cmds.connectAttr(f"{ctrl}.{attr_name}", f"{half_cond}.firstTerm", force=True)
-                cmds.connectAttr(f"{half_cond}.outColorR", f"{half_grp}.visibility", force=True)
+                _enforce_inactive_subtree_hidden(half_grp)
+                if _is_export_inactive(half_grp):
+                    cmds.setAttr(f"{half_grp}.visibility", 0)
+                else:
+                    half_cond = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_s{sel_idx}_{kind_key}_halfCond"))
+                    cmds.setAttr(f"{half_cond}.operation", 0)
+                    cmds.setAttr(f"{half_cond}.secondTerm", 1)
+                    cmds.setAttr(f"{half_cond}.colorIfTrueR", 1.0)
+                    cmds.setAttr(f"{half_cond}.colorIfFalseR", 0.0)
+                    cmds.connectAttr(f"{ctrl}.{attr_name}", f"{half_cond}.firstTerm", force=True)
+                    cmds.connectAttr(f"{half_cond}.outColorR", f"{half_grp}.visibility", force=True)
 
         acc_grp = slot_data.get("acc_grp")
         if acc_grp and cmds.objExists(acc_grp):
@@ -217,11 +413,15 @@ def build_outfit_controller(
                 _classify_accessory_semantics(info_by_idx.get(int(a_idx), {"name": a_name}))[0]
                 for a_idx, a_name, _, _ in acc_items
             )
-            if not has_hair_acc:
+            if not has_hair_acc and not _is_export_inactive(acc_grp):
                 cmds.connectAttr(f"{ctrl}.Accessories", f"{acc_grp}.visibility", force=True)
 
             for a_idx, a_name, a_node, a_vis in acc_items:
                 if not a_node or not cmds.objExists(a_node):
+                    continue
+                _enforce_inactive_subtree_hidden(a_node)
+                if _is_export_inactive(a_node):
+                    cmds.setAttr(f"{a_node}.visibility", 0)
                     continue
                 ainfo = info_by_idx.get(int(a_idx), {"name": a_name, "acc_index": a_idx})
                 is_hair_like, sem_type = _classify_accessory_semantics(ainfo)
@@ -318,6 +518,15 @@ def build_outfit_controller(
             )
         except Exception as exc:
             cmds.warning(f"[KK_Maya] Body Alpha Mask switcher warning: {exc}")
+
+    eff_body = body_tr if (body_tr and cmds.objExists(body_tr)) else _find_body_mesh_in_root(root_group)
+    if eff_body:
+        try:
+            wire_clothed_body_fit_drivers(
+                ctrl, outfits_meta, outfit_slot_groups, eff_body, prefix, slot_conds=slot_conds
+            )
+        except Exception as exc:
+            cmds.warning(f"[KK_Maya] ClothedBodyFit driver warning: {exc}")
 
     return ctrl
 
@@ -1237,7 +1446,7 @@ def build_accessory_grabbable_controllers(
     created: List[str] = []
     for slot_idx, slot_entry in sorted(outfit_slot_groups.items()):
         for acc_info in slot_entry.get("accessories_info", []):
-            part_meshes = [m for m in acc_info.get("part_meshes", []) if m and cmds.objExists(m)]
+            part_meshes = [m for m in acc_info.get("part_meshes", []) if m and cmds.objExists(m) and not _is_export_inactive(m)]
             if not part_meshes:
                 continue
 
@@ -1761,3 +1970,297 @@ def build_tiered_prop_rig(
         "fk_ctrls": fk_ctrls,
         "tier": tier,
     }
+
+
+def _split_ns_prefix_safe(prefix: str) -> Tuple[str, str]:
+    clean = (prefix or "").lstrip(":")
+    if ":" in clean:
+        ns, bare = clean.rsplit(":", 1)
+        return ns, bare
+    return "", clean
+
+
+def _ns_join(ns: str, short: str) -> str:
+    return f"{ns}:{short}" if ns else short
+
+
+def delete_part_and_rig_clean(
+    prefix: str = "",
+    target_nodes: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Safely delete selected garment/accessory/prop nodes together with their exclusive rig controls & FK chains.
+
+    - Strictly refuses to delete Referenced nodes (returns ok=False with blocked_referenced list & Chinese message).
+    - Preserves core skeleton and any joints shared with surviving meshes.
+    - Guarantees single-step Ctrl+Z undo via undoInfo chunk and checks cycleCheck == 0.
+    """
+    result: Dict[str, object] = {
+        "ok": False,
+        "prefix": str(prefix or ""),
+        "deleted_meshes": [],
+        "deleted_ctrls": [],
+        "deleted_fk_chains": [],
+        "deleted_aux": [],
+        "blocked_referenced": [],
+        "cycles": 0,
+        "message": "",
+    }
+    raw_targets = list(target_nodes) if target_nodes is not None else (cmds.ls(selection=True, long=True) or [])
+    if not raw_targets:
+        result["message"] = "未指定要删除的道具/饰品节点。"
+        return result
+
+    resolved_targets: List[str] = []
+    seen_t = set()
+    for item in raw_targets:
+        if not item:
+            continue
+        hits = cmds.ls(item, long=True) or []
+        for fp in hits:
+            if fp not in seen_t:
+                seen_t.add(fp)
+                resolved_targets.append(fp)
+
+    if not resolved_targets:
+        result["message"] = "指定的道具/饰品节点在当前场景中不存在。"
+        return result
+
+    # Infer prefix if omitted
+    if not prefix:
+        for seg in resolved_targets[0].split("|"):
+            if seg.endswith("_ROOT"):
+                prefix = seg[:-5]
+                break
+        result["prefix"] = str(prefix or "")
+
+    # Reference safety barrier: NEVER force-delete referenced nodes or subtrees containing referenced nodes
+    blocked: List[str] = []
+    for t in resolved_targets:
+        is_ref = False
+        try:
+            if cmds.referenceQuery(t, isNodeReferenced=True):
+                is_ref = True
+        except Exception:
+            pass
+        if not is_ref:
+            for d in cmds.listRelatives(t, allDescendents=True, fullPath=True) or []:
+                try:
+                    if cmds.referenceQuery(d, isNodeReferenced=True):
+                        is_ref = True
+                        break
+                except Exception:
+                    pass
+        if is_ref:
+            blocked.append(t)
+
+    if blocked:
+        result["blocked_referenced"] = blocked
+        result["message"] = (
+            f"检测到 {len(blocked)} 个节点属于 Reference 引用角色，已安全拦截删除；"
+            "请打开源资产文件编辑，或在界面中仅隐藏该节点。"
+        )
+        return result
+
+    ns, bare = _split_ns_prefix_safe(prefix)
+    root_name = _ns_join(ns, f"{bare}_ROOT") if bare else ""
+    root_hits = cmds.ls(root_name, type="transform", long=True) or [] if root_name else []
+    root_grp = root_hits[0] if root_hits else ""
+
+    # Gather target transforms + mesh shapes
+    target_set = set(resolved_targets)
+    del_mesh_trs = set()
+    del_mesh_shps = set()
+    for t in resolved_targets:
+        if cmds.nodeType(t) == "mesh":
+            del_mesh_shps.add(t)
+            pars = cmds.listRelatives(t, parent=True, fullPath=True) or []
+            if pars:
+                del_mesh_trs.add(pars[0])
+        else:
+            target_set.update(cmds.listRelatives(t, allDescendents=True, type="transform", fullPath=True) or [])
+            for shp in cmds.listRelatives(t, allDescendents=True, type="mesh", fullPath=True) or []:
+                del_mesh_shps.add(shp)
+                pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
+                if pars:
+                    del_mesh_trs.add(pars[0])
+            for shp in cmds.listRelatives(t, shapes=True, type="mesh", fullPath=True) or []:
+                del_mesh_shps.add(shp)
+                del_mesh_trs.add(t)
+
+    # Identify joints skinned ONLY to deleted meshes (protect core bones & shared joints)
+    core_tokens = (
+        "cf_j_hips", "cm_j_hips", "cf_j_waist", "cm_j_waist", "cf_j_spine", "cm_j_spine",
+        "cf_j_neck", "cm_j_neck", "cf_j_head", "cm_j_head", "cf_j_shoulder", "cm_j_shoulder",
+        "cf_j_arm", "cm_j_arm", "cf_j_forearm", "cm_j_forearm", "cf_j_hand", "cm_j_hand",
+        "cf_j_thigh", "cm_j_thigh", "cf_j_leg", "cm_j_leg", "cf_j_foot", "cm_j_foot",
+        "cf_j_toes", "cm_j_toes", "cf_j_bust", "cf_j_siri", "cf_j_eye", "cf_j_hitomi",
+    )
+    del_joints = set()
+    surviving_joints = set()
+    scope_meshes = (
+        cmds.listRelatives(root_grp, allDescendents=True, type="mesh", fullPath=True)
+        if root_grp else cmds.ls(type="mesh", long=True)
+    ) or []
+    for shp in scope_meshes:
+        if cmds.getAttr(f"{shp}.intermediateObject"):
+            continue
+        scs = [h for h in (cmds.listHistory(shp, pdo=True) or []) if cmds.nodeType(h) == "skinCluster"]
+        if not scs:
+            continue
+        infs = cmds.skinCluster(scs[0], q=True, influence=True) or []
+        inf_fps = {((cmds.ls(j, long=True) or [j])[0]) for j in infs}
+        if shp in del_mesh_shps:
+            del_joints.update(inf_fps)
+        else:
+            surviving_joints.update(inf_fps)
+
+    exclusive_joints = set()
+    for j in del_joints - surviving_joints:
+        jl = j.split("|")[-1].split(":")[-1].lower()
+        if any(jl.startswith(tok) for tok in core_tokens):
+            continue
+        exclusive_joints.add(j)
+
+    # Also treat any descendant joints physically inside target_set as exclusive (if not referenced)
+    for j in target_set:
+        if cmds.objExists(j) and cmds.nodeType(j) == "joint":
+            exclusive_joints.add(j)
+
+    driven_targets = target_set | del_mesh_trs | exclusive_joints
+
+    # Collect linked grab controllers under {prefix}_AccessoryCtrls_GRP
+    ctrls_to_del = set()
+    acc_ctrl_grps = (
+        cmds.ls(_ns_join(ns, f"{bare}_AccessoryCtrls_GRP"), type="transform", long=True)
+        if bare else []
+    ) or []
+    if root_grp and not acc_ctrl_grps:
+        acc_ctrl_grps = [
+            n for n in (cmds.listRelatives(root_grp, allDescendents=True, type="transform", fullPath=True) or [])
+            if n.split("|")[-1].endswith("_AccessoryCtrls_GRP")
+        ]
+    for agrp in acc_ctrl_grps:
+        for top_off in cmds.listRelatives(agrp, children=True, type="transform", fullPath=True) or []:
+            sub_nodes = [top_off] + (cmds.listRelatives(top_off, allDescendents=True, type="transform", fullPath=True) or [])
+            drives_target = False
+            drives_survivor = False
+            for sn in sub_nodes:
+                for dst in cmds.listConnections(sn, s=False, d=True) or []:
+                    if cmds.nodeType(dst) in ("parentConstraint", "orientConstraint", "pointConstraint", "scaleConstraint"):
+                        for c_out in cmds.listConnections(dst, s=False, d=True) or []:
+                            c_fp = (cmds.ls(c_out, long=True) or [c_out])[0]
+                            if c_fp in driven_targets:
+                                drives_target = True
+                            elif cmds.nodeType(c_out) in ("transform", "joint") and not c_fp.startswith(top_off + "|") and c_fp != top_off:
+                                # Ignore self-constraints and constraints targeting unrelated non-rig nodes
+                                if c_fp.startswith((root_grp + "|") if root_grp else "|"):
+                                    drives_survivor = True
+            if drives_target and not drives_survivor:
+                ctrls_to_del.add(top_off)
+
+    # Collect exclusive secondary FK chain groups under {prefix}_SecondaryFK_GRP
+    fk_chains_to_del = set()
+    sec_grps = (
+        cmds.ls(_ns_join(ns, f"{bare}_SecondaryFK_GRP"), type="transform", long=True)
+        if bare else []
+    ) or []
+    if root_grp and not sec_grps:
+        sec_grps = [
+            n for n in (cmds.listRelatives(root_grp, allDescendents=True, type="transform", fullPath=True) or [])
+            if n.split("|")[-1].endswith("_SecondaryFK_GRP")
+        ]
+    for sgrp in sec_grps:
+        for cat_grp in cmds.listRelatives(sgrp, children=True, type="transform", fullPath=True) or []:
+            for e_grp in cmds.listRelatives(cat_grp, children=True, type="transform", fullPath=True) or []:
+                ch_grps = cmds.listRelatives(e_grp, children=True, type="transform", fullPath=True) or []
+                for ch_g in ch_grps:
+                    sub_nodes = [ch_g] + (cmds.listRelatives(ch_g, allDescendents=True, type="transform", fullPath=True) or [])
+                    d_tgt = False
+                    d_surv = False
+                    for sn in sub_nodes:
+                        for dst in cmds.listConnections(sn, s=False, d=True) or []:
+                            if cmds.nodeType(dst) in ("parentConstraint", "orientConstraint", "pointConstraint"):
+                                for c_out in cmds.listConnections(dst, s=False, d=True) or []:
+                                    if cmds.nodeType(c_out) != "joint":
+                                        continue
+                                    c_fp = (cmds.ls(c_out, long=True) or [c_out])[0]
+                                    if c_fp in exclusive_joints:
+                                        d_tgt = True
+                                    else:
+                                        d_surv = True
+                    if d_tgt and not d_surv:
+                        fk_chains_to_del.add(ch_g)
+
+    # Collect exclusive deformers & constraints linked strictly to deleted items
+    aux_to_del = set()
+    for shp in del_mesh_shps:
+        for h in cmds.listHistory(shp, pdo=True) or []:
+            if cmds.nodeType(h) in ("skinCluster", "blendShape", "deltaMush", "shrinkWrap", "cluster", "softMod"):
+                try:
+                    if not cmds.referenceQuery(h, isNodeReferenced=True):
+                        aux_to_del.add(h)
+                except Exception:
+                    pass
+    for n in driven_targets | ctrls_to_del | fk_chains_to_del:
+        if not cmds.objExists(n):
+            continue
+        for c_node in cmds.listConnections(n, s=True, d=False) or []:
+            if cmds.nodeType(c_node) in ("parentConstraint", "orientConstraint", "pointConstraint", "scaleConstraint"):
+                try:
+                    if not cmds.referenceQuery(c_node, isNodeReferenced=True):
+                        aux_to_del.add(c_node)
+                except Exception:
+                    pass
+
+    cmds.undoInfo(openChunk=True, chunkName="KK_DeletePartAndRig")
+    try:
+        del_aux_list: List[str] = []
+        for n in sorted(aux_to_del):
+            if cmds.objExists(n):
+                try:
+                    cmds.delete(n)
+                    del_aux_list.append(n)
+                except Exception:
+                    pass
+
+        del_fk_list: List[str] = []
+        for n in sorted(fk_chains_to_del, key=lambda x: -x.count("|")):
+            if cmds.objExists(n):
+                try:
+                    cmds.delete(n)
+                    del_fk_list.append(n)
+                except Exception:
+                    pass
+
+        del_ctrl_list: List[str] = []
+        for n in sorted(ctrls_to_del, key=lambda x: -x.count("|")):
+            if cmds.objExists(n):
+                try:
+                    cmds.delete(n)
+                    del_ctrl_list.append(n)
+                except Exception:
+                    pass
+
+        del_mesh_list: List[str] = []
+        for n in sorted(resolved_targets, key=lambda x: -x.count("|")):
+            if cmds.objExists(n):
+                try:
+                    cmds.delete(n)
+                    del_mesh_list.append(n)
+                except Exception:
+                    pass
+
+        cycles = cmds.cycleCheck(all=True, list=True) or []
+        cyc_cnt = 1 if cycles is True else len(cycles)
+        result.update({
+            "ok": True,
+            "deleted_meshes": del_mesh_list,
+            "deleted_ctrls": del_ctrl_list,
+            "deleted_fk_chains": del_fk_list,
+            "deleted_aux": del_aux_list,
+            "cycles": cyc_cnt,
+            "message": f"已清理 {len(del_mesh_list)} 个部件、{len(del_ctrl_list)} 个抓手控、{len(del_fk_list)} 条次级 FK 链（cycles={cyc_cnt}）。",
+        })
+        return result
+    finally:
+        cmds.undoInfo(closeChunk=True)

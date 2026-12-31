@@ -879,7 +879,10 @@ def upgrade_character_skin_deformation(
         dag = sel.getDagPath(1)
         infs = sc_fn.influenceObjects()
         inf_shorts = [inf.partialPathName().split("|")[-1].split(":")[-1] for inf in infs]
-        if "o_body" in short_low:
+        from .rig_sizing import is_real_body_mesh
+        if is_real_body_mesh(tr) and (body_data is None or "_base_grp" in tr.lower() or "_body_grp" in tr.lower()):
+            if body_data is not None:
+                garment_list.append(body_data)
             body_data = (tr, dag, sc, sc_fn, inf_shorts)
         elif any(any(sk in sn.lower() for sk in share_kw) for sn in inf_shorts):
             garment_list.append((tr, dag, sc, sc_fn, inf_shorts))
@@ -1038,8 +1041,8 @@ def upgrade_character_skin_deformation(
 
 
 _FIT_KIND_SPECS = (
-    ("top", "Top", 0.42, 4.0),
-    ("bra", "Bra", 0.38, 3.8),
+    ("top", "Top", 0.42, 6.0),
+    ("bra", "Bra", 0.38, 6.0),
     ("bot", "Bottom", 0.28, 2.5),
     ("shorts", "Shorts", 0.28, 2.5),
     ("gloves", "Gloves", 0.24, 1.9),
@@ -1050,38 +1053,482 @@ _FIT_KIND_SPECS = (
 )
 
 
+def _expand_vtx_components(comps: List[str]) -> List[int]:
+    """Expand Maya componentList strings like ['vtx[3]', 'vtx[10:12]'] into vertex indices."""
+    import re
+    out: List[int] = []
+    pat = re.compile(r"\[(\d+)(?::(\d+))?\]")
+    for c in comps or []:
+        m = pat.search(str(c))
+        if not m:
+            continue
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) is not None else start
+        if end < start:
+            start, end = end, start
+        out.extend(range(start, end + 1))
+    return out
+
+
+def _read_bs_target_world_disp(
+    bs_node: str,
+    target_alias: str,
+    num_verts: int,
+    body_wm_3x3: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Read sparse object-space deltas of a blendShape alias and transform to world space."""
+    import re
+    import maya.cmds as cmds
+    if not bs_node or not target_alias or not cmds.objExists(bs_node):
+        return None
+    pairs = cmds.aliasAttr(bs_node, q=True) or []
+    w_idx: Optional[int] = None
+    for i in range(0, len(pairs) - 1, 2):
+        if str(pairs[i]) == str(target_alias):
+            m = re.search(r"\[(\d+)\]", str(pairs[i + 1]))
+            if m:
+                w_idx = int(m.group(1))
+                break
+    if w_idx is None:
+        return None
+    item_plug = f"{bs_node}.inputTarget[0].inputTargetGroup[{w_idx}].inputTargetItem[6000]"
+    try:
+        comps = cmds.getAttr(f"{item_plug}.inputComponentsTarget") or []
+        pts = cmds.getAttr(f"{item_plug}.inputPointsTarget") or []
+    except Exception:
+        return None
+    vids = _expand_vtx_components(comps)
+    if not vids or not pts or len(vids) != len(pts):
+        return None
+    disp_obj = np.zeros((num_verts, 3), dtype=np.float32)
+    for vi, p in zip(vids, pts):
+        if 0 <= vi < num_verts:
+            disp_obj[vi, 0] = float(p[0])
+            disp_obj[vi, 1] = float(p[1])
+            disp_obj[vi, 2] = float(p[2])
+    return disp_obj @ body_wm_3x3
+
+
+def _collect_uv_tris_by_sg(mesh_shape: str) -> Tuple[List[object], Dict[int, np.ndarray], Optional[np.ndarray]]:
+    """Return (sg_objs, sg_idx -> UV triangle array (N,3,2), all_tris (M,3,2))."""
+    import maya.api.OpenMaya as om2
+    sel = om2.MSelectionList()
+    sel.add(mesh_shape)
+    dag = sel.getDagPath(0)
+    fn_m = om2.MFnMesh(dag)
+    try:
+        u_arr, v_arr = fn_m.getUVs()
+        uv_counts, uv_ids = fn_m.getAssignedUVs()
+    except Exception:
+        return [], {}, None
+    if len(u_arr) == 0 or len(uv_counts) == 0:
+        return [], {}, None
+    try:
+        sg_objs, poly_sg_idx = fn_m.getConnectedShaders(0)
+    except Exception:
+        sg_objs, poly_sg_idx = [], []
+
+    u_np = np.asarray(u_arr, dtype=np.float32)
+    v_np = np.asarray(v_arr, dtype=np.float32)
+    uv_ids_list = list(uv_ids)
+    by_sg: Dict[int, List[Tuple[int, int, int]]] = {}
+    all_t: List[Tuple[int, int, int]] = []
+    cursor = 0
+    for fi, cnt in enumerate(uv_counts):
+        c = int(cnt)
+        if c >= 3 and (cursor + c) <= len(uv_ids_list):
+            sg_i = int(poly_sg_idx[fi]) if fi < len(poly_sg_idx) else -1
+            i0 = int(uv_ids_list[cursor])
+            bucket = by_sg.setdefault(sg_i, [])
+            for k in range(1, c - 1):
+                tri = (i0, int(uv_ids_list[cursor + k]), int(uv_ids_list[cursor + k + 1]))
+                bucket.append(tri)
+                all_t.append(tri)
+        cursor += c
+
+    def _pack(tlist: List[Tuple[int, int, int]]) -> np.ndarray:
+        idx = np.asarray(tlist, dtype=np.int32)
+        tris = np.empty((len(idx), 3, 2), dtype=np.float32)
+        tris[:, :, 0] = u_np[idx]
+        tris[:, :, 1] = v_np[idx]
+        return tris
+
+    out_map = {k: _pack(v) for k, v in by_sg.items() if v}
+    all_tris = _pack(all_t) if all_t else None
+    return list(sg_objs), out_map, all_tris
+
+
+_ALPHA_IMG_CACHE: Dict[Tuple[str, float], np.ndarray] = {}
+
+
+def _load_image_rgba_np(fp: str) -> Optional[np.ndarray]:
+    """Unicode-safe RGBA uint8 image loader (row 0 = bottom V=0, matching Maya MImage)."""
+    import ctypes
+    import shutil
+    import tempfile
+    import maya.api.OpenMaya as om2
+
+    if not fp or not os.path.isfile(fp):
+        return None
+    try:
+        mtime = float(os.path.getmtime(fp))
+    except Exception:
+        mtime = 0.0
+    ck = (fp, mtime)
+    if ck in _ALPHA_IMG_CACHE:
+        return _ALPHA_IMG_CACHE[ck]
+
+    tmp_path = None
+    try:
+        is_ascii = all(ord(ch) < 128 for ch in fp)
+        read_path = fp
+        if not is_ascii:
+            ext = os.path.splitext(fp)[1] or ".png"
+            fd, tmp_path = tempfile.mkstemp(prefix="kk_tex_", suffix=ext)
+            os.close(fd)
+            shutil.copyfile(fp, tmp_path)
+            read_path = tmp_path
+
+        img = om2.MImage()
+        img.readFromFile(read_path)
+        w, h = img.getSize()
+        if w <= 0 or h <= 0:
+            return None
+        raw = (ctypes.c_ubyte * (w * h * 4)).from_address(int(img.pixels()))
+        arr = np.ctypeslib.as_array(raw).reshape(h, w, 4).copy()
+        if len(_ALPHA_IMG_CACHE) >= 64:
+            _ALPHA_IMG_CACHE.pop(next(iter(_ALPHA_IMG_CACHE)))
+        _ALPHA_IMG_CACHE[ck] = arr
+        return arr
+    except Exception:
+        # Qt QImage fallback if available
+        try:
+            try:
+                from PySide6.QtGui import QImage
+            except ImportError:
+                from PySide2.QtGui import QImage
+            qi = QImage(fp)
+            if qi.isNull():
+                return None
+            qi = qi.convertToFormat(QImage.Format_RGBA8888)
+            w, h = qi.width(), qi.height()
+            if w <= 0 or h <= 0:
+                return None
+            ptr = qi.constBits()
+            buf = np.frombuffer(ptr, dtype=np.uint8, count=h * qi.bytesPerLine()).reshape(h, qi.bytesPerLine())
+            arr = buf[:, : w * 4].reshape(h, w, 4)[::-1].copy()
+            if len(_ALPHA_IMG_CACHE) >= 64:
+                _ALPHA_IMG_CACHE.pop(next(iter(_ALPHA_IMG_CACHE)))
+            _ALPHA_IMG_CACHE[ck] = arr
+            return arr
+        except Exception:
+            return None
+    finally:
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def _build_mesh_alpha_info(mesh_shape: str, fn_g: object) -> Optional[dict]:
+    """Build per-shadingGroup opacity/alpha texture lookup for per-hit UV cutout filtering."""
+    import maya.api.OpenMaya as om2
+    import maya.cmds as cmds
+    try:
+        sg_objs, poly_sg_idx = fn_g.getConnectedShaders(0)
+    except Exception:
+        return None
+    sg_tex: Dict[int, Tuple[np.ndarray, int, bool]] = {}
+    for sg_i, obj in enumerate(sg_objs or []):
+        try:
+            sg = om2.MFnDependencyNode(obj).name()
+        except Exception:
+            continue
+        for shd in cmds.listConnections(f"{sg}.surfaceShader", s=True, d=False) or []:
+            plug_hit = None
+            inv = False
+            for attr_n, is_inv in (("opacityR", False), ("opacity", False), ("transparencyR", True), ("transparency", True)):
+                if not cmds.attributeQuery(attr_n, node=shd, exists=True):
+                    continue
+                cons = cmds.listConnections(f"{shd}.{attr_n}", s=True, d=False, type="file", plugs=True) or []
+                if cons:
+                    plug_hit = str(cons[0])
+                    inv = is_inv
+                    break
+            if not plug_hit:
+                continue
+            fnode = plug_hit.split(".")[0]
+            fp = str(cmds.getAttr(f"{fnode}.fileTextureName") or "")
+            px = _load_image_rgba_np(fp)
+            if px is None:
+                continue
+            ch_idx = 0 if plug_hit.endswith((".outColorR", ".outColorG", ".outColorB")) else 3
+            # Check if alpha channel / color channel actually has any transparency before enabling
+            if not inv and int(px[:, :, ch_idx].min()) >= 250:
+                continue
+            if inv and int(px[:, :, ch_idx].max()) <= 5:
+                continue
+            sg_tex[sg_i] = (px, ch_idx, inv)
+            break
+    if not sg_tex:
+        return None
+    return {"poly_sg": list(poly_sg_idx), "sg_tex": sg_tex}
+
+
+def _is_hit_opaque(
+    fn_g: object,
+    alpha_info: Optional[dict],
+    world_pt: object,
+    face_id: int,
+    threshold: int = 128,
+) -> bool:
+    """Return True if the UV point at `world_pt` on `face_id` is opaque cloth (alpha >= threshold)."""
+    if not alpha_info:
+        return True
+    import maya.api.OpenMaya as om2
+    poly_sg = alpha_info["poly_sg"]
+    sg_tex = alpha_info["sg_tex"]
+    sg_i = int(poly_sg[face_id]) if (0 <= face_id < len(poly_sg)) else 0
+    tex = sg_tex.get(sg_i)
+    if tex is None:
+        if len(sg_tex) == 1:
+            tex = next(iter(sg_tex.values()))
+        else:
+            return True
+    px, ch_idx, inv = tex
+    try:
+        u, v, _ = fn_g.getUVAtPoint(world_pt, om2.MSpace.kWorld)
+    except Exception:
+        return True
+    h, w = px.shape[0], px.shape[1]
+    col = min(w - 1, max(0, int((float(u) % 1.0) * w)))
+    row = min(h - 1, max(0, int((float(v) % 1.0) * h)))
+    val = int(px[row, col, ch_idx])
+    if inv:
+        val = 255 - val
+    return val >= threshold
+
+
+def _is_export_inactive_or_hidden(mesh_shape: str, stop_ancestor: Optional[str] = None) -> bool:
+    """Return True if mesh_shape or an ancestor is flagged kkExportInactive or explicitly hidden."""
+    import maya.cmds as cmds
+    if not mesh_shape or not cmds.objExists(mesh_shape):
+        return True
+    stop_fp = (cmds.ls(stop_ancestor, long=True) or [stop_ancestor])[0] if (stop_ancestor and cmds.objExists(stop_ancestor)) else None
+    cur = (cmds.ls(mesh_shape, long=True) or [mesh_shape])[0]
+    depth = 0
+    while cur and depth < 32:
+        depth += 1
+        if cmds.attributeQuery("kkExportInactive", node=cur, exists=True):
+            try:
+                if bool(cmds.getAttr(f"{cur}.kkExportInactive")):
+                    return True
+            except Exception:
+                pass
+        if stop_fp and cur == stop_fp:
+            break
+        if cmds.attributeQuery("visibility", node=cur, exists=True):
+            try:
+                if not bool(cmds.getAttr(f"{cur}.visibility")):
+                    return True
+            except Exception:
+                pass
+        pars = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+        cur = pars[0] if pars else ""
+    return False
+
+
+def _get_pre_deformer_points_object(mesh_tr: str, fallback_fn: object, expected_verts: int):
+    """Read true undeformed object-space points from the upstream intermediate ShapeOrig.
+
+    Prevents post-skin offsets (e.g. AutoNippleFlatten, Pushup, deltaMush) from baking into
+    every pre-skin blendShape target delta and multiplying when several garments are active.
+    """
+    import maya.api.OpenMaya as om2
+    import maya.cmds as cmds
+    shps = cmds.listRelatives(mesh_tr, shapes=True, type="mesh", fullPath=True) or []
+    inter = [s for s in shps if cmds.getAttr(f"{s}.intermediateObject")]
+    if inter:
+        def _rank(shp: str) -> Tuple[int, int, str]:
+            has_out = bool(
+                cmds.listConnections(f"{shp}.outMesh", s=False, d=True)
+                or cmds.listConnections(f"{shp}.worldMesh", s=False, d=True)
+            )
+            return (0 if has_out else 1, 0 if "orig" in shp.split("|")[-1].lower() else 1, shp)
+
+        for s in sorted(inter, key=_rank):
+            try:
+                sel = om2.MSelectionList()
+                sel.add(s)
+                fn_o = om2.MFnMesh(sel.getDagPath(0))
+                pts = fn_o.getPoints(om2.MSpace.kObject)
+                if len(pts) == expected_verts:
+                    return pts
+            except Exception:
+                continue
+    return fallback_fn.getPoints(om2.MSpace.kObject)
+
+
+def _compute_boundary_feather_disp(
+    base_disp: np.ndarray,
+    covered_mask: np.ndarray,
+    eligible_mask: np.ndarray,
+    start_v: np.ndarray,
+    b_tris: np.ndarray,
+    adj: List[List[int]],
+    feather_r: float,
+    canon: Optional[np.ndarray],
+) -> np.ndarray:
+    """Geodesic cosine-bell outward feathering + curvature-continuous smoothing across half-cup rims."""
+    import heapq
+
+    n_v = len(start_v)
+    if not np.any(covered_mask) or feather_r <= 1e-4:
+        return base_disp
+
+    # Find covered vertices that touch at least one uncovered eligible neighbor
+    cov_ids = np.where(covered_mask)[0]
+    dist = np.full(n_v, np.inf, dtype=np.float32)
+    src_b = np.full(n_v, -1, dtype=np.int32)
+    pq: List[Tuple[float, int, int]] = []
+    for vi in cov_ids:
+        vi_i = int(vi)
+        if np.linalg.norm(base_disp[vi_i]) < 1e-4:
+            continue
+        is_bnd = False
+        for nb in adj[vi_i]:
+            if eligible_mask[nb] and not covered_mask[nb]:
+                is_bnd = True
+                break
+        if is_bnd:
+            dist[vi_i] = 0.0
+            src_b[vi_i] = vi_i
+            heapq.heappush(pq, (0.0, vi_i, vi_i))
+
+    if not pq:
+        return base_disp
+
+    while pq:
+        d_cur, u, s_id = heapq.heappop(pq)
+        if d_cur > dist[u] + 1e-6:
+            continue
+        if d_cur >= feather_r:
+            continue
+        pu = start_v[u]
+        for nb in adj[u]:
+            if covered_mask[nb] or not eligible_mask[nb]:
+                continue
+            step_l = float(np.linalg.norm(start_v[nb] - pu))
+            nd = d_cur + step_l
+            if nd < feather_r and nd < dist[nb]:
+                dist[nb] = nd
+                src_b[nb] = s_id
+                heapq.heappush(pq, (nd, nb, s_id))
+
+    feather_mask = (~covered_mask) & (src_b >= 0) & (dist <= feather_r)
+    if not np.any(feather_mask):
+        return base_disp
+
+    out = base_disp.copy()
+    f_ids = np.where(feather_mask)[0]
+    ratio = np.clip(dist[f_ids] / float(feather_r), 0.0, 1.0)
+    # Cosine bell: 1.0 at cup rim -> 0.0 at feather_r with zero-slope tangent at both ends
+    bell = (0.5 * (1.0 + np.cos(np.pi * ratio))).astype(np.float32)
+    out[f_ids] = base_disp[src_b[f_ids]] * bell[:, None]
+
+    union_mask = covered_mask | feather_mask
+    # Smooth displacement continuously across covered + feather collar (preserve zero outside union)
+    sm = _laplacian_smooth(out, b_tris, iters=6, lam=0.48, verts=start_v, canon=canon)
+    return np.where(union_mask[:, None], sm, 0.0)
+
+
 def _is_cutout_or_sheer_mesh(mesh_shape: str) -> bool:
-    """Return True if a garment mesh's opacity texture has significant transparent cutouts (lace/fishnet)."""
+    """Return True if a garment mesh's opacity texture has >30% cutout inside UV-covered triangles.
+
+    Samples only UV-triangle interiors weighted by UV area so empty UV padding/margins
+    (common on wedding dresses & lingerie atlases) never cause false-positive skips.
+    """
     import ctypes
     import os
     import maya.api.OpenMaya as om2
     import maya.cmds as cmds
 
-    sgs = list(dict.fromkeys(cmds.listConnections(mesh_shape, type="shadingEngine") or []))
-    for sg in sgs:
+    sg_objs, uv_tris_by_sg, all_uv_tris = _collect_uv_tris_by_sg(mesh_shape)
+    if all_uv_tris is None or len(all_uv_tris) == 0:
+        return False
+
+    sg_names: List[str] = []
+    for obj in sg_objs:
+        try:
+            sg_names.append(om2.MFnDependencyNode(obj).name())
+        except Exception:
+            sg_names.append("")
+    if not sg_names:
+        sg_names = list(dict.fromkeys(cmds.listConnections(mesh_shape, type="shadingEngine") or []))
+
+    # Barycentric stencils (all strictly inside triangle)
+    bary_10 = np.array([
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8],
+        [0.5, 0.3, 0.2], [0.5, 0.2, 0.3], [0.3, 0.5, 0.2],
+        [0.2, 0.5, 0.3], [0.3, 0.2, 0.5], [0.2, 0.3, 0.5],
+    ], dtype=np.float32)
+    bary_4 = np.array([
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6],
+    ], dtype=np.float32)
+
+    seen_sg = set()
+    for sg_i, sg in enumerate(sg_names):
+        if not sg or sg in seen_sg:
+            continue
+        seen_sg.add(sg)
+        tris = uv_tris_by_sg.get(sg_i) if len(sg_names) > 1 else all_uv_tris
+        if tris is None or len(tris) == 0:
+            continue
+        # Signed double-area in UV space
+        du1 = tris[:, 1, 0] - tris[:, 0, 0]
+        dv1 = tris[:, 1, 1] - tris[:, 0, 1]
+        du2 = tris[:, 2, 0] - tris[:, 0, 0]
+        dv2 = tris[:, 2, 1] - tris[:, 0, 1]
+        areas = 0.5 * np.abs(du1 * dv2 - dv1 * du2)
+        valid = areas > 1e-10
+        if not np.any(valid):
+            continue
+        tris = tris[valid]
+        areas = areas[valid]
+        if float(areas.sum()) < 1e-9:
+            continue
+
         for shd in cmds.listConnections(f"{sg}.surfaceShader", s=True, d=False) or []:
             if not cmds.attributeQuery("opacityR", node=shd, exists=True):
                 continue
-            op_con = cmds.listConnections(f"{shd}.opacityR", s=True, d=False, type="file") or []
-            if not op_con:
+            op_plugs = cmds.listConnections(f"{shd}.opacityR", s=True, d=False, type="file", plugs=True) or []
+            if not op_plugs:
                 continue
-            fp = str(cmds.getAttr(f"{op_con[0]}.fileTextureName") or "")
+            src_plug = str(op_plugs[0])
+            file_node = src_plug.split(".")[0]
+            fp = str(cmds.getAttr(f"{file_node}.fileTextureName") or "")
             if not fp or not os.path.isfile(fp):
                 continue
+            ch_idx = 0 if src_plug.endswith((".outColorR", ".outColorG", ".outColorB")) else 3
             try:
-                img = om2.MImage()
-                img.readFromFile(fp)
-                w, h = img.getSize()
-                if w <= 0 or h <= 0:
+                px = _load_image_rgba_np(fp)
+                if px is None:
                     continue
-                buf = (ctypes.c_ubyte * (w * h * 4)).from_address(int(img.pixels()))
-                step = max(1, (w * h) // 4000)
-                zero = tot = 0
-                for i in range(0, w * h, step):
-                    if buf[i * 4 + 3] < 20:
-                        zero += 1
-                    tot += 1
-                if tot > 0 and (zero / float(tot)) > 0.30:
+                h, w = px.shape[0], px.shape[1]
+                bary = bary_10 if len(tris) < 500 else bary_4
+                k_pts = len(bary)
+                # (N, k_pts) UV sample coordinates
+                su = tris[:, 0, 0:1] * bary[:, 0] + tris[:, 1, 0:1] * bary[:, 1] + tris[:, 2, 0:1] * bary[:, 2]
+                sv = tris[:, 0, 1:2] * bary[:, 0] + tris[:, 1, 1:2] * bary[:, 1] + tris[:, 2, 1:2] * bary[:, 2]
+                cols = np.clip((np.mod(su, 1.0) * w).astype(np.int32), 0, w - 1)
+                rows = np.clip((np.mod(sv, 1.0) * h).astype(np.int32), 0, h - 1)
+                vals = px[rows, cols, ch_idx]
+                sample_w = np.broadcast_to((areas / float(k_pts))[:, None], vals.shape)
+                tot_w = float(sample_w.sum())
+                if tot_w > 0.0 and (float(sample_w[vals < 20].sum()) / tot_w) > 0.30:
                     return True
             except Exception:
                 pass
@@ -1123,6 +1570,7 @@ def wire_auto_fit_body(
     - Skips cutout/lace/fishnet meshes (>30% transparent opacity) to prevent shrinking skin under holes.
     - Mutual-exclusion gates prevent double-shrinking (`Top` covers `Bra`; `Bottom` covers `Shorts`).
     """
+    import json
     import math
     import re
     import maya.api.OpenMaya as om2
@@ -1145,301 +1593,474 @@ def wire_auto_fit_body(
     if not cmds.attributeQuery("BodyFitStrength", node=outfit_ctrl, exists=True):
         cmds.addAttr(outfit_ctrl, longName="BodyFitStrength", niceName="穿衣防穿模收缩强度", attributeType="double", min=0.0, max=2.0, defaultValue=1.0, keyable=True)
 
-    fn_b = om2.MFnMesh(body_dag)
-    mpts = fn_b.getPoints(om2.MSpace.kWorld)
-    mnrms = fn_b.getVertexNormals(False, om2.MSpace.kWorld)
-    b_verts = np.array([[p.x, p.y, p.z] for p in mpts], dtype=np.float32)
-    b_nrms = np.array([[n.x, n.y, n.z] for n in mnrms], dtype=np.float32)
-    b_nrms = b_nrms / np.maximum(np.linalg.norm(b_nrms, axis=1, keepdims=True), 1e-6)
-    _, tv = fn_b.getTriangles()
-    b_tris = np.array(tv, dtype=np.int32).reshape(-1, 3)
-
-    # Discover all (sel_idx, kind_key) -> on_grp lists from CTRL_Outfit condition nodes
-    slot_garments: Dict[int, Dict[str, List[str]]] = {}
-    kind_to_attr = {k: a for k, a, _, _ in _FIT_KIND_SPECS}
-    kind_to_spec = {k: (a, clr, cap) for k, a, clr, cap in _FIT_KIND_SPECS}
-    pat_c = re.compile(rf"^{re.escape(prefix)}_s(\d+)_([a-z0-9_]+)_onCond$")
-    for kind_k, attr_n in kind_to_attr.items():
-        if not cmds.attributeQuery(attr_n, node=outfit_ctrl, exists=True):
-            continue
-        for cnd in cmds.listConnections(f"{outfit_ctrl}.{attr_n}", s=False, d=True, type="condition") or []:
-            m = pat_c.match(cnd.split("|")[-1].split(":")[-1])
-            if m and m.group(2) == kind_k:
-                grps = cmds.listConnections(f"{cnd}.outColorR", s=False, d=True, type="transform") or []
-                if grps:
-                    slot_garments.setdefault(int(m.group(1)), {})[kind_k] = grps
-    if not slot_garments:
-        return out
-
-    # Precompute vertex adjacency once for smooth displacement transitions
-    adj: List[List[int]] = [[] for _ in range(len(b_verts))]
-    for a, b, c in b_tris:
-        adj[a].extend((int(b), int(c)))
-        adj[b].extend((int(a), int(c)))
-        adj[c].extend((int(a), int(b)))
-
-    # Exclude head/face/eyes from ever being shrunk by collars/hats/masks
-    head_y_cut = float(b_verts[:, 1].max()) - 22.0
-    bmap_fit = bone_name_to_node or {}
-    head_j_direct = bmap_fit.get("cf_j_head") or bmap_fit.get("cm_j_head")
-    if head_j_direct and cmds.objExists(head_j_direct):
-        head_y_cut = float(cmds.xform(head_j_direct, q=True, ws=True, translation=True)[1]) - 1.5
-    else:
-        head_j = cmds.ls("*cf_j_head", "*:*cf_j_head", "*cm_j_head", "*:*cm_j_head", type="joint", long=True) or []
-        if head_j:
-            head_y_cut = float(cmds.xform(head_j[0], q=True, ws=True, translation=True)[1]) - 1.5
-    eligible_mask = b_verts[:, 1] < head_y_cut
-
-    def _compute_normals(cur_v: np.ndarray) -> np.ndarray:
-        v0 = cur_v[b_tris[:, 0]]
-        fn_t = np.cross(cur_v[b_tris[:, 1]] - v0, cur_v[b_tris[:, 2]] - v0)
-        vn = np.zeros_like(cur_v)
-        np.add.at(vn, b_tris[:, 0], fn_t)
-        np.add.at(vn, b_tris[:, 1], fn_t)
-        np.add.at(vn, b_tris[:, 2], fn_t)
-        return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-6)
-
-    def _collect_mesh_fns(grps: List[str]) -> Tuple[List[Tuple[object, object]], Optional[Tuple[float, ...]]]:
-        mfs = []
-        union_bb = None
-        for g in grps:
-            if not cmds.objExists(g):
-                continue
-            for shp in cmds.listRelatives(g, allDescendents=True, type="mesh", fullPath=True) or []:
-                if cmds.getAttr(f"{shp}.intermediateObject"):
+    # Temporarily zero existing blendShape/deltaMush envelopes so we snapshot true bare rest geometry
+    saved_envs: List[Tuple[str, float]] = []
+    hist_all = cmds.listHistory(body_tr, pdo=True) or []
+    for h_node in hist_all:
+        nt = cmds.nodeType(h_node)
+        if nt in ("blendShape", "deltaMush") and cmds.attributeQuery("envelope", node=h_node, exists=True):
+            try:
+                if cmds.getAttr(f"{h_node}.envelope", lock=True):
                     continue
-                if _is_cutout_or_sheer_mesh(shp):
+                if cmds.listConnections(f"{h_node}.envelope", s=True, d=False):
                     continue
-                gbb = cmds.exactWorldBoundingBox(shp)
-                if union_bb is None:
-                    union_bb = list(gbb)
-                else:
-                    for i in range(3):
-                        union_bb[i] = min(union_bb[i], gbb[i])
-                    for i in range(3, 6):
-                        union_bb[i] = max(union_bb[i], gbb[i])
-                sel = om2.MSelectionList()
-                sel.add(shp)
-                fn_g = om2.MFnMesh(sel.getDagPath(0))
-                mfs.append((fn_g, fn_g.autoUniformGridParams()))
-        return mfs, tuple(union_bb) if union_bb is not None else None
+                cur_e = float(cmds.getAttr(f"{h_node}.envelope"))
+                saved_envs.append((h_node, cur_e))
+                if cur_e != 0.0:
+                    cmds.setAttr(f"{h_node}.envelope", 0.0)
+            except Exception:
+                pass
 
-    def _solve_disp_for_grps(grps: List[str], clearance_cm: float, max_cap: float) -> Tuple[np.ndarray, float]:
-        disp = np.zeros_like(b_verts)
-        mesh_fns, ubb = _collect_mesh_fns(grps)
-        if not mesh_fns or ubb is None:
-            return disp, 0.0
+    try:
+        fn_b = om2.MFnMesh(body_dag)
+        mpts = fn_b.getPoints(om2.MSpace.kWorld)
+        mnrms = fn_b.getVertexNormals(False, om2.MSpace.kWorld)
+        b_verts = np.array([[p.x, p.y, p.z] for p in mpts], dtype=np.float32)
+        b_nrms = np.array([[n.x, n.y, n.z] for n in mnrms], dtype=np.float32)
+        b_nrms = b_nrms / np.maximum(np.linalg.norm(b_nrms, axis=1, keepdims=True), 1e-6)
+        _, tv = fn_b.getTriangles()
+        b_tris = np.array(tv, dtype=np.int32).reshape(-1, 3)
 
-        pad = max_cap + 0.6
-        in_box = (
-            eligible_mask
-            & (b_verts[:, 0] >= ubb[0] - pad) & (b_verts[:, 0] <= ubb[3] + pad)
-            & (b_verts[:, 1] >= ubb[1] - pad) & (b_verts[:, 1] <= ubb[4] + pad)
-            & (b_verts[:, 2] >= ubb[2] - pad) & (b_verts[:, 2] <= ubb[5] + pad)
-        )
-        cand_ids = np.where(in_box)[0]
-        if len(cand_ids) < 3:
-            return disp, 0.0
-        cand_set = set(int(i) for i in cand_ids)
+        body_wm = om2.MMatrix(cmds.xform(body_tr, q=True, ws=True, matrix=True))
+        body_inv = body_wm.inverse()
+        body_wm_3x3 = np.array([[body_wm.getElement(r, c) for c in range(3)] for r in range(3)], dtype=np.float32)
+        orig_local = _get_pre_deformer_points_object(body_tr, fn_b, len(b_verts))
 
-        cur_v = b_verts.copy()
-        cur_n = b_nrms.copy()
-        max_raw = 0.0
-        for pass_idx in range(3):
-            step_disp = np.zeros_like(b_verts)
-            hit_mask = np.zeros(len(b_verts), dtype=bool)
-            clr = clearance_cm if pass_idx == 0 else (clearance_cm * 0.85)
-
-            for vi in cand_ids:
-                pv = cur_v[vi]
-                nv = cur_n[vi]
-                p_pt = om2.MPoint(float(pv[0]), float(pv[1]), float(pv[2]))
-                ray_src = om2.MFloatPoint(float(pv[0]), float(pv[1]), float(pv[2]), 1.0)
-                ray_dir = om2.MFloatVector(float(-nv[0]), float(-nv[1]), float(-nv[2]))
-                best_signed = 0.0
-                best_vec = None
-                for fn_g, accel in mesh_fns:
-                    if pass_idx == 0:
-                        hits = fn_g.allIntersections(
-                            ray_src, ray_dir, om2.MSpace.kWorld, max_cap, False,
-                            sortHits=True, accelParams=accel, tolerance=1e-5,
-                        )
-                        if not hits or len(hits[0]) == 0:
-                            continue
-                        hit_ok = False
-                        for _hp, t_dist, fid in zip(hits[0], hits[1], hits[2]):
-                            if t_dist < 0.005 or t_dist > max_cap:
-                                continue
-                            nf = fn_g.getPolygonNormal(int(fid), om2.MSpace.kWorld)
-                            nf_len = max(1e-6, float(nf.length()))
-                            if (float(nf.x) * float(nv[0]) + float(nf.y) * float(nv[1]) + float(nf.z) * float(nv[2])) / nf_len > 0.20:
-                                hit_ok = True
-                                break
-                        if not hit_ok:
-                            continue
-                    cp, cn, _ = fn_g.getClosestPointAndNormal(p_pt, om2.MSpace.kWorld)
-                    cn_len = max(1e-6, float(cn.length()))
-                    cnx, cny, cnz = float(cn.x) / cn_len, float(cn.y) / cn_len, float(cn.z) / cn_len
-                    cd = math.sqrt((float(pv[0]) - float(cp.x)) ** 2 + (float(pv[1]) - float(cp.y)) ** 2 + (float(pv[2]) - float(cp.z)) ** 2)
-                    if cd > (max_cap if pass_idx == 0 else 1.2):
-                        continue
-                    if (cnx * float(nv[0]) + cny * float(nv[1]) + cnz * float(nv[2])) <= 0.15:
-                        continue
-                    signed = (float(pv[0]) - float(cp.x)) * cnx + (float(pv[1]) - float(cp.y)) * cny + (float(pv[2]) - float(cp.z)) * cnz
-                    if signed > -clr:
-                        push = min(max_cap, signed + clr)
-                        if push > best_signed:
-                            best_signed = push
-                            best_vec = np.array([-cnx * push, -cny * push, -cnz * push], dtype=np.float32)
-                if best_vec is not None:
-                    step_disp[vi] = best_vec
-                    hit_mask[vi] = True
-                    if pass_idx == 0 and best_signed > max_raw:
-                        max_raw = best_signed
-
-            if not np.any(hit_mask):
-                break
-            if pass_idx == 0 and max_raw < min_trigger_cm:
-                return np.zeros_like(b_verts), 0.0
-
-            if pass_idx == 0:
-                sm_v = _laplacian_smooth(step_disp, b_tris, iters=3, lam=0.45, verts=b_verts)
-                # Restrict neighbor feathering strictly to vertices inside this garment's bbox
-                disp = np.where(hit_mask[:, None], step_disp, np.where(in_box[:, None], sm_v, 0.0))
-            else:
-                disp += step_disp
-                if pass_idx == 1:
-                    for vi in np.where(hit_mask)[0]:
-                        sv = step_disp[vi]
-                        for nb in adj[int(vi)]:
-                            if nb in cand_set and not hit_mask[nb]:
-                                disp[nb] += sv * 0.15
-
-            tot_l = np.linalg.norm(disp, axis=1)
-            over_t = tot_l > max_cap
-            if np.any(over_t):
-                disp[over_t] *= (max_cap / tot_l[over_t])[:, None]
-            cur_v = b_verts + disp
-            cur_n = _compute_normals(cur_v)
-
-        return disp, float(max_raw)
-
-    body_wm = om2.MMatrix(cmds.xform(body_tr, q=True, ws=True, matrix=True))
-    body_inv = body_wm.inverse()
-    orig_local = fn_b.getPoints(om2.MSpace.kObject)
-
-    bs_node = None
-    existing_bs = [h for h in (cmds.listHistory(body_tr, pdo=True) or []) if cmds.nodeType(h) == "blendShape"]
-    target_idx = 0
-    if existing_bs:
-        bs_node = existing_bs[0]
-        target_idx = len(cmds.blendShape(bs_node, q=True, weight=True) or [])
-
-    def _add_bs_target(t_name: str, disp_world: np.ndarray) -> str:
-        nonlocal bs_node, target_idx
-        dup = cmds.duplicate(body_tr, name=t_name)[0]
-        d_shps = [s for s in (cmds.listRelatives(dup, shapes=True, type="mesh", fullPath=True) or []) if not cmds.getAttr(f"{s}.intermediateObject")]
-        sel_s = om2.MSelectionList()
-        sel_s.add(d_shps[0])
-        fn_d = om2.MFnMesh(sel_s.getDagPath(0))
-        inv_3x3 = np.array([[body_inv.getElement(r, c) for c in range(3)] for r in range(3)], dtype=np.float32)
-        orig_np = np.array([[p.x, p.y, p.z] for p in orig_local], dtype=np.float32)
-        new_np = orig_np + (disp_world @ inv_3x3)
-        pts_list = new_np.tolist()
-        new_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in pts_list])
-        try:
-            fn_d.setPoints(new_pts, om2.MSpace.kObject)
-            if bs_node is None:
-                bs_node = _create_pre_skin_blendshape(dup, body_tr, f"{prefix}_AutoFitBody_BS")
-                if not cmds.attributeQuery(t_name, node=bs_node, exists=True):
-                    cmds.aliasAttr(t_name, f"{bs_node}.w[0]")
-                cmds.setAttr(f"{bs_node}.{t_name}", 0.0)
-                target_idx = 1
-            else:
-                cmds.blendShape(bs_node, edit=True, target=(body_tr, target_idx, dup, 1.0))
-                if not cmds.attributeQuery(t_name, node=bs_node, exists=True):
-                    cmds.aliasAttr(t_name, f"{bs_node}.w[{target_idx}]")
-                cmds.setAttr(f"{bs_node}.{t_name}", 0.0)
-                target_idx += 1
-        finally:
-            if cmds.objExists(dup):
-                cmds.delete(dup)
-        return f"{bs_node}.{t_name}"
-
-    def _wire_kind_gate(sel_idx: int, kind_k: str, attr_n: str, md_gate: str, t_plug: str, exclude_cond: Optional[str] = None) -> str:
-        c_on = cmds.createNode("condition", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_C")
-        cmds.setAttr(f"{c_on}.operation", 0)
-        cmds.setAttr(f"{c_on}.secondTerm", 2.0)
-        cmds.setAttr(f"{c_on}.colorIfTrueR", 1.0)
-        cmds.setAttr(f"{c_on}.colorIfFalseR", 0.0)
-        cmds.connectAttr(f"{outfit_ctrl}.{attr_n}", f"{c_on}.firstTerm", force=True)
-        md_k = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_MD")
-        cmds.connectAttr(f"{md_gate}.outputX", f"{md_k}.input1X", force=True)
-        cmds.connectAttr(f"{c_on}.outColorR", f"{md_k}.input2X", force=True)
-        if exclude_cond:
-            rev_e = cmds.createNode("reverse", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_exclR")
-            cmds.connectAttr(f"{exclude_cond}.outColorR", f"{rev_e}.inputX", force=True)
-            md_ex = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_exclMD")
-            cmds.connectAttr(f"{md_k}.outputX", f"{md_ex}.input1X", force=True)
-            cmds.connectAttr(f"{rev_e}.outputX", f"{md_ex}.input2X", force=True)
-            cmds.connectAttr(f"{md_ex}.outputX", t_plug, force=True)
+        existing_bs = [h for h in hist_all if cmds.nodeType(h) == "blendShape"]
+        bs_node = existing_bs[0] if existing_bs else None
+        if bs_node:
+            w_indices = cmds.getAttr(f"{bs_node}.weight", multiIndices=True) or []
+            target_idx = (max(int(i) for i in w_indices) + 1) if w_indices else 0
         else:
-            cmds.connectAttr(f"{md_k}.outputX", t_plug, force=True)
-        return c_on
+            target_idx = 0
 
-    pairs = (("top", "bra"), ("bot", "shorts"))
-    handled = set()
-    for sel_idx, kinds_map in sorted(slot_garments.items()):
-        c_slot = cmds.createNode("condition", name=f"{prefix}_fitBody_s{sel_idx}_slotC")
-        cmds.setAttr(f"{c_slot}.operation", 0)
-        cmds.setAttr(f"{c_slot}.secondTerm", float(sel_idx))
-        cmds.setAttr(f"{c_slot}.colorIfTrueR", 1.0)
-        cmds.setAttr(f"{c_slot}.colorIfFalseR", 0.0)
-        cmds.connectAttr(f"{outfit_ctrl}.OutfitSlot", f"{c_slot}.firstTerm", force=True)
-        md_gate = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_gate")
-        cmds.connectAttr(f"{c_slot}.outColorR", f"{md_gate}.input1X", force=True)
-        cmds.connectAttr(f"{outfit_ctrl}.AutoFitBody", f"{md_gate}.input2X", force=True)
-        md_str = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_strMD")
-        cmds.connectAttr(f"{md_gate}.outputX", f"{md_str}.input1X", force=True)
-        cmds.connectAttr(f"{outfit_ctrl}.BodyFitStrength", f"{md_str}.input2X", force=True)
+        # Load ClothedBodyFit map written by ctrl_outfit (or fallback-scan blendShape aliases)
+        cbf_slot_map: Dict[str, dict] = {}
+        if cmds.attributeQuery("kkClothedBodyFitMap", node=outfit_ctrl, exists=True):
+            try:
+                raw_cbf = str(cmds.getAttr(f"{outfit_ctrl}.kkClothedBodyFitMap") or "").strip()
+                if raw_cbf:
+                    parsed = json.loads(raw_cbf)
+                    if isinstance(parsed, dict):
+                        cbf_slot_map = parsed
+            except Exception:
+                cbf_slot_map = {}
 
-        slot_created = 0
-        for outer_k, inner_k in pairs:
-            handled.update((outer_k, inner_k))
-            o_grps = kinds_map.get(outer_k) or []
-            i_grps = kinds_map.get(inner_k) or []
-            o_attr, o_clr, o_cap = kind_to_spec[outer_k]
-            i_attr, i_clr, i_cap = kind_to_spec[inner_k]
-            o_disp, o_raw = _solve_disp_for_grps(o_grps + i_grps, o_clr, o_cap) if o_grps else (np.zeros_like(b_verts), 0.0)
-            i_disp, i_raw = _solve_disp_for_grps(i_grps, i_clr, i_cap) if i_grps else (np.zeros_like(b_verts), 0.0)
-            o_cond = None
-            if o_raw >= min_trigger_cm:
-                t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{o_attr}", o_disp)
-                o_cond = _wire_kind_gate(sel_idx, outer_k, o_attr, md_str, t_plug)
-                out["targets"].append((f"BodyFit_s{sel_idx}_{o_attr}", round(o_raw, 3), round(float(np.linalg.norm(o_disp, axis=1).max()), 3)))
-                slot_created += 1
-            if i_raw >= min_trigger_cm:
-                t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{i_attr}", i_disp)
-                _wire_kind_gate(sel_idx, inner_k, i_attr, md_str, t_plug, exclude_cond=o_cond)
-                out["targets"].append((f"BodyFit_s{sel_idx}_{i_attr}", round(i_raw, 3), round(float(np.linalg.norm(i_disp, axis=1).max()), 3)))
-                slot_created += 1
+        cbf_alias_scan: Dict[Tuple[int, str], Tuple[str, str]] = {}
+        if not cbf_slot_map and bs_node:
+            pat_cbf = re.compile(r"^ClothedBodyFit_s(\d+)_(full|bra)$")
+            for bsn in existing_bs:
+                pairs = cmds.aliasAttr(bsn, q=True) or []
+                for i in range(0, len(pairs) - 1, 2):
+                    m = pat_cbf.match(str(pairs[i]))
+                    if m:
+                        cbf_alias_scan[(int(m.group(1)), m.group(2))] = (bsn, str(pairs[i]))
 
-        for kind_k, attr_n, clr, cap in _FIT_KIND_SPECS:
-            if kind_k in handled or kind_k not in kinds_map:
+        cbf_disp_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
+
+        def _get_cbf_disp(sel_idx: int, role: str) -> Optional[np.ndarray]:
+            entry = cbf_slot_map.get(str(sel_idx))
+            bsn = ""
+            tgt = ""
+            if isinstance(entry, dict):
+                bsn = str(entry.get("bs_node") or "")
+                tgt = str(entry.get("top_target" if role == "top" else "bra_target") or "")
+            elif cbf_alias_scan:
+                hit = cbf_alias_scan.get((sel_idx, "full" if role == "top" else "bra"))
+                if hit:
+                    bsn, tgt = hit
+            if not bsn or not tgt:
+                return None
+            key = (bsn, tgt)
+            if key not in cbf_disp_cache:
+                cbf_disp_cache[key] = _read_bs_target_world_disp(bsn, tgt, len(b_verts), body_wm_3x3)
+            return cbf_disp_cache[key]
+
+        # Discover all (sel_idx, kind_key) -> on_grp lists from CTRL_Outfit condition nodes
+        slot_garments: Dict[int, Dict[str, List[str]]] = {}
+        kind_to_attr = {k: a for k, a, _, _ in _FIT_KIND_SPECS}
+        kind_to_spec = {k: (a, clr, cap) for k, a, clr, cap in _FIT_KIND_SPECS}
+        pat_c = re.compile(rf"^{re.escape(prefix)}_s(\d+)_([a-z0-9_]+)_onCond$")
+        for kind_k, attr_n in kind_to_attr.items():
+            if not cmds.attributeQuery(attr_n, node=outfit_ctrl, exists=True):
                 continue
-            disp_k, raw_k = _solve_disp_for_grps(kinds_map[kind_k], clr, cap)
-            if raw_k >= min_trigger_cm:
-                t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{attr_n}", disp_k)
-                _wire_kind_gate(sel_idx, kind_k, attr_n, md_str, t_plug)
-                out["targets"].append((f"BodyFit_s{sel_idx}_{attr_n}", round(raw_k, 3), round(float(np.linalg.norm(disp_k, axis=1).max()), 3)))
-                slot_created += 1
+            for cnd in cmds.listConnections(f"{outfit_ctrl}.{attr_n}", s=False, d=True, type="condition") or []:
+                m = pat_c.match(cnd.split("|")[-1].split(":")[-1])
+                if m and m.group(2) == kind_k:
+                    grps = cmds.listConnections(f"{cnd}.outColorR", s=False, d=True, type="transform") or []
+                    if grps:
+                        slot_garments.setdefault(int(m.group(1)), {})[kind_k] = grps
+        if not slot_garments:
+            return out
 
-        if slot_created == 0:
-            cmds.delete(md_str, md_gate, c_slot)
+        # Precompute vertex adjacency once for smooth displacement transitions
+        adj: List[List[int]] = [[] for _ in range(len(b_verts))]
+        for a, b, c in b_tris:
+            adj[a].extend((int(b), int(c)))
+            adj[b].extend((int(a), int(c)))
+            adj[c].extend((int(a), int(b)))
 
-    if out["targets"]:
-        print(f"[KK_Maya] AutoFitBody pre-skin BlendShape built on {body_tr.split('|')[-1]}: {out['targets']}")
-    return out
+        # Exclude head/face/eyes from ever being shrunk by collars/hats/masks
+        head_y_cut = float(b_verts[:, 1].max()) - 22.0
+        bmap_fit = bone_name_to_node or {}
+        head_j_direct = bmap_fit.get("cf_j_head") or bmap_fit.get("cm_j_head")
+        if head_j_direct and cmds.objExists(head_j_direct):
+            head_y_cut = float(cmds.xform(head_j_direct, q=True, ws=True, translation=True)[1]) - 1.5
+        else:
+            head_j = cmds.ls("*cf_j_head", "*:*cf_j_head", "*cm_j_head", "*:*cm_j_head", type="joint", long=True) or []
+            if head_j:
+                head_y_cut = float(cmds.xform(head_j[0], q=True, ws=True, translation=True)[1]) - 1.5
+        eligible_mask = b_verts[:, 1] < head_y_cut
+
+        def _compute_normals(cur_v: np.ndarray) -> np.ndarray:
+            v0 = cur_v[b_tris[:, 0]]
+            fn_t = np.cross(cur_v[b_tris[:, 1]] - v0, cur_v[b_tris[:, 2]] - v0)
+            vn = np.zeros_like(cur_v)
+            np.add.at(vn, b_tris[:, 0], fn_t)
+            np.add.at(vn, b_tris[:, 1], fn_t)
+            np.add.at(vn, b_tris[:, 2], fn_t)
+            return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-6)
+
+        def _collect_mesh_fns(grps: List[str]) -> Tuple[List[Tuple[object, object, Optional[dict], Tuple[float, ...]]], Optional[Tuple[float, ...]]]:
+            mfs = []
+            union_bb = None
+            for g in grps:
+                if not cmds.objExists(g):
+                    continue
+                for shp in cmds.listRelatives(g, allDescendents=True, type="mesh", fullPath=True) or []:
+                    if cmds.getAttr(f"{shp}.intermediateObject"):
+                        continue
+                    if _is_export_inactive_or_hidden(shp, stop_ancestor=g):
+                        continue
+                    gbb = tuple(float(v) for v in cmds.exactWorldBoundingBox(shp))
+                    if union_bb is None:
+                        union_bb = list(gbb)
+                    else:
+                        for i in range(3):
+                            union_bb[i] = min(union_bb[i], gbb[i])
+                        for i in range(3, 6):
+                            union_bb[i] = max(union_bb[i], gbb[i])
+                    sel = om2.MSelectionList()
+                    sel.add(shp)
+                    fn_g = om2.MFnMesh(sel.getDagPath(0))
+                    a_info = _build_mesh_alpha_info(shp, fn_g)
+                    mfs.append((fn_g, fn_g.autoUniformGridParams(), a_info, gbb))
+            return mfs, tuple(union_bb) if union_bb is not None else None
+
+        def _solve_disp_for_grps(
+            grps: List[str],
+            clearance_cm: float,
+            max_cap: float,
+            base_disp_world: Optional[np.ndarray] = None,
+        ) -> Tuple[np.ndarray, float]:
+            disp = np.zeros_like(b_verts)
+            mesh_fns, ubb = _collect_mesh_fns(grps)
+            if not mesh_fns or ubb is None:
+                return disp, 0.0
+
+            start_v = (b_verts + base_disp_world) if base_disp_world is not None else b_verts.copy()
+            start_n = _compute_normals(start_v) if base_disp_world is not None else b_nrms.copy()
+
+            pad = max_cap + 0.6
+            in_box = (
+                eligible_mask
+                & (start_v[:, 0] >= ubb[0] - pad) & (start_v[:, 0] <= ubb[3] + pad)
+                & (start_v[:, 1] >= ubb[1] - pad) & (start_v[:, 1] <= ubb[4] + pad)
+                & (start_v[:, 2] >= ubb[2] - pad) & (start_v[:, 2] <= ubb[5] + pad)
+            )
+            cand_ids = np.where(in_box)[0]
+            if len(cand_ids) < 3:
+                return disp, 0.0
+
+            cur_v = start_v.copy()
+            cur_n = start_n.copy()
+            covered_mask = np.zeros(len(b_verts), dtype=bool)
+            max_raw = 0.0
+            for pass_idx in range(3):
+                step_disp = np.zeros_like(b_verts)
+                hit_mask = np.zeros(len(b_verts), dtype=bool)
+                clr = clearance_cm if pass_idx == 0 else (clearance_cm * 0.85)
+                iter_ids = cand_ids if pass_idx == 0 else np.where(covered_mask)[0]
+                if len(iter_ids) == 0:
+                    break
+
+                for vi in iter_ids:
+                    pv = cur_v[vi]
+                    px, py, pz = float(pv[0]), float(pv[1]), float(pv[2])
+                    nv = cur_n[vi]
+                    p_pt = om2.MPoint(px, py, pz)
+                    retreat = float(clr)
+                    ray_src = om2.MFloatPoint(
+                        px + float(nv[0]) * retreat,
+                        py + float(nv[1]) * retreat,
+                        pz + float(nv[2]) * retreat,
+                        1.0,
+                    )
+                    ray_dir = om2.MFloatVector(float(-nv[0]), float(-nv[1]), float(-nv[2]))
+                    ray_max = retreat + max_cap
+                    best_signed = 0.0
+                    best_vec = None
+                    for fn_g, accel, a_info, gbb in mesh_fns:
+                        if not (
+                            gbb[0] - pad <= px <= gbb[3] + pad
+                            and gbb[1] - pad <= py <= gbb[4] + pad
+                            and gbb[2] - pad <= pz <= gbb[5] + pad
+                        ):
+                            continue
+                        opaque_hit_pt = None
+                        opaque_hit_nrm = None
+                        if pass_idx == 0:
+                            hits = fn_g.allIntersections(
+                                ray_src, ray_dir, om2.MSpace.kWorld, ray_max, False,
+                                sortHits=True, accelParams=accel, tolerance=1e-5,
+                            )
+                            if not hits or len(hits[0]) == 0:
+                                continue
+                            for hp, t_dist, fid in zip(hits[0], hits[1], hits[2]):
+                                if t_dist < 0.0 or t_dist > ray_max:
+                                    continue
+                                if not _is_hit_opaque(fn_g, a_info, om2.MPoint(float(hp.x), float(hp.y), float(hp.z)), int(fid)):
+                                    continue
+                                nf = fn_g.getPolygonNormal(int(fid), om2.MSpace.kWorld)
+                                nf_len = max(1e-6, float(nf.length()))
+                                if (float(nf.x) * float(nv[0]) + float(nf.y) * float(nv[1]) + float(nf.z) * float(nv[2])) / nf_len > 0.20:
+                                    opaque_hit_pt = om2.MPoint(float(hp.x), float(hp.y), float(hp.z))
+                                    opaque_hit_nrm = (float(nf.x) / nf_len, float(nf.y) / nf_len, float(nf.z) / nf_len)
+                                    break
+                            if opaque_hit_pt is None:
+                                continue
+                            covered_mask[vi] = True
+                        cp, cn, cp_fid = fn_g.getClosestPointAndNormal(p_pt, om2.MSpace.kWorld)
+                        if a_info is not None and not _is_hit_opaque(fn_g, a_info, cp, int(cp_fid)):
+                            if opaque_hit_pt is not None and opaque_hit_nrm is not None:
+                                cp = opaque_hit_pt
+                                cnx, cny, cnz = opaque_hit_nrm
+                            else:
+                                continue
+                        else:
+                            cn_len = max(1e-6, float(cn.length()))
+                            cnx, cny, cnz = float(cn.x) / cn_len, float(cn.y) / cn_len, float(cn.z) / cn_len
+                        cd = math.sqrt((px - float(cp.x)) ** 2 + (py - float(cp.y)) ** 2 + (pz - float(cp.z)) ** 2)
+                        if cd > (max_cap if pass_idx == 0 else 1.2):
+                            continue
+                        if (cnx * float(nv[0]) + cny * float(nv[1]) + cnz * float(nv[2])) <= 0.15:
+                            continue
+                        signed = (px - float(cp.x)) * cnx + (py - float(cp.y)) * cny + (pz - float(cp.z)) * cnz
+                        if signed > -clr:
+                            push = min(max_cap, signed + clr)
+                            if push > best_signed:
+                                best_signed = push
+                                best_vec = np.array([-cnx * push, -cny * push, -cnz * push], dtype=np.float32)
+                    if best_vec is not None:
+                        step_disp[vi] = best_vec
+                        hit_mask[vi] = True
+                        if pass_idx == 0 and best_signed > max_raw:
+                            max_raw = best_signed
+
+                if not np.any(hit_mask):
+                    break
+                if pass_idx == 0 and max_raw < min_trigger_cm:
+                    return np.zeros_like(b_verts), 0.0
+
+                if pass_idx == 0:
+                    sm_v = _laplacian_smooth(step_disp, b_tris, iters=3, lam=0.45, verts=start_v)
+                    # Restrict neighbor feathering strictly to ray-covered vertices (exposed skin stays == 0)
+                    disp = np.where(hit_mask[:, None], step_disp, np.where(covered_mask[:, None], sm_v, 0.0))
+                else:
+                    disp += step_disp
+                    if pass_idx == 1:
+                        for vi in np.where(hit_mask)[0]:
+                            sv = step_disp[vi]
+                            for nb in adj[int(vi)]:
+                                if covered_mask[nb] and not hit_mask[nb]:
+                                    disp[nb] += sv * 0.15
+
+                tot_l = np.linalg.norm(disp, axis=1)
+                over_t = tot_l > max_cap
+                if np.any(over_t):
+                    disp[over_t] *= (max_cap / tot_l[over_t])[:, None]
+                cur_v = start_v + disp
+                cur_n = _compute_normals(cur_v)
+
+            # Large gap without game ClothedBodyFit (e.g. half-cup/cutout on large bust):
+            # cosine-bell outward feathering + curvature-continuous smoothing eliminates jagged cup-rim cliff!
+            if base_disp_world is None and max_raw > 1.0 and np.any(covered_mask):
+                canon_v = _build_welded_vertex_map(start_v)
+                feather_r = min(6.0, max(2.8, float(max_raw) * 2.0))
+                disp = _compute_boundary_feather_disp(
+                    disp, covered_mask, eligible_mask, start_v, b_tris, adj, feather_r, canon_v
+                )
+                # Final anti-penetration clamp on covered opaque cloth region (push deeper only where needed)
+                cur_v = start_v + disp
+                cur_n = _compute_normals(cur_v)
+                clamp_step = np.zeros_like(b_verts)
+                clamped_any = False
+                for vi in np.where(covered_mask)[0]:
+                    pv = cur_v[vi]
+                    px, py, pz = float(pv[0]), float(pv[1]), float(pv[2])
+                    nv = cur_n[vi]
+                    p_pt = om2.MPoint(px, py, pz)
+                    best_push = 0.0
+                    best_v = None
+                    for fn_g, _accel, a_info, gbb in mesh_fns:
+                        if not (
+                            gbb[0] - pad <= px <= gbb[3] + pad
+                            and gbb[1] - pad <= py <= gbb[4] + pad
+                            and gbb[2] - pad <= pz <= gbb[5] + pad
+                        ):
+                            continue
+                        cp, cn, cp_fid = fn_g.getClosestPointAndNormal(p_pt, om2.MSpace.kWorld)
+                        if a_info is not None and not _is_hit_opaque(fn_g, a_info, cp, int(cp_fid)):
+                            continue
+                        cn_len = max(1e-6, float(cn.length()))
+                        cnx, cny, cnz = float(cn.x) / cn_len, float(cn.y) / cn_len, float(cn.z) / cn_len
+                        if (cnx * float(nv[0]) + cny * float(nv[1]) + cnz * float(nv[2])) <= 0.15:
+                            continue
+                        cd = math.sqrt((px - float(cp.x)) ** 2 + (py - float(cp.y)) ** 2 + (pz - float(cp.z)) ** 2)
+                        if cd > 2.5:
+                            continue
+                        signed = (px - float(cp.x)) * cnx + (py - float(cp.y)) * cny + (pz - float(cp.z)) * cnz
+                        if signed > -(clearance_cm * 0.65):
+                            push = signed + clearance_cm * 0.65
+                            if push > best_push:
+                                best_push = push
+                                best_v = np.array([-cnx * push, -cny * push, -cnz * push], dtype=np.float32)
+                    if best_v is not None:
+                        clamp_step[vi] = best_v
+                        clamped_any = True
+                if clamped_any:
+                    pin_m = np.linalg.norm(clamp_step, axis=1) > 1e-4
+                    disp += clamp_step
+                    tot_l = np.linalg.norm(disp, axis=1)
+                    over_t = tot_l > max_cap
+                    if np.any(over_t):
+                        disp[over_t] *= (max_cap / tot_l[over_t])[:, None]
+                    pinned_disp = disp.copy()
+                    union_m = covered_mask | (np.linalg.norm(disp, axis=1) > 1e-4)
+                    # Pinned Laplacian relaxation: keep newly clamped vertices strictly behind cloth
+                    # while smoothing surrounding rim/collar vertices to avoid creases or re-penetration.
+                    cur_d = disp
+                    for _ in range(4):
+                        sm_fin = _laplacian_smooth(cur_d, b_tris, iters=1, lam=0.45, verts=start_v, canon=canon_v)
+                        cur_d = np.where(pin_m[:, None], pinned_disp, np.where(union_m[:, None], sm_fin, 0.0))
+                    disp = cur_d
+            return disp, float(max_raw)
+
+        def _add_bs_target(t_name: str, disp_world: np.ndarray) -> str:
+            nonlocal bs_node, target_idx
+            dup = cmds.duplicate(body_tr, name=t_name)[0]
+            d_shps = [s for s in (cmds.listRelatives(dup, shapes=True, type="mesh", fullPath=True) or []) if not cmds.getAttr(f"{s}.intermediateObject")]
+            sel_s = om2.MSelectionList()
+            sel_s.add(d_shps[0])
+            fn_d = om2.MFnMesh(sel_s.getDagPath(0))
+            inv_3x3 = np.array([[body_inv.getElement(r, c) for c in range(3)] for r in range(3)], dtype=np.float32)
+            orig_np = np.array([[p.x, p.y, p.z] for p in orig_local], dtype=np.float32)
+            new_np = orig_np + (disp_world @ inv_3x3)
+            pts_list = new_np.tolist()
+            new_pts = om2.MPointArray([om2.MPoint(p[0], p[1], p[2]) for p in pts_list])
+            try:
+                fn_d.setPoints(new_pts, om2.MSpace.kObject)
+                if bs_node is None:
+                    bs_node = _create_pre_skin_blendshape(dup, body_tr, f"{prefix}_AutoFitBody_BS")
+                    if not cmds.attributeQuery(t_name, node=bs_node, exists=True):
+                        cmds.aliasAttr(t_name, f"{bs_node}.w[0]")
+                    cmds.setAttr(f"{bs_node}.{t_name}", 0.0)
+                    saved_envs.append((bs_node, 1.0))
+                    target_idx = 1
+                else:
+                    cmds.blendShape(bs_node, edit=True, target=(body_tr, target_idx, dup, 1.0))
+                    if not cmds.attributeQuery(t_name, node=bs_node, exists=True):
+                        cmds.aliasAttr(t_name, f"{bs_node}.w[{target_idx}]")
+                    cmds.setAttr(f"{bs_node}.{t_name}", 0.0)
+                    target_idx += 1
+            finally:
+                if cmds.objExists(dup):
+                    cmds.delete(dup)
+            return f"{bs_node}.{t_name}"
+
+        def _wire_kind_gate(sel_idx: int, kind_k: str, attr_n: str, md_gate: str, t_plug: str, exclude_cond: Optional[str] = None) -> str:
+            c_on = cmds.createNode("condition", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_C")
+            cmds.setAttr(f"{c_on}.operation", 0)
+            cmds.setAttr(f"{c_on}.secondTerm", 2.0)
+            cmds.setAttr(f"{c_on}.colorIfTrueR", 1.0)
+            cmds.setAttr(f"{c_on}.colorIfFalseR", 0.0)
+            cmds.connectAttr(f"{outfit_ctrl}.{attr_n}", f"{c_on}.firstTerm", force=True)
+            md_k = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_MD")
+            cmds.connectAttr(f"{md_gate}.outputX", f"{md_k}.input1X", force=True)
+            cmds.connectAttr(f"{c_on}.outColorR", f"{md_k}.input2X", force=True)
+            if exclude_cond:
+                rev_e = cmds.createNode("reverse", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_exclR")
+                cmds.connectAttr(f"{exclude_cond}.outColorR", f"{rev_e}.inputX", force=True)
+                md_ex = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_{kind_k}_exclMD")
+                cmds.connectAttr(f"{md_k}.outputX", f"{md_ex}.input1X", force=True)
+                cmds.connectAttr(f"{rev_e}.outputX", f"{md_ex}.input2X", force=True)
+                cmds.connectAttr(f"{md_ex}.outputX", t_plug, force=True)
+            else:
+                cmds.connectAttr(f"{md_k}.outputX", t_plug, force=True)
+            return c_on
+
+        pairs = (("top", "bra"), ("bot", "shorts"))
+        handled = set()
+        for sel_idx, kinds_map in sorted(slot_garments.items()):
+            c_slot = cmds.createNode("condition", name=f"{prefix}_fitBody_s{sel_idx}_slotC")
+            cmds.setAttr(f"{c_slot}.operation", 0)
+            cmds.setAttr(f"{c_slot}.secondTerm", float(sel_idx))
+            cmds.setAttr(f"{c_slot}.colorIfTrueR", 1.0)
+            cmds.setAttr(f"{c_slot}.colorIfFalseR", 0.0)
+            cmds.connectAttr(f"{outfit_ctrl}.OutfitSlot", f"{c_slot}.firstTerm", force=True)
+            md_gate = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_gate")
+            cmds.connectAttr(f"{c_slot}.outColorR", f"{md_gate}.input1X", force=True)
+            cmds.connectAttr(f"{outfit_ctrl}.AutoFitBody", f"{md_gate}.input2X", force=True)
+            md_str = cmds.createNode("multiplyDivide", name=f"{prefix}_fitBody_s{sel_idx}_strMD")
+            cmds.connectAttr(f"{md_gate}.outputX", f"{md_str}.input1X", force=True)
+            cmds.connectAttr(f"{outfit_ctrl}.BodyFitStrength", f"{md_str}.input2X", force=True)
+
+            slot_created = 0
+            for outer_k, inner_k in pairs:
+                handled.update((outer_k, inner_k))
+                o_grps = kinds_map.get(outer_k) or []
+                i_grps = kinds_map.get(inner_k) or []
+                o_attr, o_clr, o_cap = kind_to_spec[outer_k]
+                i_attr, i_clr, i_cap = kind_to_spec[inner_k]
+                o_base = _get_cbf_disp(sel_idx, "top") if outer_k == "top" else None
+                i_base = _get_cbf_disp(sel_idx, "bra") if inner_k == "bra" else None
+                o_disp, o_raw = _solve_disp_for_grps(o_grps + i_grps, o_clr, o_cap, base_disp_world=o_base) if o_grps else (np.zeros_like(b_verts), 0.0)
+                i_disp, i_raw = _solve_disp_for_grps(i_grps, i_clr, i_cap, base_disp_world=i_base) if i_grps else (np.zeros_like(b_verts), 0.0)
+                o_cond = None
+                if o_raw >= min_trigger_cm:
+                    t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{o_attr}", o_disp)
+                    o_cond = _wire_kind_gate(sel_idx, outer_k, o_attr, md_str, t_plug)
+                    out["targets"].append((f"BodyFit_s{sel_idx}_{o_attr}", round(o_raw, 3), round(float(np.linalg.norm(o_disp, axis=1).max()), 3)))
+                    slot_created += 1
+                if i_raw >= min_trigger_cm:
+                    t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{i_attr}", i_disp)
+                    _wire_kind_gate(sel_idx, inner_k, i_attr, md_str, t_plug, exclude_cond=o_cond)
+                    out["targets"].append((f"BodyFit_s{sel_idx}_{i_attr}", round(i_raw, 3), round(float(np.linalg.norm(i_disp, axis=1).max()), 3)))
+                    slot_created += 1
+
+            for kind_k, attr_n, clr, cap in _FIT_KIND_SPECS:
+                if kind_k in handled or kind_k not in kinds_map:
+                    continue
+                disp_k, raw_k = _solve_disp_for_grps(kinds_map[kind_k], clr, cap)
+                if raw_k >= min_trigger_cm:
+                    t_plug = _add_bs_target(f"BodyFit_s{sel_idx}_{attr_n}", disp_k)
+                    _wire_kind_gate(sel_idx, kind_k, attr_n, md_str, t_plug)
+                    out["targets"].append((f"BodyFit_s{sel_idx}_{attr_n}", round(raw_k, 3), round(float(np.linalg.norm(disp_k, axis=1).max()), 3)))
+                    slot_created += 1
+
+            if slot_created == 0:
+                cmds.delete(md_str, md_gate, c_slot)
+
+        if out["targets"]:
+            print(f"[KK_Maya] AutoFitBody pre-skin BlendShape built on {body_tr.split('|')[-1]}: {out['targets']}")
+        return out
+    finally:
+        for h_node, orig_e in saved_envs:
+            if cmds.objExists(h_node):
+                try:
+                    cmds.setAttr(f"{h_node}.envelope", orig_e)
+                except Exception:
+                    pass
 
 
 _CLOTHES_OFFSET_ATTR_MAP = {
@@ -1512,6 +2133,8 @@ def wire_clothes_normal_offset(
             for grp in cmds.listConnections(f"{cnd}.outColorR", s=False, d=True, type="transform") or []:
                 for shp in cmds.listRelatives(grp, allDescendents=True, type="mesh", fullPath=True) or []:
                     if cmds.getAttr(f"{shp}.intermediateObject"):
+                        continue
+                    if _is_export_inactive_or_hidden(shp, stop_ancestor=grp):
                         continue
                     pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
                     if not pars or pars[0] in seen_meshes:
@@ -1604,7 +2227,7 @@ def wire_clothes_normal_offset(
         nrms_w = _sync_across_seams(nrms_w, canon)
         nrms_w = nrms_w / np.maximum(np.linalg.norm(nrms_w, axis=1, keepdims=True), 1e-6)
 
-        orig_local = fn_m.getPoints(om2.MSpace.kObject)
+        orig_local = _get_pre_deformer_points_object(tr, fn_m, len(verts_w))
         wm_inv = om2.MMatrix(cmds.xform(tr, q=True, ws=True, matrix=True)).inverse()
         dup = cmds.duplicate(tr, name=f"__kk_np_tmp_{idx}")[0]
         try:

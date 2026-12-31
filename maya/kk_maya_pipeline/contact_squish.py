@@ -65,39 +65,58 @@ def _infer_prefix(prefix: str, target_mesh: Optional[str]) -> str:
     return roots[0].split("|")[-1][:-5] if roots else "KK"
 
 
+def _split_ns_prefix(prefix: str) -> Tuple[str, str]:
+    clean = (prefix or "").lstrip(":")
+    if ":" in clean:
+        ns, bare = clean.rsplit(":", 1)
+        return ns, bare
+    return "", clean
+
+
+def _ns_node_name(prefix: str, suffix: str) -> str:
+    ns, bare = _split_ns_prefix(prefix)
+    short = f"{bare}_{suffix}" if bare else suffix
+    return f"{ns}:{short}" if ns else short
+
+
 def _find_char_scale_node(prefix: str, fallback: str) -> str:
     """Return the character's uniform global rig scaler (never a non-uniform cf_s_* body-shape bone)."""
-    for cand in (
-        f"{prefix}_ADV:Main",
-        f"{prefix}_Main",
-        f"{prefix}_Master_CTRL",
-        f"{prefix}_ROOT",
-    ):
-        hits = cmds.ls(cand, type="transform", long=True, recursive=True) or []
+    ns, bare = _split_ns_prefix(prefix)
+    cands = (
+        f"{ns}:{bare}_ADV:Main" if ns else f"{bare}_ADV:Main",
+        _ns_node_name(prefix, "Main"),
+        _ns_node_name(prefix, "Master_CTRL"),
+        _ns_node_name(prefix, "ROOT"),
+    )
+    for cand in cands:
+        hits = cmds.ls(cand, type="transform", long=True) or []
         if hits:
             return hits[0]
     return fallback
 
 
 def _resolve_target_mesh(target_mesh: Optional[str], prefix: str) -> Tuple[str, str]:
+    from .rig_sizing import is_real_body_mesh
     cands: List[str] = [target_mesh] if target_mesh else []
     if not cands:
-        for grp in (f"{prefix}_Body_GRP", f"{prefix}_Geo_GRP"):
+        for grp in (_ns_node_name(prefix, "Body_GRP"), _ns_node_name(prefix, "Geo_GRP"), _ns_node_name(prefix, "ROOT")):
             if not cmds.objExists(grp):
                 continue
             for shp in cmds.listRelatives(grp, ad=True, type="mesh", f=True) or []:
                 if cmds.getAttr(f"{shp}.intermediateObject"):
                     continue
                 par = cmds.listRelatives(shp, p=True, f=True) or []
-                if par and "o_body" in par[0].split("|")[-1].lower():
+                if par and is_real_body_mesh(par[0]):
                     cands.append(par[0]); break
+            if cands:
+                break
     if not cands:
         cands.extend(cmds.ls(sl=True, objectsOnly=True, long=True) or [])
     if not cands:
         for shp in cmds.ls(type="mesh", long=True) or []:
             if not cmds.getAttr(f"{shp}.intermediateObject"):
                 par = cmds.listRelatives(shp, p=True, f=True) or []
-                if par and "o_body" in par[0].split("|")[-1].lower():
+                if par and is_real_body_mesh(par[0]):
                     cands.append(par[0]); break
     if not cands:
         raise ValueError("未找到可用的身体网格（请传 target_mesh 或先选中网格）。")
@@ -114,12 +133,20 @@ def _resolve_target_mesh(target_mesh: Optional[str], prefix: str) -> Tuple[str, 
 
 
 def _find_zone_bone(zone: str, prefix: str) -> Optional[str]:
-    root_tag = f"|{prefix}_ROOT|" if prefix and cmds.objExists(f"{prefix}_ROOT") else ""
+    ns, _ = _split_ns_prefix(prefix)
+    root_name = _ns_node_name(prefix, "ROOT")
+    root_hits = cmds.ls(root_name, type="transform", long=True) or [] if prefix else []
+    root_tag = (root_hits[0] + "|") if root_hits else ""
     for bn in _ZONE_BONES.get(zone, ()):
-        hits = cmds.ls(f"*|{bn}", type="joint", long=True, recursive=True) or cmds.ls(bn, type="joint", long=True, recursive=True) or []
-        hits = [h for h in hits if h.startswith(root_tag)] if root_tag else hits
-        if hits:
-            return hits[0]
+        if root_hits:
+            for j in cmds.listRelatives(root_hits[0], ad=True, type="joint", f=True) or []:
+                if j.split("|")[-1].split(":")[-1] == bn and j.startswith(root_tag):
+                    return j
+        else:
+            patterns = [f"{ns}:{bn}"] if ns else [bn, f"*:{bn}"]
+            hits = cmds.ls(*patterns, type="joint", long=True) or []
+            if hits:
+                return hits[0]
     return None
 
 

@@ -36,9 +36,10 @@ def _set_color(node: str, color_idx: int, line_width: float = 2.0, on_top: bool 
             cmds.setAttr(f"{shp}.lineWidth", line_width)
         except Exception:
             pass
-        if on_top:
+        if cmds.attributeQuery("alwaysDrawOnTop", node=shp, exists=True):
             try:
-                cmds.setAttr(f"{shp}.alwaysDrawOnTop", 1)
+                if not cmds.getAttr(f"{shp}.alwaysDrawOnTop", lock=True):
+                    cmds.setAttr(f"{shp}.alwaysDrawOnTop", 1 if on_top else 0)
             except Exception:
                 pass
 
@@ -435,7 +436,7 @@ def build_adv_style_rig(
 
         r_hips = clamp_ctrl_radius("torso_root", _local_torso_radius(clothed_pts, pelvis_pos[1], 17.5 * hs, margin=3.2 * hs, max_r=24.5 * hs), hs)
         rootx_raw = _make_box(sanitize_maya_name(f"{prefix}_RootX_M"), r_hips * 2.0, 4.5, r_hips * 1.5, COL_CENTER)
-        _set_color(rootx_raw, COL_CENTER, line_width=2.0, on_top=True)
+        _set_color(rootx_raw, COL_CENTER, line_width=2.0)
         _, rootx_ctrl, _ = _wrap_ctrl(rootx_raw, pelvis_pos, (0, 0, 0), parent=body_ctrls_grp)
         _lock_hide(rootx_ctrl, ("sx", "sy", "sz", "v"))
         _constrain_parent(rootx_ctrl, j_hips)
@@ -445,7 +446,7 @@ def build_adv_style_rig(
             w2p = _wpos(j_waist02)
             r_sw = clamp_ctrl_radius("torso_hip", _local_torso_radius(clothed_pts, w2p[1], 16.0 * hs, margin=2.8 * hs, max_r=22.0 * hs), hs)
             sw_raw = _make_circle(sanitize_maya_name(f"{prefix}_HipSwinger_M"), r_sw, (0, 1, 0), COL_SWITCH)
-            _set_color(sw_raw, COL_SWITCH, line_width=1.8, on_top=True)
+            _set_color(sw_raw, COL_SWITCH, line_width=1.8)
             _, hip_swinger, _ = _wrap_ctrl(sw_raw, w2p, _wrot(j_waist02), parent=rootx_ctrl)
             _lock_hide(hip_swinger, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
             _constrain_orient(hip_swinger, j_waist02)
@@ -470,7 +471,7 @@ def build_adv_style_rig(
             else:
                 rad = clamp_ctrl_radius(clamp_cat, _local_torso_radius(clothed_pts, jp[1], min_rad, margin=margin, max_r=max_r), hs)
             crv = _make_circle(sanitize_maya_name(f"{prefix}_{label}"), rad, nrm, COL_CENTER)
-            _set_color(crv, COL_CENTER, line_width=2.0, on_top=(label in ("FKHead_M", "FKNeck_M", "FKChest_M", "FKSpine1_M", "FKSpine2_M")))
+            _set_color(crv, COL_CENTER, line_width=2.0)
             if label == "FKHead_M":
                 cmds.move(0.0, 10.0, 0.0, f"{crv}.cv[*]", r=True)
             off, ctrl, _ = _wrap_ctrl(crv, jp, _wrot(jnt), parent=prev_parent)
@@ -507,12 +508,32 @@ def build_adv_style_rig(
             out_timings["limb_twist"] = round(_time.perf_counter() - _tr_t1, 3)
 
         _tr_t2 = _time.perf_counter()
-        wire_pose_corrective_drivers(prefix, bone_name_to_node, main_ctrl)
+        try:
+            wire_pose_corrective_drivers(prefix, bone_name_to_node, main_ctrl)
+        except Exception as _exc_rc:
+            cmds.warning(f"[KK_Maya] wire_pose_corrective_drivers failed for {prefix}: {_exc_rc}")
+            if out_ledger is not None:
+                from .auto_skin import make_rig_ledger_entry
+                out_ledger.append(make_rig_ledger_entry(
+                    "RIG_CORRECTIVE_WIRE_FAILED", prefix,
+                    f"RigCraft 矫正驱动挂载异常：{_exc_rc}", "skip_corrective_drivers",
+                    severity="warn", recoverable=True,
+                ))
         if out_timings is not None:
             out_timings["rig_craft"] = round(_time.perf_counter() - _tr_t2, 3)
 
         _tr_t3 = _time.perf_counter()
-        _add_external_targets(prefix, rig_grp=rig_grp, main_space_ref=heel_lift_grp)
+        try:
+            _add_external_targets(prefix, rig_grp=rig_grp, main_space_ref=heel_lift_grp)
+        except Exception as _exc_et:
+            cmds.warning(f"[KK_Maya] _add_external_targets failed for {prefix}: {_exc_et}")
+            if out_ledger is not None:
+                from .auto_skin import make_rig_ledger_entry
+                out_ledger.append(make_rig_ledger_entry(
+                    "RIG_EXTERNAL_TARGET_FAILED", prefix,
+                    f"外部跟随目标挂载异常：{_exc_et}", "keep_default_ik_parenting",
+                    severity="warn", recoverable=True,
+                ))
         if out_timings is not None:
             out_timings["ext_targets"] = round(_time.perf_counter() - _tr_t3, 3)
 
@@ -527,8 +548,15 @@ def build_adv_style_rig(
                 skin_stats = upgrade_character_skin_deformation(geo_group, bone_name_to_node, prefix=prefix, main_ctrl=main_ctrl, add_joint_smooth=True)
                 if out_timings is not None and isinstance(skin_stats, dict) and isinstance(skin_stats.get("timings"), dict):
                     out_timings.update(skin_stats["timings"])
-            except Exception:
-                pass
+            except Exception as _exc_sk:
+                cmds.warning(f"[KK_Maya] upgrade_character_skin_deformation failed for {prefix}: {_exc_sk}")
+                if out_ledger is not None:
+                    from .auto_skin import make_rig_ledger_entry
+                    out_ledger.append(make_rig_ledger_entry(
+                        "RIG_SKIN_UPGRADE_FAILED", prefix,
+                        f"蒙皮升级/AutoFitBody 异常：{_exc_sk}", "keep_base_skin_cluster",
+                        severity="warn", recoverable=True,
+                    ))
         return main_ctrl
     except Exception as exc:
         for aux in extra_ctrls_to_parent or []:
@@ -596,7 +624,7 @@ def _build_arm_rig(
             (mid_x - sign_x * 4.0, arch_y - 1.2, arch_z + 2.8),
         ]
         clav_crv = cmds.curve(degree=1, point=w_pts, name=sanitize_maya_name(f"{prefix}_FKScapula_{side}"))
-        _set_color(clav_crv, color, line_width=2.5, on_top=True)
+        _set_color(clav_crv, color, line_width=2.5)
         # Keep curve CVs at exact world arch position while matching OFF pivot to cf_j_shoulder!
         clav_off = cmds.group(empty=True, name=f"{sanitize_maya_name(f'{prefix}_FKScapula_{side}')}_OFF")
         cmds.xform(clav_off, ws=True, translation=clav_p)
@@ -616,7 +644,7 @@ def _build_arm_rig(
     # IK/FK Switch Control (clearly outside shoulder + draw on top)
     sw_pos = (p_arm[0] + sign_x * 7.0, p_arm[1] + 12.5, p_arm[2] - 6.0)
     sw_crv = _make_diamond(sanitize_maya_name(f"{prefix}_FKIKArm_{side}"), 2.5, COL_SWITCH)
-    _set_color(sw_crv, COL_SWITCH, line_width=2.0, on_top=True)
+    _set_color(sw_crv, COL_SWITCH, line_width=2.0)
     _, sw_ctrl, _ = _wrap_ctrl(sw_crv, sw_pos, (0, 0, 0), parent=arm_parent)
     _lock_hide(sw_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
     cmds.addAttr(sw_ctrl, longName="IKFKBlend", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
@@ -640,18 +668,18 @@ def _build_arm_rig(
     wrs_rot = _mirror_rot_x180(_wrot(j_hand)) if side == "R" else _wrot(j_hand)
 
     fk_shd_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKShoulder_{side}"), r_shd, (1, 0, 0), color)
-    _set_color(fk_shd_crv, color, line_width=2.0, on_top=True)
+    _set_color(fk_shd_crv, color, line_width=2.0)
     fk_shd_off, fk_shd, _ = _wrap_ctrl(fk_shd_crv, p_arm, shd_rot, parent=fk_grp)
     _lock_hide(fk_shd, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
     fk_shd = _add_global_space_switch(prefix, f"arm_{side}", fk_shd, fk_shd_off, fk_grp, global_ref)
 
     fk_elb_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKElbow_{side}"), r_elb, (1, 0, 0), color)
-    _set_color(fk_elb_crv, color, line_width=1.8, on_top=True)
+    _set_color(fk_elb_crv, color, line_width=1.8)
     _, fk_elb, _ = _wrap_ctrl(fk_elb_crv, p_fore, elb_rot, parent=fk_shd)
     _lock_hide(fk_elb, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
     fk_wrs_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKWrist_{side}"), r_wrs, (1, 0, 0), color)
-    _set_color(fk_wrs_crv, color, line_width=1.8, on_top=True)
+    _set_color(fk_wrs_crv, color, line_width=1.8)
     _, fk_wrs, _ = _wrap_ctrl(fk_wrs_crv, p_hand, wrs_rot, parent=fk_elb)
     _lock_hide(fk_wrs, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
@@ -674,13 +702,13 @@ def _build_arm_rig(
 
     ik_arm_sz = clamp_ctrl_radius("ik_arm", r_wrs * 0.95, hs) * 2.0
     ik_arm_crv = _make_box(sanitize_maya_name(f"{prefix}_IKArm_{side}"), ik_arm_sz, ik_arm_sz, ik_arm_sz, color)
-    _set_color(ik_arm_crv, color, line_width=2.0, on_top=True)
+    _set_color(ik_arm_crv, color, line_width=2.0)
     _, ik_arm_ctrl, _ = _wrap_ctrl(ik_arm_crv, p_hand, (0, 0, 0), parent=ik_ctrl_grp)
     _lock_hide(ik_arm_ctrl, ("sx", "sy", "sz", "v"))
 
     pole_pos = (p_fore[0], p_fore[1], p_fore[2] - 42.0)
     pole_crv = _make_diamond(sanitize_maya_name(f"{prefix}_PoleArm_{side}"), 4.0, color)
-    _set_color(pole_crv, color, line_width=2.0, on_top=True)
+    _set_color(pole_crv, color, line_width=2.0)
     _, pole_ctrl, _ = _wrap_ctrl(pole_crv, pole_pos, (0, 0, 0), parent=ik_ctrl_grp)
     _lock_hide(pole_ctrl, ("rx", "ry", "rz", "sx", "sy", "sz", "v"))
 
@@ -694,11 +722,16 @@ def _build_arm_rig(
     cmds.setAttr(f"{ikh}.visibility", 0)
     cmds.poleVectorConstraint(pole_ctrl, ikh)
 
+    # Child handDrv socket aligned to j_hand bind world pose so IK hand switching has 0-deg rotation offset
+    hand_drv = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_handDrv_{side}"), parent=ik_arm_ctrl), long=True)[0]
+    cmds.xform(hand_drv, ws=True, translation=_wpos(j_hand))
+    cmds.xform(hand_drv, ws=True, rotation=_wrot(j_hand))
+
     # Blend FK & IK onto Koikatsu deform joints
     fk_shd_drv = _make_drv_socket(fk_shd, j_arm) if side == "R" else fk_shd
     fk_elb_drv = _make_drv_socket(fk_elb, j_fore) if side == "R" else fk_elb
     fk_wrs_drv = _make_drv_socket(fk_wrs, j_hand) if side == "R" else fk_wrs
-    for fk_src, ik_src, kk_jnt in ((fk_shd_drv, ik_j_arm, j_arm), (fk_elb_drv, ik_j_fore, j_fore), (fk_wrs_drv, ik_arm_ctrl, j_hand)):
+    for fk_src, ik_src, kk_jnt in ((fk_shd_drv, ik_j_arm, j_arm), (fk_elb_drv, ik_j_fore, j_fore), (fk_wrs_drv, hand_drv, j_hand)):
         oc = cmds.orientConstraint(fk_src, ik_src, kk_jnt, maintainOffset=True)[0]
         cmds.setAttr(f"{oc}.interpType", 2)
         kr = cmds.getAttr(f"{kk_jnt}.rotate")[0]
@@ -787,7 +820,7 @@ def _build_fingers_rig(
     # Master Finger Controller follows hand
     hand_pos = _wpos(j_hand)
     f_master_crv = _make_diamond(sanitize_maya_name(f"{prefix}_Fingers_{side}"), 2.8, color)
-    _set_color(f_master_crv, color, line_width=2.0, on_top=True)
+    _set_color(f_master_crv, color, line_width=2.0)
     f_master_off, f_master, _ = _wrap_ctrl(
         f_master_crv,
         (hand_pos[0] + sign_x * 4.0, hand_pos[1] + 5.5, hand_pos[2] - 4.0),
@@ -815,7 +848,7 @@ def _build_fingers_rig(
             if not jnt:
                 continue
             crv = _make_circle(sanitize_maya_name(f"{prefix}_FK{fname}{seg}_{side}"), 1.8 - seg * 0.2, (1, 0, 0), color)
-            _set_color(crv, color, line_width=1.5, on_top=True)
+            _set_color(crv, color, line_width=1.5)
             f_rot = _mirror_rot_x180(_wrot(jnt)) if side == "R" else _wrot(jnt)
             _, ctrl, sdk = _wrap_ctrl(crv, _wpos(jnt), f_rot, parent=parent_ctrl, with_sdk=True)
             _lock_hide(ctrl, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
@@ -870,7 +903,7 @@ def _build_leg_rig(
     p_knee = _wpos(j_knee)
     p_ankle = _wpos(j_ankle)
     sw_crv = _make_diamond(sanitize_maya_name(f"{prefix}_FKIKLeg_{side}"), 3.5, COL_SWITCH)
-    _set_color(sw_crv, COL_SWITCH, line_width=2.0, on_top=True)
+    _set_color(sw_crv, COL_SWITCH, line_width=2.0)
     _, sw_ctrl, _ = _wrap_ctrl(sw_crv, (p_hip[0] + sign_x * 22.0, p_hip[1] - 4.0, p_hip[2]), (0, 0, 0), parent=rootx_ctrl)
     _lock_hide(sw_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
     cmds.addAttr(sw_ctrl, longName="IKFKBlend", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
@@ -892,17 +925,17 @@ def _build_leg_rig(
     ank_rot = _mirror_rot_x180(_wrot(j_ankle)) if side == "R" else _wrot(j_ankle)
 
     fk_hip_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKHip_{side}"), r_hip, (0, 1, 0), color)
-    _set_color(fk_hip_crv, color, line_width=1.8, on_top=True)
+    _set_color(fk_hip_crv, color, line_width=1.8)
     _, fk_hip, _ = _wrap_ctrl(fk_hip_crv, p_hip, hip_rot, parent=fk_grp)
     _lock_hide(fk_hip, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
     fk_knee_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKKnee_{side}"), r_knee, (0, 1, 0), color)
-    _set_color(fk_knee_crv, color, line_width=1.8, on_top=True)
+    _set_color(fk_knee_crv, color, line_width=1.8)
     _, fk_knee, _ = _wrap_ctrl(fk_knee_crv, p_knee, knee_rot, parent=fk_hip)
     _lock_hide(fk_knee, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
     fk_ank_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKAnkle_{side}"), r_ank, (0, 1, 0), color)
-    _set_color(fk_ank_crv, color, line_width=1.8, on_top=True)
+    _set_color(fk_ank_crv, color, line_width=1.8)
     _, fk_ank, _ = _wrap_ctrl(fk_ank_crv, p_ankle, ank_rot, parent=fk_knee)
     _lock_hide(fk_ank, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
@@ -910,7 +943,7 @@ def _build_leg_rig(
     if j_toes and j_toes != j_ankle:
         toe_rot = _mirror_rot_x180(_wrot(j_toes)) if side == "R" else _wrot(j_toes)
         fk_toe_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKToes_{side}"), 7.0, (0, 1, 0), color)
-        _set_color(fk_toe_crv, color, line_width=1.8, on_top=True)
+        _set_color(fk_toe_crv, color, line_width=1.8)
         _, fk_toe, _ = _wrap_ctrl(fk_toe_crv, _wpos(j_toes), toe_rot, parent=fk_ank)
         _lock_hide(fk_toe, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
         fk_toe_parent = (cmds.listRelatives(fk_toe, parent=True, fullPath=True) or [None])[0]
@@ -1030,7 +1063,7 @@ def _build_leg_rig(
     # Knee Pole Vector (+Z in front of knees) with Global / Follow space switch (DEFAULT = Follow!)
     pole_pos = (p_knee[0], p_knee[1], p_knee[2] + 40.0)
     pole_crv = _make_diamond(sanitize_maya_name(f"{prefix}_PoleLeg_{side}"), 3.8, color)
-    _set_color(pole_crv, color, line_width=2.0, on_top=True)
+    _set_color(pole_crv, color, line_width=2.0)
     pole_off, pole_ctrl, _ = _wrap_ctrl(pole_crv, pole_pos, (0, 0, 0), parent=ik_ctrl_grp)
     _lock_hide(pole_ctrl, ("rx", "ry", "rz", "sx", "sy", "sz", "v"))
 
@@ -1126,7 +1159,7 @@ def _build_eye_aim_rig(prefix: str, bmap: Dict[str, str], ctrl_head: str, main_c
     mid = ((cl[0] + cr[0]) * 0.5, (cl[1] + cr[1]) * 0.5, aim_z)
 
     aim_crv = _make_box(sanitize_maya_name(f"{prefix}_CTRL_EyeAim"), ipd * 2.1, max(3.5, ipd * 0.72), 0.5, COL_CENTER)
-    _set_color(aim_crv, COL_CENTER, line_width=1.8, on_top=True)
+    _set_color(aim_crv, COL_CENTER, line_width=1.8)
     # Parent EyeAim_OFF under Main (NOT inside BodyCtrls_GRP) + follow head so Shixian_Kongzhiqi is 100% independent!
     aim_off, aim_ctrl, _ = _wrap_ctrl(aim_crv, mid, (0, 0, 0), parent=main_ctrl)
     _constrain_parent(ctrl_head, aim_off)
@@ -1137,7 +1170,7 @@ def _build_eye_aim_rig(prefix: str, bmap: Dict[str, str], ctrl_head: str, main_c
     eye_joints = {"L": j_eye_l, "R": j_eye_r}
     for side, j_eye, eye_c, piv_pos, col in (("L", j_eye_l, cl, piv_l, COL_LEFT), ("R", j_eye_r, cr, piv_r, COL_RIGHT)):
         sub_crv = _make_circle(sanitize_maya_name(f"{prefix}_EyeAim_{side}"), 1.8, (0, 0, 1), col)
-        _set_color(sub_crv, col, line_width=1.8, on_top=True)
+        _set_color(sub_crv, col, line_width=1.8)
         _, sub_ctrl, _ = _wrap_ctrl(sub_crv, (eye_c[0], eye_c[1], aim_z), (0, 0, 0), parent=aim_ctrl)
         _lock_hide(sub_ctrl, ("rx", "ry", "rz", "sx", "sy", "sz", "v"))
         sub_ctrls[side] = sub_ctrl
@@ -1943,10 +1976,15 @@ def _compute_pole_vector_pos(
     return (float(pos.x), float(pos.y), float(pos.z))
 
 
-def _match_fk_ctrl_to_joint(fk_ctrl: str, kk_jnt: str, side: str) -> None:
+def _match_fk_ctrl_to_joint(
+    fk_ctrl: str,
+    kk_jnt: str,
+    side: str,
+    snap_mat: Optional[List[float]] = None,
+) -> None:
     """Align fk_ctrl (including mirrored _R controllers using _Drv or _mirror_rot_x180) to kk_jnt world pose."""
     import maya.api.OpenMaya as om2
-    m_kk = om2.MMatrix(cmds.xform(kk_jnt, q=True, ws=True, matrix=True))
+    m_kk = om2.MMatrix(snap_mat if snap_mat is not None else cmds.xform(kk_jnt, q=True, ws=True, matrix=True))
     m_kk_rot = om2.MMatrix(m_kk)
     m_kk_rot[12], m_kk_rot[13], m_kk_rot[14] = 0.0, 0.0, 0.0
 
@@ -1961,8 +1999,16 @@ def _match_fk_ctrl_to_joint(fk_ctrl: str, kk_jnt: str, side: str) -> None:
             m_drv_local[12], m_drv_local[13], m_drv_local[14] = 0.0, 0.0, 0.0
             m_target_w = m_drv_local.inverse() * m_kk_rot
         else:
-            rot_mir = _mirror_rot_x180(_wrot(kk_jnt))
-            cmds.xform(fk_ctrl, ws=True, rotation=rot_mir)
+            if snap_mat is not None:
+                eu = om2.MTransformationMatrix(m_kk_rot).rotation(asQuaternion=False)
+                rot_raw = (
+                    om2.MAngle(eu.x).asDegrees(),
+                    om2.MAngle(eu.y).asDegrees(),
+                    om2.MAngle(eu.z).asDegrees(),
+                )
+            else:
+                rot_raw = _wrot(kk_jnt)
+            cmds.xform(fk_ctrl, ws=True, rotation=_mirror_rot_x180(rot_raw))
             return
 
     pars = cmds.listRelatives(fk_ctrl, parent=True, fullPath=True) or []
@@ -2044,13 +2090,39 @@ def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optiona
         j_e = _find_char_joint(prefix, f"cf_j_forearm01_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_forearm01_{side}", bone_name_to_node)
         j_w = _find_char_joint(prefix, f"cf_j_hand_{side}", bone_name_to_node) or _find_char_joint(prefix, f"cm_j_hand_{side}", bone_name_to_node)
         if cur < 0.5 and j_w and ik_w:
-            # Match IK wrist position & orientation to current deformed hand joint
-            cmds.xform(ik_w, ws=True, translation=_wpos(j_w))
-            if side == "L":
-                cmds.xform(ik_w, ws=True, rotation=_wrot(j_w))
+            # Match IK wrist control via handDrv offset (identical to Leg ankleDrv; 0-deg jump!)
+            hand_drvs = [
+                ch for ch in (cmds.listRelatives(ik_w, allDescendents=True, type="transform", fullPath=True) or [])
+                if _strip_ns(ch).endswith(f"_handDrv_{side}")
+            ]
+            ikhs = cmds.listRelatives(ik_w, allDescendents=True, type="ikHandle", fullPath=True) or []
+            if hand_drvs:
+                m_ref_cur = om2.MMatrix(cmds.xform(hand_drvs[0], q=True, ws=True, matrix=True))
+                if ikhs:
+                    ip = _wpos(ikhs[0])
+                    m_ref_cur[12], m_ref_cur[13], m_ref_cur[14] = ip[0], ip[1], ip[2]
+                m_ik_cur = om2.MMatrix(cmds.xform(ik_w, q=True, ws=True, matrix=True))
+                m_offset = m_ik_cur * m_ref_cur.inverse()
+                m_jw = om2.MMatrix(cmds.xform(j_w, q=True, ws=True, matrix=True))
+                m_target = m_offset * m_jw
+                cmds.xform(ik_w, ws=True, matrix=list(m_target))
             else:
-                # IK arm uses direct world rot constraint offset matched at bind (0,0,0)
-                cmds.xform(ik_w, ws=True, rotation=_wrot(j_w))
+                # Legacy rig fallback: subtract orientConstraint offset on j_w
+                m_jw = om2.MMatrix(cmds.xform(j_w, q=True, ws=True, matrix=True))
+                ocs = cmds.listConnections(j_w, s=True, d=False, type="orientConstraint") or []
+                if ocs:
+                    off_r = cmds.getAttr(f"{ocs[0]}.offset")[0]
+                    m_off_r = om2.MEulerRotation(
+                        om2.MAngle(off_r[0], om2.MAngle.kDegrees).asRadians(),
+                        om2.MAngle(off_r[1], om2.MAngle.kDegrees).asRadians(),
+                        om2.MAngle(off_r[2], om2.MAngle.kDegrees).asRadians(),
+                    ).asMatrix()
+                    m_rot_tgt = m_off_r.inverse() * m_jw
+                    m_rot_tgt[12], m_rot_tgt[13], m_rot_tgt[14] = m_jw[12], m_jw[13], m_jw[14]
+                    cmds.xform(ik_w, ws=True, matrix=list(m_rot_tgt))
+                else:
+                    cmds.xform(ik_w, ws=True, translation=_wpos(j_w))
+                    cmds.xform(ik_w, ws=True, rotation=_wrot(j_w))
             if pole and j_s and j_e:
                 fb = _world_dir_from_char((0.0, 0.0, -1.0))
                 p_pos = _compute_pole_vector_pos(_wpos(j_s), _wpos(j_e), _wpos(j_w), fb, dist_ratio=1.15, min_dist=20.0)
@@ -2064,10 +2136,13 @@ def snap_adv_style_fk_ik(prefix: str, limb_side: str, bone_name_to_node: Optiona
                 if jn:
                     m_j = list(cmds.xform(jn, q=True, ws=True, matrix=True))
                     snap_mats.append((fk_c, jn, m_j))
-            # Switch off AutoClavicle feedback? Match sequentially using snap_mats' rotations
-            for fk_c, jn, _ in snap_mats:
-                _match_fk_ctrl_to_joint(fk_c, jn, side)
+            for fk_c, jn, m_j in snap_mats:
+                _match_fk_ctrl_to_joint(fk_c, jn, side, snap_mat=m_j)
             cmds.setAttr(f"{sw}.IKFKBlend", 0.0)
+            # Re-match against snap_mats after AutoClavicle blends from IK aim to FK drive
+            for _ in range(2):
+                for fk_c, jn, m_j in snap_mats:
+                    _match_fk_ctrl_to_joint(fk_c, jn, side, snap_mat=m_j)
             return True
     elif limb_side.startswith("Leg_"):
         fk_h = _find_char_ctrl(prefix, sanitize_maya_name(f"{bare_prefix}_FKHip_{side}"))

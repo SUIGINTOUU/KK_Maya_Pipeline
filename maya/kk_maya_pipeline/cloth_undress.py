@@ -67,8 +67,22 @@ def _infer_prefix(prefix: str = "", node: Optional[str] = None) -> str:
     return roots[0].split("|")[-1][:-5] if roots else "KK"
 
 
+def _split_ns_prefix(prefix: str) -> Tuple[str, str]:
+    clean = (prefix or "").lstrip(":")
+    if ":" in clean:
+        ns, bare = clean.rsplit(":", 1)
+        return ns, bare
+    return "", clean
+
+
+def _ns_node_name(prefix: str, suffix: str) -> str:
+    ns, bare = _split_ns_prefix(prefix)
+    short = f"{bare}_{suffix}" if bare else suffix
+    return f"{ns}:{short}" if ns else short
+
+
 def _ensure_fx_grp(prefix: str) -> str:
-    root_grp = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
+    root_grp = _ns_node_name(prefix, "ROOT")
     fx_name = sanitize_maya_name(f"{prefix}_UndressFX_GRP")
     if cmds.objExists(fx_name):
         return (cmds.ls(fx_name, long=True) or [fx_name])[0]
@@ -88,7 +102,10 @@ def _ensure_fx_grp(prefix: str) -> str:
 
 
 def _find_outfit_ctrl(prefix: str) -> Optional[str]:
-    hits = cmds.ls(f"*|{prefix}_CTRL_Outfit", f"{prefix}_CTRL_Outfit", type="transform", long=True, recursive=True) or []
+    ns, bare = _split_ns_prefix(prefix)
+    oc_short = f"{bare}_CTRL_Outfit" if bare else "CTRL_Outfit"
+    patterns = [f"{ns}:{oc_short}"] if ns else [oc_short, f"*:{oc_short}"]
+    hits = cmds.ls(*patterns, type="transform", long=True) or []
     return hits[0] if hits else None
 
 
@@ -121,10 +138,11 @@ def _restore_body_masks_after_cleanup(prefix: str, fx_grp: str) -> None:
 
 
 def _find_body_mesh(prefix: str) -> Optional[str]:
-    root = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
+    from .rig_sizing import is_real_body_mesh
+    root = _ns_node_name(prefix, "ROOT")
     cands = cmds.listRelatives(root, allDescendents=True, type="transform", fullPath=True) if cmds.objExists(root) else (cmds.ls(type="transform", long=True) or [])
     for tr in cands or []:
-        if "o_body" in tr.split("|")[-1].lower() and not tr.split("|")[-1].startswith("__"):
+        if is_real_body_mesh(tr) and not tr.split("|")[-1].startswith("__"):
             shps = [s for s in (cmds.listRelatives(tr, shapes=True, type="mesh", fullPath=True) or []) if not cmds.getAttr(f"{s}.intermediateObject")]
             if shps:
                 return tr
@@ -152,7 +170,7 @@ def _resolve_garment_mesh(mesh_tr: Optional[str], prefix: str, kw_prefs: Tuple[s
             base = (cmds.listRelatives(base, parent=True, fullPath=True) or [base])[0]
         if _get_vis_shape(base) and "o_body" not in base.lower():
             return base
-    root = f"{prefix}_ROOT" if cmds.objExists(f"{prefix}_ROOT") else sanitize_maya_name(f"{prefix}_ROOT")
+    root = _ns_node_name(prefix, "ROOT")
     if cmds.objExists(root) and kw_prefs:
         for kw in kw_prefs:
             for tr in cmds.listRelatives(root, allDescendents=True, type="transform", fullPath=True) or []:
@@ -164,7 +182,7 @@ def _resolve_garment_mesh(mesh_tr: Optional[str], prefix: str, kw_prefs: Tuple[s
 
 
 def _find_char_bone(prefix: str, *names: str) -> Optional[str]:
-    skel = f"{prefix}_Skeleton_GRP" if cmds.objExists(f"{prefix}_Skeleton_GRP") else sanitize_maya_name(f"{prefix}_Skeleton_GRP")
+    skel = _ns_node_name(prefix, "Skeleton_GRP")
     cands = cmds.listRelatives(skel, allDescendents=True, type="joint", fullPath=True) if cmds.objExists(skel) else (cmds.ls(type="joint", long=True) or [])
     by_short = {j.split("|")[-1].split(":")[-1]: j for j in (cands or [])}
     for n in names:
@@ -404,7 +422,7 @@ def create_surface_slide_pin(
         chest_j = _find_char_bone(prefix, "cf_j_spine03", "cm_j_spine03", "cf_j_hips")
         hand_l = _find_char_bone(prefix, "cf_j_hand_L", "cm_j_hand_L")
         hand_r = _find_char_bone(prefix, "cf_j_hand_R", "cm_j_hand_R")
-        root_g = sanitize_maya_name(f"{prefix}_ROOT")
+        root_g = _ns_node_name(prefix, "ROOT")
         _wire_space_switch(ctrl, off_grp, [chest_j or root_g, hand_l or root_g, hand_r or root_g, root_g])
 
         cmds.select(ctrl, replace=True)
@@ -591,7 +609,7 @@ def cut_garment_center_zipper(mesh_tr: Optional[str] = None, prefix: str = "") -
         chest_j = _find_char_bone(prefix, "cf_j_spine03", "cm_j_spine03", "cf_j_hips")
         hand_l = _find_char_bone(prefix, "cf_j_hand_L", "cm_j_hand_L")
         hand_r = _find_char_bone(prefix, "cf_j_hand_R", "cm_j_hand_R")
-        root_g = sanitize_maya_name(f"{prefix}_ROOT")
+        root_g = _ns_node_name(prefix, "ROOT")
         if chest_j:
             pc_z = cmds.parentConstraint(chest_j, z_off, maintainOffset=True)[0]
             _tag_owned(pc_z, tag)
@@ -860,7 +878,7 @@ def setup_ncloth_undress_lower(garment_mesh: Optional[str] = None, prefix: str =
         waist_j = _find_char_bone(prefix, "cf_j_waist02", "cm_j_waist02", "cf_j_hips")
         hand_l = _find_char_bone(prefix, "cf_j_hand_L", "cm_j_hand_L")
         hand_r = _find_char_bone(prefix, "cf_j_hand_R", "cm_j_hand_R")
-        root_g = sanitize_maya_name(f"{prefix}_ROOT")
+        root_g = _ns_node_name(prefix, "ROOT")
         s_shp = _get_vis_shape(sim_mesh)
         sel_s = om2.MSelectionList()
         sel_s.add(s_shp)
@@ -998,7 +1016,7 @@ def duplicate_garment_as_handheld_cloth(garment_mesh: Optional[str] = None, pref
 
         hand_l = _find_char_bone(prefix, "cf_j_hand_L", "cm_j_hand_L")
         hand_r = _find_char_bone(prefix, "cf_j_hand_R", "cm_j_hand_R")
-        root_g = sanitize_maya_name(f"{prefix}_ROOT")
+        root_g = _ns_node_name(prefix, "ROOT")
         _wire_space_switch(h_ctrl, h_off, [hand_l or root_g, hand_r or root_g, root_g], enum_names="Hand_L:Hand_R:World")
         cmds.select(h_ctrl, replace=True)
         return {"ok": True, "ctrl": h_ctrl, "mesh": dup, "ncloth": nc_shp, "tag": tag}
@@ -1122,7 +1140,7 @@ def setup_peelable_patch(
         bust_j = _find_char_bone(prefix, f"cf_s_bust03_{sd}", f"cf_j_bust03_{sd}", "cf_j_spine03", "cm_j_spine03")
         hand_l = _find_char_bone(prefix, "cf_j_hand_L", "cm_j_hand_L")
         hand_r = _find_char_bone(prefix, "cf_j_hand_R", "cm_j_hand_R")
-        root_g = sanitize_maya_name(f"{prefix}_ROOT")
+        root_g = _ns_node_name(prefix, "ROOT")
         _wire_space_switch(ctrl, off_grp, [bust_j or root_g, hand_l or root_g, hand_r or root_g, root_g], attr_name="AttachToHand")
 
         cmds.select(ctrl, replace=True)
