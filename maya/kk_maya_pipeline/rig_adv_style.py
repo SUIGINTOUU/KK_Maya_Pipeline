@@ -931,6 +931,8 @@ def build_adv_style_rig(
         _lock_hide(heel_lift_grp, ("tx", "tz", "rx", "ry", "rz", "sx", "sy", "sz"))
 
         cmds.addAttr(main_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
+        cmds.addAttr(main_ctrl, longName="HeelAnkleAngle", niceName="高跟脚踝角度", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+        cmds.addAttr(main_ctrl, longName="HeelLegAngle", niceName="高跟小腿角度", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
         cmds.addAttr(main_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
         cmds.addAttr(main_ctrl, longName="HeelToeCounter", niceName="高跟脚趾回翘角", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
         cmds.connectAttr(f"{main_ctrl}.HeelHeightOffset", f"{heel_lift_grp}.translateY", force=True)
@@ -1482,9 +1484,11 @@ def _build_leg_rig(
     j_hip = _find_bone(bmap, f"cf_j_thigh00_{side}", f"cm_j_thigh00_{side}")
     j_knee = _find_bone(bmap, f"cf_j_leg01_{side}", f"cm_j_leg01_{side}")
     j_ankle = _find_bone(bmap, f"cf_j_leg03_{side}", f"cm_j_leg03_{side}", f"cf_j_foot_{side}")
-    j_toes = _find_bone(bmap, f"cf_j_toes_{side}", f"cm_j_toes_{side}", f"cf_j_foot_{side}")
+    j_foot = _find_bone(bmap, f"cf_j_foot_{side}", f"cm_j_foot_{side}")
+    j_toes = _find_bone(bmap, f"cf_j_toes_{side}", f"cm_j_toes_{side}")
     if not (j_hip and j_knee and j_ankle):
         return
+    has_distinct_foot = bool(j_foot and j_foot != j_ankle and j_foot != j_toes)
 
     # Switch Control (default 1 = IK for legs; pushed outward beyond puffy skirt/dress + channels locked!)
     p_hip = _wpos(j_hip)
@@ -1538,15 +1542,26 @@ def _build_leg_rig(
     _, fk_ank, _ = _wrap_ctrl(fk_ank_crv, p_ankle, ank_rot, parent=fk_knee)
     _lock_hide(fk_ank, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
 
+    fk_ank_drv = _make_drv_socket(fk_ank, j_ankle) if side == "R" else fk_ank
+    fk_foot_heel_drv = None
+    if has_distinct_foot:
+        fk_foot_heel_drv = cmds.ls(
+            cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKFootHeelDrv_{side}"), parent=fk_ank_drv),
+            long=True,
+        )[0]
+        cmds.xform(fk_foot_heel_drv, ws=True, translation=_wpos(j_foot), rotation=_wrot(j_foot))
+
     fk_toe = None
+    fk_toe_heel_grp = None
     if j_toes and j_toes != j_ankle:
         toe_rot = _mirror_rot_x180(_wrot(j_toes)) if side == "R" else _wrot(j_toes)
+        fk_toe_parent_base = fk_foot_heel_drv if fk_foot_heel_drv else fk_ank_drv
         fk_toe_crv = _make_circle(sanitize_maya_name(f"{prefix}_FKToes_{side}"), 7.0, (0, 1, 0), color)
         _set_color(fk_toe_crv, color, line_width=1.8)
-        _, fk_toe, _ = _wrap_ctrl(fk_toe_crv, _wpos(j_toes), toe_rot, parent=fk_ank)
+        _, fk_toe, _ = _wrap_ctrl(fk_toe_crv, _wpos(j_toes), toe_rot, parent=fk_toe_parent_base)
         _lock_hide(fk_toe, ("tx", "ty", "tz", "sx", "sy", "sz", "v"))
         fk_toe_parent = (cmds.listRelatives(fk_toe, parent=True, fullPath=True) or [None])[0]
-        if fk_toe_parent and cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True):
+        if fk_toe_parent:
             fk_toe_heel_grp = cmds.ls(
                 cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FKToes_{side}_HeelToe"), parent=fk_toe_parent),
                 long=True,
@@ -1554,13 +1569,6 @@ def _build_leg_rig(
             cmds.setAttr(f"{fk_toe_heel_grp}.translate", 0.0, 0.0, 0.0)
             cmds.setAttr(f"{fk_toe_heel_grp}.rotate", 0.0, 0.0, 0.0)
             fk_toe = cmds.ls(cmds.parent(fk_toe, fk_toe_heel_grp)[0], long=True)[0]
-            if side == "R":
-                md_fk_toe = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_fkToeHeelNeg_{side}"))
-                cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{md_fk_toe}.input1X", force=True)
-                cmds.setAttr(f"{md_fk_toe}.input2X", -1.0)
-                cmds.connectAttr(f"{md_fk_toe}.outputX", f"{fk_toe_heel_grp}.rotateX", force=True)
-            else:
-                cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{fk_toe_heel_grp}.rotateX", force=True)
 
     # IK Helper Joint Chain parented directly under HipSwinger_M (zero hip-swing/lying thigh-root drift!)
     ik_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKLegChain_{side}_GRP"), parent=hip_parent_ctrl), long=True)[0]
@@ -1590,12 +1598,17 @@ def _build_leg_rig(
     cmds.addAttr(ik_leg_ctrl, longName="FootRoll", attributeType="double", min=-60.0, max=90.0, defaultValue=0.0, keyable=True)
     cmds.addAttr(ik_leg_ctrl, longName="ToeTap", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
     cmds.addAttr(ik_leg_ctrl, longName="HeelPivot", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ik_leg_ctrl, longName="HeelHeightOffset", niceName="鞋跟高度补偿", attributeType="double", min=-5.0, max=15.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ik_leg_ctrl, longName="HeelPitch", niceName="高跟踮脚倾角", attributeType="double", min=-45.0, max=60.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ik_leg_ctrl, longName="HeelPitchOffset", niceName="单脚高跟倾角偏移", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ik_leg_ctrl, longName="ToeCounterOffset", niceName="单脚脚趾回翘偏移", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+    # Clean Stiletto-aligned 3-joint heel controls (old HeelHeightOffset/HeelPitch removed from IKLeg)
+    cmds.addAttr(ik_leg_ctrl, longName="HeelAnkleAngle", niceName="脚踝角度", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ik_leg_ctrl, longName="HeelLegAngle", niceName="小腿角度", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ik_leg_ctrl, longName="HeelToeAngle", niceName="脚尖角度", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=True)
+    # Hidden legacy compatibility plugs (prevents heel_fix.py from re-adding visible duplicate attrs)
+    cmds.addAttr(ik_leg_ctrl, longName="HeelPitchOffset", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=False)
+    cmds.setAttr(f"{ik_leg_ctrl}.HeelPitchOffset", channelBox=False)
+    cmds.addAttr(ik_leg_ctrl, longName="ToeCounterOffset", attributeType="double", min=-60.0, max=60.0, defaultValue=0.0, keyable=False)
+    cmds.setAttr(f"{ik_leg_ctrl}.ToeCounterOffset", channelBox=False)
 
-    # Reverse Foot Pivots: ik_leg_ctrl -> heel_piv -> toe_piv -> ball_piv -> heel_adapt -> ankle_drv
+    # Reverse Foot Pivots: ik_leg_ctrl -> heel_piv -> toe_piv -> ball_piv -> heel_adapt -> ankle_drv (-> foot_heel_drv)
     heel_piv = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_heelPiv_{side}"), parent=ik_leg_ctrl), long=True)[0]
     cmds.xform(heel_piv, ws=True, translation=(p_ankle[0], foot_floor_y, p_ankle[2] - 4.5))
 
@@ -1611,17 +1624,42 @@ def _build_leg_rig(
     ankle_drv = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ankleDrv_{side}"), parent=heel_adapt), long=True)[0]
     cmds.xform(ankle_drv, ws=True, translation=p_ankle)
 
-    pma_hh = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelHeightSum_{side}"))
-    cmds.connectAttr(f"{ik_leg_ctrl}.HeelHeightOffset", f"{pma_hh}.input1D[0]", force=True)
-    cmds.connectAttr(f"{pma_hh}.output1D", f"{heel_adapt}.translateY", force=True)
+    foot_heel_drv = None
+    if has_distinct_foot:
+        foot_heel_drv = cmds.ls(
+            cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_footHeelDrv_{side}"), parent=ankle_drv),
+            long=True,
+        )[0]
+        cmds.xform(foot_heel_drv, ws=True, translation=_wpos(j_foot), rotation=(0.0, 0.0, 0.0))
 
+    # 1. Leg ankle-hinge sum (Stiletto angleLeg -> cf_j_leg03)
+    pma_leg = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelLegSum_{side}"))
+    cmds.setAttr(f"{pma_leg}.operation", 1)
+    cmds.connectAttr(f"{ik_leg_ctrl}.HeelLegAngle", f"{pma_leg}.input1D[0]", force=True)
+    if cmds.attributeQuery("HeelLegAngle", node=main_ctrl, exists=True):
+        cmds.connectAttr(f"{main_ctrl}.HeelLegAngle", f"{pma_leg}.input1D[1]", force=True)
+
+    # 2. Mid-foot/instep pitch sum (Stiletto angleAnkle + legacy Main.HeelPitch -> cf_j_foot, zero ankle bulge!)
     pma_hp = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelPitchSum_{side}"))
     cmds.setAttr(f"{pma_hp}.operation", 1)
-    cmds.connectAttr(f"{ik_leg_ctrl}.HeelPitch", f"{pma_hp}.input1D[0]", force=True)
+    cmds.connectAttr(f"{ik_leg_ctrl}.HeelAnkleAngle", f"{pma_hp}.input1D[0]", force=True)
     if cmds.attributeQuery("HeelPitch", node=main_ctrl, exists=True):
         cmds.connectAttr(f"{main_ctrl}.HeelPitch", f"{pma_hp}.input1D[1]", force=True)
     cmds.connectAttr(f"{ik_leg_ctrl}.HeelPitchOffset", f"{pma_hp}.input1D[2]", force=True)
-    cmds.connectAttr(f"{pma_hp}.output1D", f"{heel_adapt}.rotateX", force=True)
+    if cmds.attributeQuery("HeelAnkleAngle", node=main_ctrl, exists=True):
+        cmds.connectAttr(f"{main_ctrl}.HeelAnkleAngle", f"{pma_hp}.input1D[3]", force=True)
+
+    if has_distinct_foot and foot_heel_drv:
+        cmds.connectAttr(f"{pma_leg}.output1D", f"{heel_adapt}.rotateX", force=True)
+        cmds.connectAttr(f"{pma_hp}.output1D", f"{foot_heel_drv}.rotateX", force=True)
+        if fk_foot_heel_drv:
+            cmds.connectAttr(f"{pma_hp}.output1D", f"{fk_foot_heel_drv}.rotateX", force=True)
+    else:
+        pma_leg_fb = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelLegFallbackSum_{side}"))
+        cmds.setAttr(f"{pma_leg_fb}.operation", 1)
+        cmds.connectAttr(f"{pma_leg}.output1D", f"{pma_leg_fb}.input1D[0]", force=True)
+        cmds.connectAttr(f"{pma_hp}.output1D", f"{pma_leg_fb}.input1D[1]", force=True)
+        cmds.connectAttr(f"{pma_leg_fb}.output1D", f"{heel_adapt}.rotateX", force=True)
 
     toe_tap_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_toeTapDrv_{side}"), parent=toe_piv), long=True)[0]
     cmds.xform(toe_tap_grp, ws=True, translation=p_toes)
@@ -1648,7 +1686,8 @@ def _build_leg_rig(
     cmds.connectAttr(f"{ik_leg_ctrl}.FootRoll", f"{sr_toe}.valueX", force=True)
     cmds.connectAttr(f"{sr_toe}.outValueX", f"{toe_piv}.rotateX", force=True)
 
-    # Wire ToeTap + Main.HeelToeCounter + IKLeg.ToeCounterOffset
+    # 3. Local-relative Toe sum (Stiletto angleToes + HeelToeCounter - ToeTap):
+    # Add total_leg + total_ankle onto toe_tap_grp so Leg+Ankle+Toes==0 keeps toes DEAD FLAT on floor!
     md_tap = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_toeTapNeg_{side}"))
     cmds.connectAttr(f"{ik_leg_ctrl}.ToeTap", f"{md_tap}.input1X", force=True)
     cmds.setAttr(f"{md_tap}.input2X", -1.0)
@@ -1658,7 +1697,24 @@ def _build_leg_rig(
     if cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True):
         cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{pma_ht}.input1D[1]", force=True)
     cmds.connectAttr(f"{ik_leg_ctrl}.ToeCounterOffset", f"{pma_ht}.input1D[2]", force=True)
-    cmds.connectAttr(f"{pma_ht}.output1D", f"{toe_tap_grp}.rotateX", force=True)
+    cmds.connectAttr(f"{ik_leg_ctrl}.HeelToeAngle", f"{pma_ht}.input1D[3]", force=True)
+
+    pma_toe_world = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_heelToeWorldSum_{side}"))
+    cmds.setAttr(f"{pma_toe_world}.operation", 1)
+    cmds.connectAttr(f"{pma_ht}.output1D", f"{pma_toe_world}.input1D[0]", force=True)
+    cmds.connectAttr(f"{pma_leg}.output1D", f"{pma_toe_world}.input1D[1]", force=True)
+    if has_distinct_foot:
+        cmds.connectAttr(f"{pma_hp}.output1D", f"{pma_toe_world}.input1D[2]", force=True)
+    cmds.connectAttr(f"{pma_toe_world}.output1D", f"{toe_tap_grp}.rotateX", force=True)
+
+    if fk_toe_heel_grp:
+        pma_fk_toe = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_fkToeHeelSum_{side}"))
+        cmds.setAttr(f"{pma_fk_toe}.operation", 1)
+        if cmds.attributeQuery("HeelToeCounter", node=main_ctrl, exists=True):
+            cmds.connectAttr(f"{main_ctrl}.HeelToeCounter", f"{pma_fk_toe}.input1D[0]", force=True)
+        cmds.connectAttr(f"{ik_leg_ctrl}.HeelToeAngle", f"{pma_fk_toe}.input1D[1]", force=True)
+        cmds.connectAttr(f"{ik_leg_ctrl}.ToeCounterOffset", f"{pma_fk_toe}.input1D[2]", force=True)
+        cmds.connectAttr(f"{pma_fk_toe}.output1D", f"{fk_toe_heel_grp}.rotateX", force=True)
 
     # Knee Pole Vector (+Z in front of knees) with Global / Follow space switch (DEFAULT = Follow!)
     pole_pos = (p_knee[0], p_knee[1], p_knee[2] + 40.0)
@@ -1697,11 +1753,12 @@ def _build_leg_rig(
     cmds.setAttr(f"{ikh}.visibility", 0)
     cmds.poleVectorConstraint(pole_ctrl, ikh)
 
-    # Blend FK & IK onto Koikatsu leg joints
+    # Blend FK & IK onto Koikatsu leg joints (including cf_j_foot for zero ankle bulge!)
     fk_hip_drv = _make_drv_socket(fk_hip, j_hip) if side == "R" else fk_hip
     fk_knee_drv = _make_drv_socket(fk_knee, j_knee) if side == "R" else fk_knee
-    fk_ank_drv = _make_drv_socket(fk_ank, j_ankle) if side == "R" else fk_ank
     pairs = [(fk_hip_drv, ik_j_hip, j_hip), (fk_knee_drv, ik_j_knee, j_knee), (fk_ank_drv, ankle_drv, j_ankle)]
+    if has_distinct_foot and fk_foot_heel_drv and foot_heel_drv:
+        pairs.append((fk_foot_heel_drv, foot_heel_drv, j_foot))
     if fk_toe and j_toes and j_toes != j_ankle:
         fk_toe_drv = _make_drv_socket(fk_toe, j_toes) if side == "R" else fk_toe
         pairs.append((fk_toe_drv, toe_tap_grp, j_toes))

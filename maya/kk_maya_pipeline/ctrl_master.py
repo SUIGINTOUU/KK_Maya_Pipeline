@@ -174,6 +174,16 @@ def build_overhead_master_controller(
         ("Wuli_Kongzhiqi", "物理控制", False),
     ):
         cmds.addAttr(ctrl, longName=aname, niceName=nice_n, attributeType="bool", defaultValue=def_on, keyable=True)
+        if aname == "Biaoqing_Mianban":
+            cmds.addAttr(
+                ctrl,
+                longName="Biaoqing_Yangshi",
+                niceName="表情面板样式",
+                attributeType="enum",
+                enumName="Xinban_3D:Jiuban",
+                defaultValue=0,
+                keyable=True,
+            )
 
     def _gate_vis_mul(attr_plug: str, target_node: str, tag: str) -> None:
         if not target_node or not cmds.objExists(target_node):
@@ -234,9 +244,74 @@ def build_overhead_master_controller(
     if on_face_grp and cmds.objExists(on_face_grp):
         _connect_vis_safe(f"{ctrl}.Lianbu_Kongzhiqi", on_face_grp)
 
-    board_target = face_board_off if (face_board_off and cmds.objExists(face_board_off)) else face_ctrl
-    if board_target and cmds.objExists(board_target):
-        _connect_vis_safe(f"{ctrl}.Biaoqing_Mianban", board_target)
+    def _resolve_long(node: Optional[str]) -> Optional[str]:
+        if not node or not cmds.objExists(node):
+            return None
+        hits = cmds.ls(node, long=True) or []
+        return hits[0] if hits else None
+
+    bare_p = prefix.split(":")[-1]
+    old_board: Optional[str] = None
+    for cand_key in (sanitize_maya_name(f"{bare_p}_FaceGUI_OFF"), sanitize_maya_name(f"{prefix}_FaceGUI_OFF")):
+        hits = desc_map.get(cand_key) or []
+        if hits:
+            old_board = _resolve_long(hits[0])
+            if old_board:
+                break
+    if not old_board and face_ctrl and cmds.objExists(face_ctrl):
+        fc_pars = cmds.listRelatives(face_ctrl, parent=True, fullPath=True) or []
+        if fc_pars and fc_pars[0].split("|")[-1].split(":")[-1].endswith("_FaceGUI_OFF"):
+            old_board = _resolve_long(fc_pars[0])
+        else:
+            old_board = _resolve_long(face_ctrl)
+
+    new_board: Optional[str] = None
+    fb_long = _resolve_long(face_board_off)
+    if fb_long and fb_long != old_board:
+        new_board = fb_long
+    if not new_board:
+        for cand_key in (sanitize_maya_name(f"{bare_p}_FacialPanel_GRP"), sanitize_maya_name(f"{prefix}_FacialPanel_GRP")):
+            for hit in desc_map.get(cand_key) or []:
+                h_long = _resolve_long(hit)
+                if h_long and h_long != old_board:
+                    new_board = h_long
+                    break
+            if new_board:
+                break
+
+    if new_board and old_board:
+        cnd_new = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_biaoqingNewCnd"))
+        cmds.setAttr(f"{cnd_new}.operation", 0)
+        cmds.setAttr(f"{cnd_new}.secondTerm", 0.0)
+        cmds.setAttr(f"{cnd_new}.colorIfTrueR", 1.0)
+        cmds.setAttr(f"{cnd_new}.colorIfFalseR", 0.0)
+        cmds.connectAttr(f"{ctrl}.Biaoqing_Yangshi", f"{cnd_new}.firstTerm", force=True)
+
+        md_new = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_biaoqingNewVisMD"))
+        cmds.connectAttr(f"{ctrl}.Biaoqing_Mianban", f"{md_new}.input1X", force=True)
+        cmds.connectAttr(f"{cnd_new}.outColorR", f"{md_new}.input2X", force=True)
+        _connect_vis_safe(f"{md_new}.outputX", new_board)
+
+        cnd_old = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_biaoqingOldCnd"))
+        cmds.setAttr(f"{cnd_old}.operation", 0)
+        cmds.setAttr(f"{cnd_old}.secondTerm", 1.0)
+        cmds.setAttr(f"{cnd_old}.colorIfTrueR", 1.0)
+        cmds.setAttr(f"{cnd_old}.colorIfFalseR", 0.0)
+        cmds.connectAttr(f"{ctrl}.Biaoqing_Yangshi", f"{cnd_old}.firstTerm", force=True)
+
+        md_old = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_biaoqingOldVisMD"))
+        cmds.connectAttr(f"{ctrl}.Biaoqing_Mianban", f"{md_old}.input1X", force=True)
+        cmds.connectAttr(f"{cnd_old}.outColorR", f"{md_old}.input2X", force=True)
+        _connect_vis_safe(f"{md_old}.outputX", old_board)
+    else:
+        single_board = new_board or old_board
+        if single_board:
+            _connect_vis_safe(f"{ctrl}.Biaoqing_Mianban", single_board)
+            if old_board and not new_board:
+                try:
+                    cmds.setAttr(f"{ctrl}.Biaoqing_Yangshi", 1)
+                except Exception:
+                    pass
 
     if outfit_ctrl and cmds.objExists(outfit_ctrl):
         _connect_vis_safe(f"{ctrl}.Huanzhuang_Kongzhiqi", outfit_ctrl)
@@ -339,6 +414,8 @@ def build_overhead_master_controller(
             outfit_ctrl,
             face_ctrl,
             face_board_off,
+            new_board,
+            old_board,
             on_face_grp,
             intimate_ctrl,
             physics_ctrl,

@@ -18,6 +18,18 @@ def _lock_xform_attrs(node: str, attrs: Tuple[str, ...]) -> None:
         cmds.setAttr(f"{node}.{a}", lock=True, keyable=False, channelBox=False)
 
 
+def _disable_on_top(node: str) -> None:
+    if not node or not cmds.objExists(node):
+        return
+    shps = list(cmds.listRelatives(node, shapes=True, type="nurbsCurve", fullPath=True) or [])
+    shps.extend(cmds.listRelatives(node, allDescendents=True, type="nurbsCurve", fullPath=True) or [])
+    for shp in set(shps):
+        try:
+            cmds.setAttr(f"{shp}.alwaysDrawOnTop", 0)
+        except Exception:
+            pass
+
+
 def _gate_anticlip(face_ctrl: str, name: str, true_plug: Any, false_plug: Any) -> str:
     cnd = cmds.createNode("condition", name=sanitize_maya_name(name))
     cmds.setAttr(f"{cnd}.operation", 0)
@@ -93,11 +105,12 @@ def create_ctrlbox_2d_slider(
             cmds.setAttr(f"{shp}.template", 1)
     _add_template_label(label, (0.0, half + 0.55, 0.0), 0.28, frm, f"{name}_lbl")
     hdl = cmds.circle(name=name, normal=(0, 0, 1), radius=max(0.38, size * 0.14), ch=False)[0]
-    _set_color(hdl, col_idx, line_width=2.0, on_top=True)
+    _set_color(hdl, col_idx, line_width=2.0, on_top=False)
     hdl = cmds.ls(cmds.parent(hdl, frm)[0], long=True)[0]
     cmds.setAttr(f"{hdl}.translate", 0.0, 0.0, 0.0)
     cmds.transformLimits(hdl, tx=(-half, half), etx=(True, True), ty=(-half, half), ety=(True, True), tz=(0.0, 0.0), etz=(True, True))
     _lock_xform_attrs(hdl, ("tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
+    _disable_on_top(frm)
 
     out: Dict[str, Any] = {"handle": hdl, "frame": frm, "half": half}
     if mode == "quad":
@@ -124,13 +137,14 @@ def create_ctrlbox_1d_slider(name: str, label: str, local_pos: Tuple[float, floa
     cmds.setAttr(f"{rail}.overrideEnabled", 1); cmds.setAttr(f"{rail}.overrideDisplayType", 1)
 
     hdl = cmds.circle(name=name, normal=(0, 0, 1), radius=0.42, ch=False)[0]
-    _set_color(hdl, col_idx, line_width=2.0, on_top=True)
+    _set_color(hdl, col_idx, line_width=2.0, on_top=False)
     hdl = cmds.ls(cmds.parent(hdl, base_grp)[0], long=True)[0]
     cmds.setAttr(f"{hdl}.translate", 0.0, 0.0, 0.0); cmds.setAttr(f"{hdl}.rotate", 0.0, 0.0, 0.0)
     half = rail_height * 0.5
     cmds.transformLimits(hdl, ty=(-half, half) if bipolar else (0.0, rail_height), ety=(True, True))
     _lock_xform_attrs(hdl, ("tx", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
     _add_template_label(label, (0.0, -half - 0.75 if bipolar else -0.85, 0.0), 0.26, base_grp, name)
+    _disable_on_top(base_grp)
 
     res: Dict[str, Any] = {"handle": hdl, "group": base_grp, "half": half}
     if bipolar:
@@ -250,6 +264,7 @@ def build_mod_fallback_and_ledger(prefix: str, char_name: str, ctrl: str, part_i
         cmds.setAttr(f"{fb_ctrl}.translate", fallback_pos[0], fallback_pos[1], fallback_pos[2])
         _lock_xform_attrs(fb_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
         _add_template_label("MOD FALLBACK", (0.0, -1.05, 0.0), 0.24, fb_ctrl, f"{fb_name}_lbl")
+        _disable_on_top(fb_ctrl)
 
         for entry in fallback_entries:
             if added >= max_fallback_attrs:

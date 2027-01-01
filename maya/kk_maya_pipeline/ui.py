@@ -79,7 +79,7 @@ MOOD_PRESETS: List[tuple] = [
     ("委屈", {"JOY_Mood": (0.0, -1.0), "SLD_Mouth_Sad": 1.0}),
     ("惊讶", {"JOY_Mood": (0.0, 1.0), "SLD_Mouth_Surp": 1.0}),
     ("亲亲", {"JOY_Eye_L": (0.0, -0.85), "JOY_Eye_R": (0.0, -0.85), "SLD_Mouth_Kiss": 1.0}),
-    ("吐舌", {"JOY_Eye_L": (0.0, -1.0), "SLD_Mouth_Tongue": 1.0, "TongueVisible": True}),
+    ("吐舌", {"JOY_Eye_L": (0.0, -1.0), "SLD_Mouth_Tongue": 1.0}),
 ]
 
 
@@ -664,10 +664,14 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self.cmb_face_ctrl.currentIndexChanged.connect(self._sync_face_ui_from_scene)
         btn_fsel = QtWidgets.QPushButton("选中3D板")
         btn_fsel.clicked.connect(lambda: self._select_ctrl(self._combo_node(self.cmb_face_ctrl)))
+        self.btn_toggle_biaoqing_yangshi = QtWidgets.QPushButton("面板: 新版3D")
+        self.btn_toggle_biaoqing_yangshi.setToolTip("一键切换头顶总控表情面板样式 Touding_Zongkong.Biaoqing_Yangshi：0 (Xinban_3D 新版3D) ↔ 1 (Jiuban 旧版2D)")
+        self.btn_toggle_biaoqing_yangshi.clicked.connect(self._on_toggle_biaoqing_yangshi)
         btn_fref = QtWidgets.QPushButton("刷新")
         btn_fref.clicked.connect(self._refresh_scene_controllers)
         f_top.addWidget(self.cmb_face_ctrl, 1)
         f_top.addWidget(btn_fsel)
+        f_top.addWidget(self.btn_toggle_biaoqing_yangshi)
         f_top.addWidget(btn_fref)
         lay.addLayout(f_top)
 
@@ -936,6 +940,14 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             chk.toggled.connect(lambda v, a=attr: self._set_overhead_attr(a, bool(v)))
             gc_grid.addWidget(chk, r, c)
             self._overhead_checks[attr] = chk
+        lbl_bqy = QtWidgets.QLabel("表情面板样式 (Biaoqing_Yangshi):")
+        lbl_bqy.setToolTip("切换角色头侧表情面板样式 (Touding_Zongkong.Biaoqing_Yangshi: Xinban_3D / Jiuban)")
+        self.cmb_biaoqing_yangshi = QtWidgets.QComboBox()
+        self.cmb_biaoqing_yangshi.addItems(["0 - Xinban_3D (新版3D)", "1 - Jiuban (旧版2D)"])
+        self.cmb_biaoqing_yangshi.setToolTip("切换角色头侧表情面板样式 (Touding_Zongkong.Biaoqing_Yangshi: Xinban_3D / Jiuban)")
+        self.cmb_biaoqing_yangshi.currentIndexChanged.connect(lambda idx: self._set_overhead_attr("Biaoqing_Yangshi", idx))
+        gc_grid.addWidget(lbl_bqy, 5, 0)
+        gc_grid.addWidget(self.cmb_biaoqing_yangshi, 5, 1)
         lay.addWidget(g_ctrl)
 
         g_fk = QtWidgets.QGroupBox("次级 FK 与物理代理开关 (Ciji_FK_Kaiguan)")
@@ -1404,6 +1416,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
                     self.sld_breath_amp.setValue(int(round(float(cmds.getAttr(f"{ov}.BreathAmp")) * 100)))
         finally:
             self._updating_ui = False
+        self._sync_biaoqing_yangshi_ui()
 
     def _set_face_attr(self, attr: str, value):
         if self._updating_ui:
@@ -1672,6 +1685,52 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         finally:
             self._updating_ui = False
         self._sync_model_lock_btn()
+        self._sync_biaoqing_yangshi_ui()
+
+    def _resolve_biaoqing_overhead_ctrl(self) -> Optional[str]:
+        ov = self._combo_node(self.cmb_overhead_ctrl) if hasattr(self, "cmb_overhead_ctrl") else ""
+        if ov and cmds.objExists(ov):
+            return ov
+        pref = self._face_prefix() if hasattr(self, "cmb_face_ctrl") else ""
+        if pref:
+            cand = f"{pref}_Touding_Zongkong"
+            if cmds.objExists(cand):
+                return cand
+        return self._active_overhead_ctrl()
+
+    def _sync_biaoqing_yangshi_ui(self):
+        ov = self._resolve_biaoqing_overhead_ctrl()
+        has_attr = bool(ov and cmds.objExists(ov) and cmds.attributeQuery("Biaoqing_Yangshi", node=ov, exists=True))
+        if has_attr:
+            cur = 1 if int(cmds.getAttr(f"{ov}.Biaoqing_Yangshi")) != 0 else 0
+            if hasattr(self, "cmb_biaoqing_yangshi"):
+                self.cmb_biaoqing_yangshi.blockSignals(True)
+                try:
+                    self.cmb_biaoqing_yangshi.setEnabled(True)
+                    self.cmb_biaoqing_yangshi.setCurrentIndex(cur)
+                finally:
+                    self.cmb_biaoqing_yangshi.blockSignals(False)
+            if hasattr(self, "btn_toggle_biaoqing_yangshi"):
+                self.btn_toggle_biaoqing_yangshi.setEnabled(True)
+                self.btn_toggle_biaoqing_yangshi.setText("面板: 新版3D" if cur == 0 else "面板: 旧版2D")
+        else:
+            if hasattr(self, "cmb_biaoqing_yangshi"):
+                self.cmb_biaoqing_yangshi.setEnabled(False)
+            if hasattr(self, "btn_toggle_biaoqing_yangshi"):
+                self.btn_toggle_biaoqing_yangshi.setEnabled(False)
+                self.btn_toggle_biaoqing_yangshi.setText("面板: 未检测到")
+
+    def _on_toggle_biaoqing_yangshi(self):
+        ov = self._resolve_biaoqing_overhead_ctrl()
+        if not ov or not cmds.objExists(ov) or not cmds.attributeQuery("Biaoqing_Yangshi", node=ov, exists=True):
+            self._append_log("[表情样式] 当前角色头顶总控未检测到 Biaoqing_Yangshi 属性。")
+            self._sync_biaoqing_yangshi_ui()
+            return
+        new_val = 1 if int(cmds.getAttr(f"{ov}.Biaoqing_Yangshi")) == 0 else 0
+        cmds.setAttr(f"{ov}.Biaoqing_Yangshi", new_val)
+        self._sync_biaoqing_yangshi_ui()
+        label = "Xinban_3D 新版3D" if new_val == 0 else "Jiuban 旧版2D"
+        self._append_log(f"[表情样式] {ov}.Biaoqing_Yangshi -> {new_val} ({label})。")
 
     def _active_overhead_prefix(self) -> str:
         node = self._combo_node(self.cmb_overhead_ctrl) or self._combo_node(self.cmb_outfit_ctrl)
@@ -1705,6 +1764,8 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             cmds.setAttr(f"{ctrl}.{attr}", val)
             if attr == "Moxing_Suoding":
                 self._sync_model_lock_btn()
+            elif attr == "Biaoqing_Yangshi":
+                self._sync_biaoqing_yangshi_ui()
 
     def _apply_overhead_dict(self, mapping: Dict[str, bool]):
         ctrl = self._combo_node(self.cmb_overhead_ctrl)

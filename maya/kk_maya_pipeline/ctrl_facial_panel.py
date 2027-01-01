@@ -16,6 +16,7 @@ _TAG_ATTR = "kkFacialPanelTag"
 _SLIDER_HANDLE_ATTR = "kkFacialPanelSlider"
 _RESTORE_SRC_ATTR = "kkFpRestoreSrc"
 _RESTORE_DST_ATTR = "kkFpRestoreDst"
+_RESTORE_VAL_ATTR = "kkFpRestoreVal"
 
 # (id, label, section, mode: 'uni'|'bi', color_idx, pos_tokens, neg_tokens)
 PANEL_SLIDER_SPECS: List[Tuple[str, str, str, str, int, List[str], List[str]]] = [
@@ -50,9 +51,16 @@ PANEL_SLIDER_SPECS: List[Tuple[str, str, str, str, int, List[str], List[str]]] =
 
 _SECTION_HINTS: Dict[str, Tuple[str, ...]] = {
     "mouth": ("kuti", "mouth", "jaw", "vrc", "mth", "lip", "smile", "frown", "kiss", "pucker", "cat"),
-    "eyes": ("eye", "blink", "wink", "squint", "hitomi", "siro"),
+    "eyes": ("eye", "blink", "squint", "hitomi", "siro", "wink"),
     "brows": ("mayu", "brow"),
     "extras": ("tongue", "pero", "name", "blush", "hoho", "cheek", "highlight", "kira", "namida", "tear", "star", "heart"),
+}
+
+_SECTION_EXCLUDE: Dict[str, Tuple[str, ...]] = {
+    "eyes": ("mayu", "brow", "kuti", "mouth", "lip", "sita", "tang", "tooth"),
+    "brows": ("eye_", "eyelash", "hitomi", "siro", "kuti", "mouth", "lip", "sita", "tang"),
+    "mouth": ("eye_", "mayu", "brow", "hitomi", "siro", "namida"),
+    "extras": (),
 }
 
 # Muted slot-frame RGB colors intentionally staggered against bright wireframe sphere handles.
@@ -194,32 +202,77 @@ def _collect_blendshape_plugs(face_meshes: Optional[List[str]]) -> List[Tuple[st
     return entries
 
 
-def _match_bs_plugs(tokens: List[str], section: str, bs_entries: List[Tuple[str, str, str]]) -> List[str]:
-    """Match blendShape plugs priority-first: return all hits for the first matching token."""
+def _match_bs_plugs(
+    tokens: List[str],
+    section: str,
+    bs_entries: List[Tuple[str, str, str]],
+    slider_id: str = "",
+) -> List[str]:
+    """Match blendShape plugs priority-first without doubling original + `_KK_L`/`_KK_R`."""
     if not tokens or not bs_entries:
         return []
     hints = _SECTION_HINTS.get(section, ())
+    excludes = _SECTION_EXCLUDE.get(section, ())
     skip_prefixes = ("k_f_", "cf_head_", "cm_head_", "vagina.", "vagina_", "sexfaces")
+
+    side = "L" if slider_id.endswith("_L") else ("R" if slider_id.endswith("_R") else "B")
+
+    # Group original and derived `_KK_L` / `_KK_R` split targets per (bs_node, base_low).
+    grouped: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for low, bs_node, plug in bs_entries:
+        if low.endswith("_kk_l"):
+            base_low, kind = low[:-5], "L"
+        elif low.endswith("_kk_r"):
+            base_low, kind = low[:-5], "R"
+        else:
+            base_low, kind = low, "orig"
+        if base_low.startswith(skip_prefixes):
+            continue
+        grouped.setdefault((bs_node, base_low), {})[kind] = plug
+
     for tok in tokens:
         tl = tok.lower()
         hits: List[str] = []
         seen: set = set()
-        for low, _, plug in bs_entries:
-            if low.startswith(skip_prefixes):
+        for (_, base_low), slot in grouped.items():
+            if excludes and any(ex in base_low for ex in excludes):
                 continue
-            if hints and not any(h in low for h in hints):
+            if hints and not any(h in base_low for h in hints):
                 continue
-            if tl not in low:
+            if tl not in base_low:
                 continue
             # Guard L/R tokens on eye/brow sections; mouth vowel *_l_op means "large open".
             if section != "mouth":
-                if (tl.endswith("_l") or tl.endswith("_l_op")) and ("_r_" in low or low.endswith("_r")):
+                if (tl.endswith("_l") or tl.endswith("_l_op")) and ("_r_" in base_low or base_low.endswith("_r")):
                     continue
-                if (tl.endswith("_r") or tl.endswith("_r_op")) and ("_l_" in low or low.endswith("_l")):
+                if (tl.endswith("_r") or tl.endswith("_r_op")) and ("_l_" in base_low or base_low.endswith("_l")):
                     continue
-            if plug not in seen:
-                seen.add(plug)
-                hits.append(plug)
+
+            chosen: List[str] = []
+            if side == "L":
+                if slot.get("L"):
+                    chosen = [slot["L"]]
+                elif slot.get("orig"):
+                    chosen = [slot["orig"]]
+            elif side == "R":
+                if slot.get("R"):
+                    chosen = [slot["R"]]
+                elif slot.get("orig"):
+                    chosen = [slot["orig"]]
+            else:
+                if slot.get("L") and slot.get("R"):
+                    chosen = [slot["L"], slot["R"]]
+                elif slot.get("orig"):
+                    chosen = [slot["orig"]]
+                elif slot.get("L"):
+                    chosen = [slot["L"]]
+                elif slot.get("R"):
+                    chosen = [slot["R"]]
+
+            for p in chosen:
+                if p not in seen:
+                    seen.add(p)
+                    hits.append(p)
         if hits:
             return hits
     return []
@@ -295,8 +348,115 @@ def _find_bone_any(head_joint: Optional[str], names: Tuple[str, ...]) -> Optiona
     return None
 
 
-def _build_eye_aim_system(prefix: str, sys_root: str, head_joint: Optional[str]) -> Dict[str, Any]:
-    """Build `AimEye_M` + `AimEye_L/R` with `follow` (0=World, 1=Head) driving KK eye bones."""
+def _build_group_scale_plug(pref: str, tag: str, raw_plugs: List[str]) -> Optional[str]:
+    """Return a pure-DG scale plug `1.0 / max(1.0, sum(raw_plugs))`, or `None` if <= 1 plug."""
+    uniq = list(dict.fromkeys(p for p in raw_plugs if p and cmds.objExists(p)))
+    if len(uniq) <= 1:
+        return None
+    pma_s = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{pref}_fpNorm_{tag}_sum"))
+    for i, sp in enumerate(uniq):
+        cmds.connectAttr(sp, f"{pma_s}.input1D[{i}]", force=True)
+    cnd = cmds.createNode("condition", name=sanitize_maya_name(f"{pref}_fpNorm_{tag}_max1"))
+    cmds.setAttr(f"{cnd}.operation", 2)  # Greater Than
+    cmds.setAttr(f"{cnd}.secondTerm", 1.0)
+    cmds.connectAttr(f"{pma_s}.output1D", f"{cnd}.firstTerm", force=True)
+    cmds.connectAttr(f"{pma_s}.output1D", f"{cnd}.colorIfTrueR", force=True)
+    cmds.setAttr(f"{cnd}.colorIfFalseR", 1.0)
+    md_inv = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{pref}_fpNorm_{tag}_inv"))
+    cmds.setAttr(f"{md_inv}.operation", 2)  # Divide
+    cmds.setAttr(f"{md_inv}.input1X", 1.0)
+    cmds.connectAttr(f"{cnd}.outColorR", f"{md_inv}.input2X", force=True)
+    _tag_node(pma_s, pref); _tag_node(cnd, pref); _tag_node(md_inv, pref)
+    return f"{md_inv}.outputX"
+
+
+def _min_two_plugs(pref: str, tag: str, plug_a: Optional[str], plug_b: Optional[str]) -> Optional[str]:
+    if not plug_a:
+        return plug_b
+    if not plug_b or plug_a == plug_b:
+        return plug_a
+    cnd = cmds.createNode("condition", name=sanitize_maya_name(f"{pref}_fpMin_{tag}"))
+    cmds.setAttr(f"{cnd}.operation", 4)  # Less Than
+    cmds.connectAttr(plug_a, f"{cnd}.firstTerm", force=True)
+    cmds.connectAttr(plug_b, f"{cnd}.secondTerm", force=True)
+    cmds.connectAttr(plug_a, f"{cnd}.colorIfTrueR", force=True)
+    cmds.connectAttr(plug_b, f"{cnd}.colorIfFalseR", force=True)
+    _tag_node(cnd, pref)
+    return f"{cnd}.outColorR"
+
+
+def _build_anticlip_cap_plug(
+    pref: str,
+    side: str,
+    board_ctrl: str,
+    ratio_s: float,
+    brow_dn_plugs: List[str],
+) -> str:
+    """Build per-side EyeBrowAntiClip cap plug gated by `board_ctrl.EyeBrowAntiClip`."""
+    hi_cap = max(0.35, min(1.0, float(ratio_s)))
+    lo_cap = max(0.35, min(hi_cap, 0.55 * float(ratio_s)))
+    uniq = list(dict.fromkeys(p for p in brow_dn_plugs if p and cmds.objExists(p)))
+    cap_src: Any = hi_cap
+    if uniq:
+        pma_bd = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{pref}_fpBrowDn_{side}_sum"))
+        for i, bp in enumerate(uniq):
+            cmds.connectAttr(bp, f"{pma_bd}.input1D[{i}]", force=True)
+        rv = cmds.createNode("remapValue", name=sanitize_maya_name(f"{pref}_fpLidCap_{side}_rv"))
+        cmds.setAttr(f"{rv}.inputMin", 0.0); cmds.setAttr(f"{rv}.inputMax", 1.0)
+        cmds.setAttr(f"{rv}.outputMin", hi_cap); cmds.setAttr(f"{rv}.outputMax", lo_cap)
+        for i, pv in ((0, 0.0), (1, 1.0)):
+            cmds.setAttr(f"{rv}.value[{i}].value_Position", pv)
+            cmds.setAttr(f"{rv}.value[{i}].value_FloatValue", pv)
+            cmds.setAttr(f"{rv}.value[{i}].value_Interp", 1)
+        cmds.connectAttr(f"{pma_bd}.output1D", f"{rv}.inputValue", force=True)
+        _tag_node(pma_bd, pref); _tag_node(rv, pref)
+        cap_src = f"{rv}.outValue"
+
+    cnd = cmds.createNode("condition", name=sanitize_maya_name(f"{pref}_fpAntiClipGate_{side}"))
+    cmds.setAttr(f"{cnd}.operation", 0)
+    cmds.setAttr(f"{cnd}.secondTerm", 1.0)
+    cmds.connectAttr(f"{board_ctrl}.EyeBrowAntiClip", f"{cnd}.firstTerm", force=True)
+    if isinstance(cap_src, str):
+        cmds.connectAttr(cap_src, f"{cnd}.colorIfTrueR", force=True)
+    else:
+        cmds.setAttr(f"{cnd}.colorIfTrueR", float(cap_src))
+    cmds.setAttr(f"{cnd}.colorIfFalseR", 1.0)
+    _tag_node(cnd, pref)
+    return f"{cnd}.outColorR"
+
+
+def _discover_upstream_pma(existing_in_plug: str) -> Optional[str]:
+    """Walk up to 2 hops through mutex `multiplyDivide` and `clamp` to reuse an existing `plusMinusAverage`."""
+    cur_plug = existing_in_plug
+    for _ in range(3):
+        if not cur_plug or "." not in cur_plug:
+            return None
+        node = cur_plug.split(".", 1)[0]
+        if not cmds.objExists(node):
+            return None
+        nt = cmds.nodeType(node)
+        if nt == "plusMinusAverage":
+            return node
+        if nt == "multiplyDivide":
+            ins = cmds.listConnections(f"{node}.input1X", s=True, d=False, plugs=True) or []
+            cur_plug = ins[0] if ins else ""
+            continue
+        if nt == "clamp":
+            ins = cmds.listConnections(f"{node}.inputR", s=True, d=False, plugs=True) or []
+            cur_plug = ins[0] if ins else ""
+            continue
+        return None
+    return None
+
+
+def _build_eye_aim_system(
+    prefix: str,
+    sys_root: str,
+    head_joint: Optional[str],
+    board_ctrl: Optional[str] = None,
+    gap_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build `AimEye_M` + `AimEye_L/R` with `follow` (0=World, 1=Head) and `EyeBrowAntiClip` upward clamp."""
     j_l = _find_bone_any(head_joint, ("cf_J_hitomi_tx_L", "cm_J_hitomi_tx_L", "cf_J_Eye_rz_L", "cm_J_Eye_rz_L"))
     j_r = _find_bone_any(head_joint, ("cf_J_hitomi_tx_R", "cm_J_hitomi_tx_R", "cf_J_Eye_rz_R", "cm_J_Eye_rz_R"))
     if not (j_l and j_r):
@@ -305,7 +465,8 @@ def _build_eye_aim_system(prefix: str, sys_root: str, head_joint: Optional[str])
     pl = cmds.xform(j_l, q=True, ws=True, t=True)
     pr = cmds.xform(j_r, q=True, ws=True, t=True)
     ipd = max(3.2, min(12.0, abs(pl[0] - pr[0])))
-    aim_z = max(pl[2], pr[2]) + max(28.0, ipd * 5.8)
+    aim_dist = max(28.0, ipd * 5.8)
+    aim_z = max(pl[2], pr[2]) + aim_dist
     mid = (0.5 * (pl[0] + pr[0]), 0.5 * (pl[1] + pr[1]), aim_z)
 
     aim_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FP_AimEye_GRP"), parent=sys_root)
@@ -338,6 +499,8 @@ def _build_eye_aim_system(prefix: str, sys_root: str, head_joint: Optional[str])
 
     subs: Dict[str, str] = {}
     driven_count = 0
+    g_info = gap_info or {}
+    has_ac = bool(board_ctrl and cmds.objExists(board_ctrl) and cmds.attributeQuery("EyeBrowAntiClip", node=board_ctrl, exists=True))
     for side, j_eye, pos, col in (("L", j_l, pl, 6), ("R", j_r, pr, 13)):
         s_off = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FP_AimEye_{side}_OFF"), parent=aim_m)
         cmds.xform(s_off, ws=True, t=(pos[0], pos[1], aim_z))
@@ -349,12 +512,45 @@ def _build_eye_aim_system(prefix: str, sys_root: str, head_joint: Optional[str])
 
         if any(cmds.listConnections(f"{j_eye}.{a}", s=True, d=False) for a in ("rotate", "rx", "ry", "rz")):
             continue
+
+        aim_tgt = sc
+        if has_ac:
+            ratio_s = max(0.35, min(1.0, float(g_info.get(f"ratio_{side}", 1.0))))
+            max_up_y = max(2.0, aim_dist * 0.28) * (0.45 + 0.55 * ratio_s)
+            dx_side = float(pos[0]) - mid[0]
+            dy_side = float(pos[1]) - mid[1]
+            clp_t = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FP_AimClpTarget_{side}"), parent=aim_off)
+            pma_t = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_fpAimT_{side}_sum"))
+            cmds.setAttr(f"{pma_t}.input3D[0]", dx_side, dy_side, 0.0, type="double3")
+            cmds.connectAttr(f"{aim_m}.translate", f"{pma_t}.input3D[1]", force=True)
+            cmds.connectAttr(f"{sc}.translate", f"{pma_t}.input3D[2]", force=True)
+            pma_dy = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_fpAimDY_{side}_sum"))
+            cmds.connectAttr(f"{aim_m}.translateY", f"{pma_dy}.input1D[0]", force=True)
+            cmds.connectAttr(f"{sc}.translateY", f"{pma_dy}.input1D[1]", force=True)
+            clp_y = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_fpAimY_{side}_clp"))
+            cmds.setAttr(f"{clp_y}.minR", -9999.0); cmds.setAttr(f"{clp_y}.maxR", max_up_y)
+            cmds.connectAttr(f"{pma_dy}.output1D", f"{clp_y}.inputR", force=True)
+            cnd_ac = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_fpAimAC_{side}_cnd"))
+            cmds.setAttr(f"{cnd_ac}.operation", 0); cmds.setAttr(f"{cnd_ac}.secondTerm", 1.0)
+            cmds.connectAttr(f"{board_ctrl}.EyeBrowAntiClip", f"{cnd_ac}.firstTerm", force=True)
+            cmds.connectAttr(f"{clp_y}.outputR", f"{cnd_ac}.colorIfTrueR", force=True)
+            cmds.connectAttr(f"{pma_dy}.output1D", f"{cnd_ac}.colorIfFalseR", force=True)
+            adl_y = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_fpAimEffY_{side}_sum"))
+            cmds.setAttr(f"{adl_y}.input1D[0]", dy_side)
+            cmds.connectAttr(f"{cnd_ac}.outColorR", f"{adl_y}.input1D[1]", force=True)
+            cmds.connectAttr(f"{pma_t}.output3Dx", f"{clp_t}.translateX", force=True)
+            cmds.connectAttr(f"{adl_y}.output1D", f"{clp_t}.translateY", force=True)
+            cmds.connectAttr(f"{pma_t}.output3Dz", f"{clp_t}.translateZ", force=True)
+            for nd in (clp_t, pma_t, pma_dy, clp_y, cnd_ac, adl_y):
+                _tag_node(nd, prefix)
+            aim_tgt = clp_t
+
         piv_par = head_joint if (head_joint and cmds.objExists(head_joint)) else aim_grp
         piv = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_FP_EyeAimPiv_{side}"), parent=piv_par)
         cmds.xform(piv, ws=True, t=pos, rotation=(0.0, 0.0, 0.0))
         _tag_node(piv, prefix)
         kw_up: Dict[str, Any] = {"worldUpType": "objectrotation", "worldUpVector": (0, 1, 0), "worldUpObject": head_joint} if (head_joint and cmds.objExists(head_joint)) else {"worldUpType": "scene"}
-        ac = cmds.aimConstraint(sc, piv, name=sanitize_maya_name(f"{prefix}_fpEyeAimC_{side}"), aimVector=(0, 0, 1), upVector=(0, 1, 0), maintainOffset=False, **kw_up)[0]
+        ac = cmds.aimConstraint(aim_tgt, piv, name=sanitize_maya_name(f"{prefix}_fpEyeAimC_{side}"), aimVector=(0, 0, 1), upVector=(0, 1, 0), maintainOffset=False, **kw_up)[0]
         oc = cmds.orientConstraint(piv, j_eye, name=sanitize_maya_name(f"{prefix}_fpEyeOC_{side}"), maintainOffset=True)[0]
         cmds.setAttr(f"{oc}.interpType", 2)
         _tag_node(ac, prefix); _tag_node(oc, prefix)
@@ -419,12 +615,20 @@ def cleanup_facial_panel(prefix: str) -> int:
         n for n in cmds.ls(f"*.{_TAG_ATTR}", objectsOnly=True, long=True) or []
         if cmds.objExists(n) and str(cmds.getAttr(f"{n}.{_TAG_ATTR}") or "") == clean_p
     ]
-    # Restore any pre-existing direct blendShape connections before deleting splice clamps.
+    # Restore any pre-existing direct blendShape connections or initial floats before deleting splice nodes.
     for n in targets:
         if cmds.objExists(n) and cmds.attributeQuery(_RESTORE_SRC_ATTR, node=n, exists=True) and cmds.attributeQuery(_RESTORE_DST_ATTR, node=n, exists=True):
             r_src = str(cmds.getAttr(f"{n}.{_RESTORE_SRC_ATTR}") or "")
             r_dst = str(cmds.getAttr(f"{n}.{_RESTORE_DST_ATTR}") or "")
-            if r_src and r_dst and cmds.objExists(r_src) and cmds.objExists(r_dst):
+            if r_src == "__VALUE__" and r_dst and cmds.objExists(r_dst) and cmds.attributeQuery(_RESTORE_VAL_ATTR, node=n, exists=True):
+                r_val = float(cmds.getAttr(f"{n}.{_RESTORE_VAL_ATTR}"))
+                try:
+                    for old_p in cmds.listConnections(r_dst, s=True, d=False, plugs=True) or []:
+                        cmds.disconnectAttr(old_p, r_dst)
+                    cmds.setAttr(r_dst, r_val)
+                except Exception:
+                    pass
+            elif r_src and r_dst and cmds.objExists(r_src) and cmds.objExists(r_dst):
                 try:
                     cmds.connectAttr(r_src, r_dst, force=True)
                 except Exception:
@@ -493,6 +697,7 @@ def build_facial_panel(
     _lock_attrs(board_ctrl, ("v",))
     cmds.addAttr(board_ctrl, longName="FollowHead", niceName="跟随头部/停靠侧边", attributeType="bool", defaultValue=True, keyable=True)
     cmds.addAttr(board_ctrl, longName="ShowPanel", niceName="显示表情面板", attributeType="bool", defaultValue=True, keyable=True)
+    cmds.addAttr(board_ctrl, longName="EyeBrowAntiClip", niceName="眼眉防穿模钳位", attributeType="bool", defaultValue=True, keyable=True)
     _add_label("FACIAL PANEL", (0.0, board_h * 0.5 + 0.65, 0.0), 0.42, board_ctrl, f"{pref}_FP_Title", pref)
     _tag_node(board_ctrl, pref)
 
@@ -512,10 +717,41 @@ def build_facial_panel(
     cmds.connectAttr(f"{board_ctrl}.ShowPanel", f"{content_grp}.visibility", force=True)
     _tag_node(content_grp, pref)
 
+    # Measure real eye-to-brow clearance for EyeBrowAntiClip.
+    gap_info: Dict[str, Any] = {"L": 3.5, "R": 3.5, "ratio_L": 1.0, "ratio_R": 1.0, "z_tight": False}
+    try:
+        gap_bmap: Dict[str, str] = {}
+        for bn in (
+            "cf_J_hitomi_tx_L", "cm_J_hitomi_tx_L", "cf_J_Eye_rz_L", "cm_J_Eye_rz_L",
+            "cf_J_hitomi_tx_R", "cm_J_hitomi_tx_R", "cf_J_Eye_rz_R", "cm_J_Eye_rz_R",
+            "cf_J_Mayu_L", "cm_J_Mayu_L", "cf_J_Mayu_R", "cm_J_Mayu_R",
+            "cf_J_Mayu_ty", "cm_J_Mayu_ty",
+        ):
+            j_hit = _find_bone_any(head_joint, (bn,))
+            if j_hit:
+                gap_bmap[bn] = j_hit
+        if any(k in gap_bmap for k in ("cf_J_hitomi_tx_L", "cm_J_hitomi_tx_L", "cf_J_Eye_rz_L", "cm_J_Eye_rz_L")):
+            from .face_adv_panel import measure_eye_brow_gap
+            gap_info = measure_eye_brow_gap(gap_bmap, parent_group)
+    except Exception:
+        pass
+
+    # Auto-discover ctrl_face default-pattern fade PMAs when caller didn't pass `def_fade_pmas`.
+    eff_def_fade_pmas: Dict[str, str] = {}
+    if isinstance(def_fade_pmas, dict) and def_fade_pmas:
+        eff_def_fade_pmas = dict(def_fade_pmas)
+    else:
+        for gkey in ("eyebrow_L", "eyebrow_R", "eyes_L", "eyes_R", "mouth_L", "mouth_R"):
+            nm = sanitize_maya_name(f"{pref}_{gkey}SldOv_sum")
+            hits = cmds.ls(nm, f"*:{nm}", type="plusMinusAverage") or []
+            if hits:
+                eff_def_fade_pmas[gkey] = hits[0]
+
     bs_entries = _collect_blendshape_plugs(face_meshes)
     section_rows = (("brows", "BROWS", 4.35), ("eyes", "EYES", 1.15), ("mouth", "MOUTH", -2.05), ("extras", "EXTRAS", -4.75))
-    target_drivers: Dict[str, List[str]] = {}
     sliders: Dict[str, str] = {}
+    slider_outs: Dict[str, Dict[str, Any]] = {}
+    raw_bindings: List[Tuple[str, str, str, str, str]] = []  # (sid, sec_key, pol, raw_plug, dst_plug)
     section_counts: Dict[str, int] = {k: 0 for k, _, _ in section_rows}
     skipped_specs: List[str] = []
 
@@ -523,8 +759,8 @@ def build_facial_panel(
         specs = [s for s in PANEL_SLIDER_SPECS if s[2] == sec_key]
         active_specs = []
         for s in specs:
-            pos_hits = _match_bs_plugs(s[5], sec_key, bs_entries)
-            neg_hits = _match_bs_plugs(s[6], sec_key, bs_entries) if s[3] == "bi" else []
+            pos_hits = _match_bs_plugs(s[5], sec_key, bs_entries, slider_id=s[0])
+            neg_hits = _match_bs_plugs(s[6], sec_key, bs_entries, slider_id=s[0]) if s[3] == "bi" else []
             if pos_hits or neg_hits:
                 active_specs.append((s, pos_hits, neg_hits))
             else:
@@ -538,27 +774,155 @@ def build_facial_panel(
         for i, ((sid, lbl, _, mode, col_idx, _, _), pos_hits, neg_hits) in enumerate(active_specs):
             s_out = _create_sphere_slider(pref, sid, lbl, mode, col_idx, (x0 + i * dx, row_y), content_grp, section=sec_key)
             sliders[sid] = s_out["handle"]
+            slider_outs[sid] = {"section": sec_key, "pos": s_out["pos_plug"], "neg": s_out["neg_plug"]}
             section_counts[sec_key] += 1
             for dp in pos_hits:
-                target_drivers.setdefault(dp, []).append(s_out["pos_plug"])
+                raw_bindings.append((sid, sec_key, "pos", s_out["pos_plug"], dp))
             if s_out["neg_plug"]:
                 for dp in neg_hits:
-                    target_drivers.setdefault(dp, []).append(s_out["neg_plug"])
+                    raw_bindings.append((sid, sec_key, "neg", s_out["neg_plug"], dp))
 
-            # Feed ctrl_face default-pattern fade PMAs so pulling a slider fades p00_def cleanly.
-            if isinstance(def_fade_pmas, dict):
-                fade_keys: Tuple[str, ...] = ()
-                if sec_key == "brows":
-                    fade_keys = ("eyebrow_L",) if sid.endswith("_L") else (("eyebrow_R",) if sid.endswith("_R") else ("eyebrow_L", "eyebrow_R"))
-                elif sec_key == "eyes":
-                    fade_keys = ("eyes_L",) if sid.endswith("_L") else (("eyes_R",) if sid.endswith("_R") else ("eyes_L", "eyes_R"))
-                elif sec_key == "mouth" or sid == "FX_Tongue":
-                    fade_keys = ("mouth_L", "mouth_R")
-                src_list = [s_out["pos_plug"]] + ([s_out["neg_plug"]] if s_out["neg_plug"] else [])
-                for gkey in fade_keys:
-                    pma_ov = def_fade_pmas.get(gkey)
-                    if pma_ov and cmds.objExists(pma_ov):
-                        _append_unique_input1d(pma_ov, src_list)
+    # Build pure-DG group-sum normalization scales so stacked shapes never exceed 100%.
+    norm_groups: Dict[str, List[str]] = {"eye_L": [], "eye_R": [], "brow_L": [], "brow_R": [], "mouth": []}
+    brow_dn_by_side: Dict[str, List[str]] = {"L": [], "R": []}
+    for sid, info in slider_outs.items():
+        sec_k, p_pos, p_neg = info["section"], info["pos"], info["neg"]
+        if sec_k == "eyes":
+            if sid in ("Eye_Blink", "Eye_SmileSquint", "Eye_WideSad"):
+                for sp in (p_pos, p_neg):
+                    if sp:
+                        norm_groups["eye_L"].append(sp); norm_groups["eye_R"].append(sp)
+            elif sid.endswith("_L") and p_pos:
+                norm_groups["eye_L"].append(p_pos)
+            elif sid.endswith("_R") and p_pos:
+                norm_groups["eye_R"].append(p_pos)
+        elif sec_k == "brows":
+            if sid in ("Brow_UpDown", "Brow_WorrySmug"):
+                for sp in (p_pos, p_neg):
+                    if sp:
+                        norm_groups["brow_L"].append(sp); norm_groups["brow_R"].append(sp)
+            elif sid.endswith("_L"):
+                for sp in (p_pos, p_neg):
+                    if sp:
+                        norm_groups["brow_L"].append(sp)
+            elif sid.endswith("_R"):
+                for sp in (p_pos, p_neg):
+                    if sp:
+                        norm_groups["brow_R"].append(sp)
+            if sid == "Brow_UpDown" and p_neg:
+                brow_dn_by_side["L"].append(p_neg); brow_dn_by_side["R"].append(p_neg)
+            elif sid == "Brow_WorrySmug" and p_pos:
+                brow_dn_by_side["L"].append(p_pos); brow_dn_by_side["R"].append(p_pos)
+            elif sid == "Brow_Fine_L" and p_neg:
+                brow_dn_by_side["L"].append(p_neg)
+            elif sid == "Brow_Fine_R" and p_neg:
+                brow_dn_by_side["R"].append(p_neg)
+        elif sec_k == "mouth":
+            for sp in (p_pos, p_neg):
+                if sp:
+                    norm_groups["mouth"].append(sp)
+
+    scale_plugs = {k: _build_group_scale_plug(pref, k, v) for k, v in norm_groups.items()}
+    scale_eye_b = _min_two_plugs(pref, "eyeB", scale_plugs.get("eye_L"), scale_plugs.get("eye_R"))
+    scale_brow_b = _min_two_plugs(pref, "browB", scale_plugs.get("brow_L"), scale_plugs.get("brow_R"))
+    ac_cap_l = _build_anticlip_cap_plug(pref, "L", board_ctrl, float(gap_info.get("ratio_L", 1.0)), brow_dn_by_side["L"])
+    ac_cap_r = _build_anticlip_cap_plug(pref, "R", board_ctrl, float(gap_info.get("ratio_R", 1.0)), brow_dn_by_side["R"])
+    ac_cap_b = _min_two_plugs(pref, "acB", ac_cap_l, ac_cap_r)
+
+    mul_cache: Dict[Tuple[str, str], str] = {}
+    def _mul_plug(a_plug: str, b_plug: Optional[str], tag_m: str) -> str:
+        if not b_plug:
+            return a_plug
+        key = (a_plug, b_plug)
+        if key in mul_cache:
+            return mul_cache[key]
+        md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{pref}_fpMul_{tag_m}_{len(mul_cache)}"))
+        cmds.connectAttr(a_plug, f"{md}.input1X", force=True)
+        cmds.connectAttr(b_plug, f"{md}.input2X", force=True)
+        _tag_node(md, pref)
+        out_p = f"{md}.outputX"
+        mul_cache[key] = out_p
+        return out_p
+
+    target_drivers: Dict[str, List[str]] = {}
+    fade_sources: Dict[str, List[str]] = {}
+    for sid, sec_key, pol, raw_plug, dp in raw_bindings:
+        dp_low = dp.lower()
+        t_side = "L" if (dp_low.endswith("_kk_l") or sid.endswith("_L")) else ("R" if (dp_low.endswith("_kk_r") or sid.endswith("_R")) else "B")
+        sc_p: Optional[str] = None
+        if sec_key == "eyes":
+            sc_p = scale_plugs.get("eye_L") if t_side == "L" else (scale_plugs.get("eye_R") if t_side == "R" else scale_eye_b)
+        elif sec_key == "brows":
+            sc_p = scale_plugs.get("brow_L") if t_side == "L" else (scale_plugs.get("brow_R") if t_side == "R" else scale_brow_b)
+        elif sec_key == "mouth":
+            sc_p = scale_plugs.get("mouth")
+
+        eff_p = _mul_plug(raw_plug, sc_p, f"{sid}_{t_side}")
+        if sid == "Eye_WideSad" and pol == "pos":
+            cap_p = ac_cap_l if t_side == "L" else (ac_cap_r if t_side == "R" else ac_cap_b)
+            eff_p = _mul_plug(eff_p, cap_p, f"ac_{t_side}")
+        target_drivers.setdefault(dp, []).append(eff_p)
+
+        # Track effective drivers for def_op fade (strictly L for _L, R for _R).
+        if sec_key == "brows":
+            f_keys = ("eyebrow_L",) if sid.endswith("_L") else (("eyebrow_R",) if sid.endswith("_R") else ("eyebrow_L", "eyebrow_R"))
+        elif sec_key == "eyes":
+            f_keys = ("eyes_L",) if sid.endswith("_L") else (("eyes_R",) if sid.endswith("_R") else ("eyes_L", "eyes_R"))
+        elif sec_key == "mouth" or sid == "FX_Tongue":
+            f_keys = ("mouth_L", "mouth_R")
+        else:
+            f_keys = ()
+        for gk in f_keys:
+            fade_sources.setdefault(gk, []).append(eff_p)
+
+    # Feed ctrl_face default-pattern fade PMAs so pulling a slider fades p00_def cleanly.
+    if eff_def_fade_pmas:
+        for gk, src_list in fade_sources.items():
+            pma_ov = eff_def_fade_pmas.get(gk)
+            if pma_ov and cmds.objExists(pma_ov):
+                _append_unique_input1d(pma_ov, list(dict.fromkeys(src_list)))
+    else:
+        # Standalone fallback: fade unattached non-zero `*_def_op*` plugs cleanly & restore on cleanup.
+        for low, _, plug in bs_entries:
+            if "_def_op" not in low or cmds.listConnections(plug, s=True, d=False):
+                continue
+            try:
+                init_val = float(cmds.getAttr(plug))
+            except Exception:
+                continue
+            if init_val <= 0.01:
+                continue
+            gk_list: Tuple[str, ...] = ()
+            if "eye" in low:
+                gk_list = ("eyes_L",) if low.endswith("_kk_l") else (("eyes_R",) if low.endswith("_kk_r") else ("eyes_L", "eyes_R"))
+            elif "mayu" in low or "brow" in low:
+                gk_list = ("eyebrow_L",) if low.endswith("_kk_l") else (("eyebrow_R",) if low.endswith("_kk_r") else ("eyebrow_L", "eyebrow_R"))
+            elif "kuti" in low or "mouth" in low:
+                gk_list = ("mouth_L", "mouth_R")
+            f_plugs = list(dict.fromkeys(p for gk in gk_list for p in fade_sources.get(gk, [])))
+            if not f_plugs:
+                continue
+            safe_d = sanitize_maya_name(f"{pref}_fpDefFade_{plug.replace('.', '_')}")
+            pma_f = cmds.createNode("plusMinusAverage", name=f"{safe_d}_sum")
+            for idx_f, sp in enumerate(f_plugs):
+                cmds.connectAttr(sp, f"{pma_f}.input1D[{idx_f}]", force=True)
+            clp_f = cmds.createNode("clamp", name=f"{safe_d}_clp")
+            cmds.setAttr(f"{clp_f}.minR", 0.0); cmds.setAttr(f"{clp_f}.maxR", 1.0)
+            cmds.connectAttr(f"{pma_f}.output1D", f"{clp_f}.inputR", force=True)
+            rev_f = cmds.createNode("reverse", name=f"{safe_d}_rev")
+            cmds.connectAttr(f"{clp_f}.outputR", f"{rev_f}.inputX", force=True)
+            md_f = cmds.createNode("multiplyDivide", name=f"{safe_d}_md")
+            cmds.connectAttr(f"{rev_f}.outputX", f"{md_f}.input1X", force=True)
+            cmds.setAttr(f"{md_f}.input2X", init_val)
+            cmds.connectAttr(f"{md_f}.outputX", plug, force=True)
+            cmds.addAttr(md_f, longName=_RESTORE_SRC_ATTR, dataType="string", keyable=False)
+            cmds.addAttr(md_f, longName=_RESTORE_DST_ATTR, dataType="string", keyable=False)
+            cmds.addAttr(md_f, longName=_RESTORE_VAL_ATTR, attributeType="double", keyable=False)
+            cmds.setAttr(f"{md_f}.{_RESTORE_SRC_ATTR}", "__VALUE__", type="string")
+            cmds.setAttr(f"{md_f}.{_RESTORE_DST_ATTR}", plug, type="string")
+            cmds.setAttr(f"{md_f}.{_RESTORE_VAL_ATTR}", init_val)
+            for nd in (pma_f, clp_f, rev_f, md_f):
+                _tag_node(nd, pref)
 
     wired_plugs = 0
     for dst_plug, srcs in target_drivers.items():
@@ -581,6 +945,8 @@ def build_facial_panel(
             wired_plugs += 1
         elif allow_additive_splice:
             pma_exist = existing_target_pmas.get(dst_plug) if isinstance(existing_target_pmas, dict) else None
+            if not (pma_exist and cmds.objExists(pma_exist)):
+                pma_exist = _discover_upstream_pma(existing_in[0])
             if pma_exist and cmds.objExists(pma_exist):
                 _append_unique_input1d(pma_exist, uniq)
             else:
@@ -600,7 +966,7 @@ def build_facial_panel(
                 _tag_node(pma, pref); _tag_node(clp, pref)
             wired_plugs += 1
 
-    eye_aim = _build_eye_aim_system(pref, sys_root, head_joint) if enable_eye_aim else {"status": "disabled"}
+    eye_aim = _build_eye_aim_system(pref, sys_root, head_joint, board_ctrl=board_ctrl, gap_info=gap_info) if enable_eye_aim else {"status": "disabled"}
     return {
         "panel_root": sys_root,
         "panel_ctrl": board_ctrl,

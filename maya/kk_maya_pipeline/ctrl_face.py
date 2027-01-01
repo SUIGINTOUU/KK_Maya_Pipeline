@@ -1,7 +1,8 @@
 """Commercial 3D Viewport Face GUI Board, 15 On-Face Pinyin Controls, Fleshy Eyes & Material Expr Proxies."""
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 import maya.api.OpenMaya as om2
 import maya.cmds as cmds
@@ -68,6 +69,465 @@ FACE_SLIDER_SPECS: List[Tuple[str, str, str, int, List[str], List[str]]] = [
 ]
 
 
+def _disable_on_top(node: str) -> None:
+    if not node or not cmds.objExists(node):
+        return
+    shps = list(cmds.listRelatives(node, shapes=True, type="nurbsCurve", fullPath=True) or [])
+    shps.extend(cmds.listRelatives(node, allDescendents=True, type="nurbsCurve", fullPath=True) or [])
+    for shp in set(shps):
+        try:
+            cmds.setAttr(f"{shp}.alwaysDrawOnTop", 0)
+        except Exception:
+            pass
+
+
+def _is_builtin_face_tongue_plug(dst_plug: str) -> bool:
+    low = dst_plug.lower()
+    if "o_tang" in low or "kuti_sita" in low:
+        return False
+    return any(tok in low for tok in ("pero", "tongue", "_name_op", "_name02_op"))
+
+
+def _find_mesh_skin_and_bs(mesh_tr: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if not mesh_tr or not cmds.objExists(mesh_tr):
+        return None, None, None
+    if cmds.nodeType(mesh_tr) == "mesh":
+        shp = mesh_tr
+    else:
+        shps = [
+            s for s in (cmds.listRelatives(mesh_tr, shapes=True, type="mesh", fullPath=True) or [])
+            if not cmds.getAttr(f"{s}.intermediateObject")
+        ]
+        shp = shps[0] if shps else None
+    if not shp:
+        return None, None, None
+    skin_n: Optional[str] = None
+    bs_n: Optional[str] = None
+    for h in cmds.listHistory(shp, pruneDagObjects=True) or []:
+        nt = cmds.nodeType(h)
+        if nt == "skinCluster" and skin_n is None:
+            skin_n = h
+        elif nt == "blendShape" and bs_n is None:
+            bs_n = h
+    return shp, skin_n, bs_n
+
+
+def _find_tang_mesh(fx_meshes: Optional[Dict[str, str]], geo_group: Optional[str]) -> Optional[str]:
+    cand = (fx_meshes or {}).get("tang")
+    if cand and cmds.objExists(cand) and cmds.nodeType(cand) != "joint":
+        return cand
+    if geo_group and cmds.objExists(geo_group):
+        for shp in cmds.listRelatives(geo_group, allDescendents=True, type="mesh", fullPath=True) or []:
+            if cmds.getAttr(f"{shp}.intermediateObject"):
+                continue
+            par = cmds.listRelatives(shp, parent=True, fullPath=True)
+            if not par:
+                continue
+            low = par[0].split("|")[-1].split(":")[-1].lower()
+            if "o_tang" in low:
+                return par[0]
+    return None
+
+
+def _resolve_primary_tang_chain(
+    bone_name_to_node: Optional[Dict[str, str]],
+    root_group: Optional[str],
+    head_joint: Optional[str] = None,
+    tang_mesh: Optional[str] = None,
+) -> List[str]:
+    """Resolve lowercase/uppercase `cf_j_tang_01..05` excluding duplicate `p_tang2` branch."""
+    pat = re.compile(r"^(?:c[fm]_j_)?tang_0?([1-5])$")
+    cands: List[str] = []
+    seen_fp: set = set()
+
+    def _add_jnt(j: str) -> None:
+        if not j or not cmds.objExists(j) or cmds.nodeType(j) != "joint":
+            return
+        fp_hits = cmds.ls(j, long=True) or []
+        if not fp_hits:
+            return
+        fp = fp_hits[0]
+        if fp not in seen_fp:
+            seen_fp.add(fp)
+            cands.append(fp)
+
+    for scope in (head_joint, root_group):
+        if scope and cmds.objExists(scope):
+            for j in cmds.listRelatives(scope, allDescendents=True, type="joint", fullPath=True) or []:
+                _add_jnt(j)
+    for j in (bone_name_to_node or {}).values():
+        _add_jnt(j)
+
+    skin_infs: set = set()
+    if tang_mesh and cmds.objExists(tang_mesh):
+        _, skin_n, _ = _find_mesh_skin_and_bs(tang_mesh)
+        if skin_n:
+            for inf in cmds.skinCluster(skin_n, q=True, influence=True) or []:
+                for fp in cmds.ls(inf, long=True) or []:
+                    skin_infs.add(fp)
+
+    head_fp = ""
+    if head_joint and cmds.objExists(head_joint):
+        h_hits = cmds.ls(head_joint, long=True) or []
+        head_fp = h_hits[0] if h_hits else ""
+
+    by_idx: Dict[int, List[str]] = {}
+    for fp in cands:
+        segs = [s.split(":")[-1].lower() for s in fp.split("|") if s]
+        if "p_tang2" in segs:
+            continue
+        m = pat.match(segs[-1])
+        if not m:
+            continue
+        idx = int(m.group(1))
+        by_idx.setdefault(idx, []).append(fp)
+
+    ordered: List[str] = []
+    for idx in sorted(by_idx.keys()):
+        group = by_idx[idx]
+        group.sort(key=lambda fp: (
+            0 if fp in skin_infs else 1,
+            0 if (head_fp and fp.startswith(head_fp + "|")) else 1,
+            fp.count("|"),
+            len(fp),
+        ))
+        ordered.append(group[0])
+    return ordered
+
+
+def _compress_vtx_components(mesh_tr: str, vtx_indices: List[int]) -> List[str]:
+    if not vtx_indices:
+        return []
+    uniq = sorted(set(int(i) for i in vtx_indices if int(i) >= 0))
+    if not uniq:
+        return []
+    comps: List[str] = []
+    start = prev = uniq[0]
+    for idx in uniq[1:]:
+        if idx == prev + 1:
+            prev = idx
+        else:
+            comps.append(f"{mesh_tr}.vtx[{start}]" if start == prev else f"{mesh_tr}.vtx[{start}:{prev}]")
+            start = prev = idx
+    comps.append(f"{mesh_tr}.vtx[{start}]" if start == prev else f"{mesh_tr}.vtx[{start}:{prev}]")
+    return comps
+
+
+def _place_deformer_post_bs_pre_skin(mesh_tr: str, deformer_node: str) -> None:
+    """Reorder deformer stack so evaluation is `orig -> blendShape -> deformer_node -> skinCluster`."""
+    shp, skin_n, bs_n = _find_mesh_skin_and_bs(mesh_tr)
+    if not shp or not cmds.objExists(deformer_node):
+        return
+    if bs_n:
+        try:
+            hist = cmds.listHistory(shp, pruneDagObjects=True) or []
+            if deformer_node in hist and bs_n in hist and hist.index(bs_n) < hist.index(deformer_node):
+                cmds.reorderDeformers(deformer_node, bs_n, mesh_tr)
+        except Exception:
+            pass
+    if skin_n:
+        try:
+            cmds.reorderDeformers(skin_n, deformer_node, mesh_tr)
+            hist = cmds.listHistory(shp, pruneDagObjects=True) or []
+            if deformer_node in hist and skin_n in hist and hist.index(deformer_node) < hist.index(skin_n):
+                cmds.reorderDeformers(deformer_node, skin_n, mesh_tr)
+        except Exception:
+            pass
+
+
+def _create_post_bs_cluster(
+    prefix: str,
+    tag: str,
+    mesh_tr: str,
+    vtx_indices: List[int],
+    deformer_root: str,
+    ctrl: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Create a post-BS, pre-skin relative cluster centered at `vtx_indices` world centroid."""
+    comps = _compress_vtx_components(mesh_tr, vtx_indices)
+    if not comps:
+        return None, None, None
+    shp, _, _ = _find_mesh_skin_and_bs(mesh_tr)
+    if not shp:
+        return None, None, None
+    sel = om2.MSelectionList(); sel.add(shp)
+    pts = om2.MFnMesh(sel.getDagPath(0)).getPoints(om2.MSpace.kWorld)
+    valid = [i for i in set(vtx_indices) if 0 <= i < len(pts)]
+    if not valid:
+        return None, None, None
+    cx = sum(float(pts[i].x) for i in valid) / len(valid)
+    cy = sum(float(pts[i].y) for i in valid) / len(valid)
+    cz = sum(float(pts[i].z) for i in valid) / len(valid)
+
+    off = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_{tag}_CL_OFF"), parent=deformer_root)
+    cmds.xform(off, ws=True, t=(cx, cy, cz))
+    drv = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_{tag}_CL_DRV"), parent=off)
+    cmds.setAttr(f"{drv}.translate", 0.0, 0.0, 0.0)
+    cmds.setAttr(f"{drv}.rotate", 0.0, 0.0, 0.0)
+    cmds.setAttr(f"{drv}.scale", 1.0, 1.0, 1.0)
+    cmds.select(clear=True)
+    cl_node, _ = cmds.cluster(
+        comps,
+        name=sanitize_maya_name(f"{prefix}_{tag}_CL"),
+        relative=True,
+        weightedNode=(drv, drv),
+        bindState=True,
+    )
+    cmds.select(clear=True)
+    _place_deformer_post_bs_pre_skin(mesh_tr, cl_node)
+    if ctrl and cmds.objExists(ctrl):
+        cmds.connectAttr(f"{ctrl}.translate", f"{drv}.translate", force=True)
+        cmds.connectAttr(f"{ctrl}.rotate", f"{drv}.rotate", force=True)
+        cmds.connectAttr(f"{ctrl}.scale", f"{drv}.scale", force=True)
+    return cl_node, off, drv
+
+
+def _mesh_shells(mesh_tr: str) -> Tuple[List[Tuple[float, float, float]], List[List[int]]]:
+    shp, _, _ = _find_mesh_skin_and_bs(mesh_tr)
+    if not shp:
+        return [], []
+    sel = om2.MSelectionList(); sel.add(shp)
+    fn = om2.MFnMesh(sel.getDagPath(0))
+    mpts = fn.getPoints(om2.MSpace.kWorld)
+    pts = [(float(p.x), float(p.y), float(p.z)) for p in mpts]
+    n = len(pts)
+    if n == 0:
+        return [], []
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for fi in range(fn.numPolygons):
+        fvs = fn.getPolygonVertices(fi)
+        if not fvs:
+            continue
+        r0 = _find(int(fvs[0]))
+        for v in fvs[1:]:
+            rv = _find(int(v))
+            if rv != r0:
+                parent[rv] = r0
+
+    comps: Dict[int, List[int]] = {}
+    for i in range(n):
+        comps.setdefault(_find(i), []).append(i)
+    shells = sorted(comps.values(), key=len, reverse=True)
+    return pts, shells
+
+
+def _read_bs_deltas(mesh_tr: str, token_substrings: Tuple[str, ...]) -> Dict[int, Tuple[float, float, float]]:
+    _, _, bs_node = _find_mesh_skin_and_bs(mesh_tr)
+    if not bs_node:
+        return {}
+    pairs = cmds.aliasAttr(bs_node, q=True) or []
+    best_idx: Optional[int] = None
+    best_rank = 999
+    for i in range(0, len(pairs) - 1, 2):
+        al, wt = pairs[i], pairs[i + 1]
+        if not (wt.startswith("weight[") and wt.endswith("]")):
+            continue
+        low = al.lower()
+        if low.endswith("_kk_l") or low.endswith("_kk_r"):
+            continue
+        for rank, tok in enumerate(token_substrings):
+            if tok in low and rank < best_rank:
+                best_rank = rank
+                best_idx = int(wt[7:-1])
+                break
+    if best_idx is None:
+        return {}
+    item_plug = f"{bs_node}.inputTarget[0].inputTargetGroup[{best_idx}].inputTargetItem[6000]"
+    try:
+        raw_comps = cmds.getAttr(f"{item_plug}.inputComponentsTarget") or []
+        raw_pts = cmds.getAttr(f"{item_plug}.inputPointsTarget") or []
+    except Exception:
+        return {}
+    v_ids = _expand_vtx_components(raw_comps)
+    if not v_ids or len(v_ids) != len(raw_pts):
+        return {}
+    return {vi: (float(pt[0]), float(pt[1]), float(pt[2])) for vi, pt in zip(v_ids, raw_pts)}
+
+
+def _classify_oral_and_teeth_verts(
+    geo_group: Optional[str],
+    bone_name_to_node: Optional[Dict[str, str]],
+    part_id_to_bs: Dict[str, Tuple[str, Dict[str, str]]],
+    anchors: Dict[str, Tuple[float, float, float]],
+    tang_chain: List[str],
+) -> Dict[str, Any]:
+    """Auto-classify upper teeth, lower teeth, and oral cavity shells for vanilla or merged Mod heads."""
+    bmap = bone_name_to_node or {}
+    fs, eye_sep, _ = anchors["f_scale"]
+    eye_y = 0.5 * (anchors["eye_l"][1] + anchors["eye_r"][1])
+
+    def _bpos_opt(*names: str) -> Optional[Tuple[float, float, float]]:
+        for n in names:
+            j = bmap.get(n)
+            if j and cmds.objExists(j):
+                p = cmds.xform(j, q=True, ws=True, t=True)
+                return (float(p[0]), float(p[1]), float(p[2]))
+        return None
+
+    eye_l_j = _bpos_opt("cf_J_hitomi_tx_L", "cm_J_hitomi_tx_L", "cf_J_Eye_rz_L", "cm_J_Eye_rz_L")
+    eye_r_j = _bpos_opt("cf_J_hitomi_tx_R", "cm_J_hitomi_tx_R", "cf_J_Eye_rz_R", "cm_J_Eye_rz_R")
+    eye_z = 0.5 * (eye_l_j[2] + eye_r_j[2]) if (eye_l_j and eye_r_j) else (anchors["mouth"][2] - 4.0 * fs)
+    mc_pos = _bpos_opt("cf_J_MouthCavity", "cm_J_MouthCavity", "cf_J_MouthBase_rx", "cm_J_MouthBase_rx", "cf_J_MouthMove", "cm_J_MouthMove")
+    if not mc_pos and tang_chain:
+        tp = cmds.xform(tang_chain[0], q=True, ws=True, t=True)
+        mc_pos = (float(tp[0]), float(tp[1]), float(tp[2]))
+    if not mc_pos:
+        mc_pos = (anchors["mouth"][0], anchors["mouth"][1], eye_z)
+    mc_x, mc_y, mc_z = mc_pos
+
+    mesh_trs: List[str] = []
+    if geo_group and cmds.objExists(geo_group):
+        for shp in cmds.listRelatives(geo_group, allDescendents=True, type="mesh", fullPath=True) or []:
+            if cmds.getAttr(f"{shp}.intermediateObject"):
+                continue
+            par = cmds.listRelatives(shp, parent=True, fullPath=True)
+            if par and par[0] not in mesh_trs:
+                mesh_trs.append(par[0])
+
+    tooth_mesh = next((m for m in mesh_trs if any(k in m.split("|")[-1].split(":")[-1].lower() for k in ("o_tooth", "cf_o_tooth", "cm_o_tooth", "tooth", "teeth")) and "o_tang" not in m.lower() and "o_face" not in m.lower()), None)
+    oral_mesh = next((m for m in mesh_trs if any(k in m.split("|")[-1].split(":")[-1].lower() for k in ("o_mouth", "mouth_inner", "oral")) and "o_tang" not in m.lower() and "o_face" not in m.lower()), None)
+    face_mesh = next((m for m in mesh_trs if any(k in m.split("|")[-1].split(":")[-1].lower() for k in ("cf_o_face", "cm_o_face", "o_face"))), None)
+    if not face_mesh:
+        for _, (bs_n, nmap) in part_id_to_bs.items():
+            if any("kuti_face" in rn.lower() for rn in nmap):
+                geoms = cmds.blendShape(bs_n, q=True, geometry=True) or []
+                if geoms:
+                    par = cmds.listRelatives(geoms[0], parent=True, fullPath=True)
+                    face_mesh = par[0] if par else geoms[0]
+                    break
+
+    result: Dict[str, Any] = {
+        "mode": "standalone_tooth" if tooth_mesh else ("merged_face" if face_mesh else "none"),
+        "upper_mesh": None, "upper_verts": [],
+        "lower_mesh": None, "lower_verts": [],
+        "oral_mesh": None, "oral_verts": [],
+        "oral_bone": bmap.get("cf_J_MouthCavity") or bmap.get("cm_J_MouthCavity"),
+        "builtin_tongue_shell_verts": [],
+    }
+
+    def _probe_deep_oral_in_face() -> List[int]:
+        if not face_mesh:
+            return []
+        f_pts, f_shells = _mesh_shells(face_mesh)
+        if len(f_shells) <= 1:
+            return []
+        pero_d = _read_bs_deltas(face_mesh, ("_pero_cl", "_name_op", "tongue"))
+        oral_cands: List[Tuple[List[int], float, float, float]] = []
+        for sh in f_shells[1:]:
+            if len(sh) < 6:
+                continue
+            xs = [f_pts[i][0] for i in sh]; ys = [f_pts[i][1] for i in sh]; zs = [f_pts[i][2] for i in sh]
+            cx, cy, cz = sum(xs) / len(sh), sum(ys) / len(sh), sum(zs) / len(sh)
+            if abs(cx - mc_x) > 0.72 * eye_sep or cy > eye_y - 0.35 * eye_sep or cy < mc_y - 0.78 * eye_sep or cz < mc_z - 1.25 * eye_sep:
+                continue
+            if (max(xs) - min(xs)) > 0.85 * eye_sep:
+                continue
+            if pero_d:
+                max_p = max((abs(pero_d[i][0]) + abs(pero_d[i][1]) + abs(pero_d[i][2]) for i in sh if i in pero_d), default=0.0)
+                if max_p > 0.55 * fs:
+                    continue
+            oral_cands.append((sh, max(zs) - min(zs), min(zs), max(ys) - min(ys)))
+        if not oral_cands:
+            return []
+        z_mins = sorted(c[2] for c in oral_cands)
+        z_med = z_mins[len(z_mins) // 2]
+        out_v: List[int] = []
+        for sh, z_sp, z_mn, y_sp in oral_cands:
+            if z_sp > 0.35 * eye_sep or (z_mn < z_med - 0.25 * eye_sep and y_sp > 0.20 * eye_sep):
+                out_v.extend(sh)
+        return out_v
+
+    if tooth_mesh:
+        pts, shells = _mesh_shells(tooth_mesh)
+        a_deltas = _read_bs_deltas(tooth_mesh, ("_a_l_op", "_o_l_op", "jawopen"))
+        if shells:
+            if len(shells) == 1:
+                ys = [pts[i][1] for i in shells[0]]
+                mid_y = 0.5 * (min(ys) + max(ys))
+                if a_deltas and any(a_deltas.get(i, (0, 0, 0))[1] <= -0.15 * fs for i in shells[0]):
+                    up = [i for i in shells[0] if a_deltas.get(i, (0, 0, 0))[1] > -0.15 * fs]
+                    lo = [i for i in shells[0] if a_deltas.get(i, (0, 0, 0))[1] <= -0.15 * fs]
+                else:
+                    up = [i for i in shells[0] if pts[i][1] >= mid_y]
+                    lo = [i for i in shells[0] if pts[i][1] < mid_y]
+            else:
+                sh_info = []
+                for sh in shells:
+                    cy = sum(pts[i][1] for i in sh) / len(sh)
+                    dy = sum(a_deltas.get(i, (0.0, 0.0, 0.0))[1] for i in sh) / len(sh)
+                    sh_info.append((sh, cy, dy))
+                use_bs = bool(a_deltas) and any(d <= -0.15 * fs for _, _, d in sh_info) and any(d > -0.15 * fs for _, _, d in sh_info)
+                mid_y = 0.5 * (min(c for _, c, _ in sh_info) + max(c for _, c, _ in sh_info))
+                up, lo = [], []
+                for sh, cy, dy in sh_info:
+                    (lo if (dy <= -0.15 * fs if use_bs else cy < mid_y) else up).extend(sh)
+            result["upper_mesh"], result["upper_verts"] = tooth_mesh, up
+            result["lower_mesh"], result["lower_verts"] = tooth_mesh, lo
+        if oral_mesh:
+            _, o_shells = _mesh_shells(oral_mesh)
+            result["oral_mesh"] = oral_mesh
+            result["oral_verts"] = [i for sh in o_shells for i in sh]
+        else:
+            ov = _probe_deep_oral_in_face()
+            if ov and face_mesh:
+                result["oral_mesh"], result["oral_verts"] = face_mesh, ov
+        return result
+
+    if face_mesh:
+        f_pts, f_shells = _mesh_shells(face_mesh)
+        if len(f_shells) > 1:
+            a_deltas = _read_bs_deltas(face_mesh, ("_a_l_op", "_o_l_op", "jawopen"))
+            pero_deltas = _read_bs_deltas(face_mesh, ("_pero_cl", "_name_op", "tongue"))
+            cands = []
+            for sh in f_shells[1:]:
+                if len(sh) < 6:
+                    continue
+                xs = [f_pts[i][0] for i in sh]; ys = [f_pts[i][1] for i in sh]; zs = [f_pts[i][2] for i in sh]
+                cx, cy, cz = sum(xs) / len(sh), sum(ys) / len(sh), sum(zs) / len(sh)
+                if abs(cx - mc_x) > 0.72 * eye_sep or (max(xs) - min(xs)) > 0.85 * eye_sep:
+                    continue
+                if cy > eye_y - 0.35 * eye_sep or cy < mc_y - 0.78 * eye_sep:
+                    continue
+                if cz < mc_z - 1.25 * eye_sep:
+                    continue
+                if pero_deltas:
+                    max_p = max((abs(pero_deltas[i][0]) + abs(pero_deltas[i][1]) + abs(pero_deltas[i][2]) for i in sh if i in pero_deltas), default=0.0)
+                    if max_p > 0.55 * fs:
+                        result["builtin_tongue_shell_verts"].extend(sh)
+                        continue
+                avg_dy = sum(a_deltas.get(i, (0.0, 0.0, 0.0))[1] for i in sh) / len(sh)
+                cands.append((sh, cy, avg_dy, max(zs) - min(zs), min(zs), max(ys) - min(ys)))
+            if cands:
+                z_mins = sorted(c[4] for c in cands)
+                z_med = z_mins[len(z_mins) // 2]
+                oral_v: List[int] = []
+                teeth_cands = []
+                for item in cands:
+                    sh, cy, avg_dy, z_sp, z_mn, y_sp = item
+                    if z_sp > 0.35 * eye_sep or (z_mn < z_med - 0.25 * eye_sep and y_sp > 0.20 * eye_sep):
+                        oral_v.extend(sh)
+                    else:
+                        teeth_cands.append(item)
+                if oral_v:
+                    result["oral_mesh"], result["oral_verts"] = face_mesh, oral_v
+                if teeth_cands:
+                    use_bs = bool(a_deltas) and any(c[2] <= -0.18 * fs for c in teeth_cands) and any(c[2] > -0.18 * fs for c in teeth_cands)
+                    mid_y = 0.5 * (min(c[1] for c in teeth_cands) + max(c[1] for c in teeth_cands))
+                    up, lo = [], []
+                    for sh, cy, avg_dy, _, _, _ in teeth_cands:
+                        (lo if (avg_dy <= -0.18 * fs if use_bs else cy < mid_y) else up).extend(sh)
+                    result["upper_mesh"], result["upper_verts"] = face_mesh, up
+                    result["lower_mesh"], result["lower_verts"] = face_mesh, lo
+    return result
+
+
 def _create_viewport_slider(
     slider_name: str,
     label: str,
@@ -88,7 +548,7 @@ def _create_viewport_slider(
     cmds.setAttr(f"{rail}.overrideDisplayType", 1)
 
     handle = cmds.circle(name=slider_name, normal=(0, 0, 1), radius=0.45, ch=False)[0]
-    _set_color(handle, color_idx, line_width=2.0, on_top=True)
+    _set_color(handle, color_idx, line_width=2.0, on_top=False)
     handle = cmds.ls(cmds.parent(handle, base_grp)[0], long=True)[0]
     cmds.setAttr(f"{handle}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{handle}.rotate", 0.0, 0.0, 0.0)
@@ -466,7 +926,13 @@ def _measure_face_anchors(
     if brow_y < eye_y + 0.25 * eye_sep:
         brow_y = eye_y + 0.44 * eye_sep
 
-    mouth_p = _find_bpos("cf_J_Tang_01", "cm_J_Tang_01", "cf_J_MouthMove", "cm_J_MouthMove")
+    primary_tang = _resolve_primary_tang_chain(bone_name_to_node, None, head_joint=head_joint)
+    mouth_p = None
+    if primary_tang:
+        tp = cmds.xform(primary_tang[0], q=True, ws=True, translation=True)
+        mouth_p = (float(tp[0]), float(tp[1]), float(tp[2]))
+    if not mouth_p:
+        mouth_p = _find_bpos("cf_J_MouthCavity", "cm_J_MouthCavity", "cf_J_MouthBase_rx", "cm_J_MouthBase_rx", "cf_J_MouthMove", "cm_J_MouthMove")
     if not mouth_p:
         tc = _mesh_bb_center("o_tooth", "tooth", "o_tang")
         mouth_p = (tc[0], tc[1], tc[2]) if tc else (eye_mid_x, eye_y - 0.86 * eye_sep, front_z)
@@ -497,6 +963,250 @@ def _measure_face_anchors(
     }
 
 
+def _build_oral_teeth_and_tongue_controls(
+    prefix: str,
+    root_group: str,
+    on_face_grp: str,
+    head_joint: Optional[str],
+    face_ctrl: str,
+    c_mouth: str,
+    c_tang: str,
+    tz_pos: str,
+    anchors: Dict[str, Tuple[float, float, float]],
+    part_id_to_bs: Dict[str, Tuple[str, Dict[str, str]]],
+    bone_name_to_node: Optional[Dict[str, str]],
+    geo_group: Optional[str],
+    fx_meshes: Optional[Dict[str, str]],
+    wrap_fn: Any,
+    bone_offset_fn: Any,
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Build universal ShangYa/XiaYa/Kouqiang post-BS clusters + dual-mode tongue chain/bend controls."""
+    fs = anchors["f_scale"][0]
+    mx, my, mz = anchors["mouth"]
+    bmap = bone_name_to_node or {}
+    tang_mesh = _find_tang_mesh(fx_meshes, geo_group)
+    tang_chain = _resolve_primary_tang_chain(bmap, root_group, head_joint=head_joint, tang_mesh=tang_mesh)
+    oral_info = _classify_oral_and_teeth_verts(geo_group, bmap, part_id_to_bs, anchors, tang_chain)
+
+    def_root = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_OralDeformers_GRP"), parent=root_group)
+    def_root = f"{root_group}|{def_root.split('|')[-1]}"
+    cmds.setAttr(f"{def_root}.inheritsTransform", 0)
+    cmds.setAttr(f"{def_root}.visibility", 0)
+
+    extra_ctrls: Dict[str, str] = {}
+    summary: Dict[str, Any] = {
+        "mode": oral_info["mode"],
+        "upper_verts": len(oral_info["upper_verts"]),
+        "lower_verts": len(oral_info["lower_verts"]),
+        "oral_verts": len(oral_info["oral_verts"]),
+        "tang_mesh": tang_mesh,
+        "tang_chain": tang_chain,
+        "tang_mode": "none",
+    }
+
+    def _mk_dental_arch(name: str, sign_y: float) -> str:
+        pts = [(-0.92 * fs, -0.18 * fs * sign_y, 0.0), (-0.42 * fs, 0.22 * fs * sign_y, 0.0), (0.42 * fs, 0.22 * fs * sign_y, 0.0), (0.92 * fs, -0.18 * fs * sign_y, 0.0)]
+        return cmds.curve(degree=2, point=pts, name=sanitize_maya_name(name))
+
+    # Upper Teeth Controller (`ShangYa_CTRL`)
+    _, c_up = wrap_fn(_mk_dental_arch(f"{prefix}_ShangYa_CTRL", 1.0), (mx, my + 0.92 * fs, mz + 0.40 * fs), 16)
+    cmds.setAttr(f"{c_up}.v", lock=True, keyable=False, channelBox=False)
+    extra_ctrls["ShangYa"] = c_up
+    if oral_info["upper_mesh"] and oral_info["upper_verts"]:
+        cl_u, _, _ = _create_post_bs_cluster(prefix, "ShangYa", oral_info["upper_mesh"], oral_info["upper_verts"], def_root, c_up)
+        summary["upper_cluster"] = cl_u
+
+    # Lower Teeth Controller (`XiaYa_CTRL`)
+    _, c_lo = wrap_fn(_mk_dental_arch(f"{prefix}_XiaYa_CTRL", -1.0), (mx, my - 0.75 * fs, mz + 0.40 * fs), 16)
+    cmds.setAttr(f"{c_lo}.v", lock=True, keyable=False, channelBox=False)
+    extra_ctrls["XiaYa"] = c_lo
+    if oral_info["lower_mesh"] and oral_info["lower_verts"]:
+        cl_l, _, _ = _create_post_bs_cluster(prefix, "XiaYa", oral_info["lower_mesh"], oral_info["lower_verts"], def_root, c_lo)
+        summary["lower_cluster"] = cl_l
+
+    # Oral Cavity Inner Wall Controller (`Kouqiang_CTRL`)
+    kq_pts = [(0.68 * fs, 0.0, 0.0), (0.0, 0.44 * fs, 0.0), (-0.68 * fs, 0.0, 0.0), (0.0, -0.44 * fs, 0.0), (0.68 * fs, 0.0, 0.0)]
+    kq_crv = cmds.curve(degree=1, point=kq_pts, name=sanitize_maya_name(f"{prefix}_Kouqiang_CTRL"))
+    _, c_kq = wrap_fn(kq_crv, (mx + 2.25 * fs, my - 1.12 * fs, mz + 0.50 * fs), 21)
+    cmds.setAttr(f"{c_kq}.v", lock=True, keyable=False, channelBox=False)
+    extra_ctrls["Kouqiang"] = c_kq
+    if oral_info["oral_mesh"] and oral_info["oral_verts"]:
+        cl_o, _, _ = _create_post_bs_cluster(prefix, "Kouqiang", oral_info["oral_mesh"], oral_info["oral_verts"], def_root, c_kq)
+        summary["oral_cluster"] = cl_o
+    elif oral_info.get("oral_bone") and cmds.objExists(oral_info["oral_bone"]):
+        bone_offset_fn(oral_info["oral_bone"], c_kq, 1.0, 1.0, 1.0, "kouqiangBone")
+        summary["oral_bone_fallback"] = oral_info["oral_bone"]
+
+    # Upgrade `Shetou_CTRL`: unlock local rotation + build FK chain sub-controllers `Shetou_01..03_CTRL`.
+    for ra in ("rx", "ry", "rz"):
+        cmds.setAttr(f"{c_tang}.{ra}", lock=False, keyable=True, channelBox=True)
+    cmds.transformLimits(c_tang, rx=(-45.0, 45.0), erx=(True, True), ry=(-45.0, 45.0), ery=(True, True), rz=(-45.0, 45.0), erz=(True, True))
+    if not cmds.attributeQuery("ShowFKChain", node=c_tang, exists=True):
+        cmds.addAttr(c_tang, longName="ShowFKChain", niceName="显示舌链控制器", attributeType="bool", defaultValue=True, keyable=True)
+
+    fk_ctrls: List[str] = []
+    fk_par = c_tang
+    for fi in (1, 2, 3):
+        fk_crv = cmds.circle(name=sanitize_maya_name(f"{prefix}_Shetou_0{fi}_CTRL"), normal=(0, 0, 1), radius=(0.30 - 0.04 * fi) * fs, ch=False)[0]
+        _set_color(fk_crv, 9, line_width=1.6, on_top=False)
+        fk_off = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_Shetou_0{fi}_OFF"), parent=fk_par)
+        cmds.setAttr(f"{fk_off}.translate", 0.0, 0.0, 0.65 * fs)
+        cmds.setAttr(f"{fk_off}.rotate", 0.0, 0.0, 0.0)
+        fc = cmds.ls(cmds.parent(fk_crv, fk_off)[0], long=True)[0]
+        cmds.setAttr(f"{fc}.translate", 0.0, 0.0, 0.0); cmds.setAttr(f"{fc}.rotate", 0.0, 0.0, 0.0)
+        for la in ("tx", "ty", "tz", "sx", "sy", "sz", "v"):
+            cmds.setAttr(f"{fc}.{la}", lock=True, keyable=False, channelBox=False)
+        cmds.transformLimits(fc, rx=(-45.0, 45.0), erx=(True, True), ry=(-45.0, 45.0), ery=(True, True), rz=(-45.0, 45.0), erz=(True, True))
+        if fi == 1:
+            if face_ctrl and cmds.objExists(f"{face_ctrl}.TongueVisible"):
+                md_vis = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_stFkVisMD"))
+                cmds.connectAttr(f"{face_ctrl}.TongueVisible", f"{md_vis}.input1X", force=True)
+                cmds.connectAttr(f"{c_tang}.ShowFKChain", f"{md_vis}.input2X", force=True)
+                cmds.connectAttr(f"{md_vis}.outputX", f"{fk_off}.visibility", force=True)
+            else:
+                cmds.connectAttr(f"{c_tang}.ShowFKChain", f"{fk_off}.visibility", force=True)
+        fk_ctrls.append(fc)
+        extra_ctrls[f"Shetou_0{fi}"] = fc
+        fk_par = fc
+
+    # Shared tongue extension clamp (`Zuiba.TuShe + Shetou.ShenChu + Shetou.tz+`)
+    pma_ext = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangExtSum"))
+    cmds.connectAttr(f"{c_mouth}.TuShe", f"{pma_ext}.input1D[0]", force=True)
+    cmds.connectAttr(f"{c_tang}.ShenChu", f"{pma_ext}.input1D[1]", force=True)
+    cmds.connectAttr(tz_pos, f"{pma_ext}.input1D[2]", force=True)
+    clp_ext = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_tangExtClp"))
+    cmds.setAttr(f"{clp_ext}.minR", 0.0); cmds.setAttr(f"{clp_ext}.maxR", 1.2)
+    cmds.connectAttr(f"{pma_ext}.output1D", f"{clp_ext}.inputR", force=True)
+
+    # 1. Always drive primary non-`p_tang2` lowercase/uppercase tongue bone chain if present.
+    if tang_chain:
+        tang_root = tang_chain[0]
+        try:
+            d_loc = _world_delta_to_parent_local((0.0, -0.35 * fs, 1.25 * fs), tang_root)
+            d_x = _world_delta_to_parent_local((0.45, 0.0, 0.0), tang_root)
+            d_y = _world_delta_to_parent_local((0.0, 0.45, 0.0), tang_root)
+            rest_t = cmds.getAttr(f"{tang_root}.translate")[0]
+            pma_t = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangRoot_pma"))
+            cmds.setAttr(f"{pma_t}.input3D[0]", rest_t[0], rest_t[1], rest_t[2], type="double3")
+            for idx_s, (drv_p, vec, tag_s) in enumerate((
+                (f"{clp_ext}.outputR", d_loc, "ext"),
+                (f"{c_tang}.translateX", d_x, "tx"),
+                (f"{c_tang}.translateY", d_y, "ty"),
+            ), start=1):
+                md_t = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tang_{tag_s}_md"))
+                for ax, val in zip(("X", "Y", "Z"), vec):
+                    cmds.connectAttr(drv_p, f"{md_t}.input1{ax}", force=True)
+                    cmds.setAttr(f"{md_t}.input2{ax}", val)
+                cmds.connectAttr(f"{md_t}.output", f"{pma_t}.input3D[{idx_s}]", force=True)
+            cmds.connectAttr(f"{pma_t}.output3D", f"{tang_root}.translate", force=True)
+
+            rest_r0 = cmds.getAttr(f"{tang_root}.rotate")[0]
+            pma_r0 = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangR1_pma"))
+            cmds.setAttr(f"{pma_r0}.input3D[0]", rest_r0[0], rest_r0[1], rest_r0[2], type="double3")
+            cmds.connectAttr(f"{c_tang}.rotate", f"{pma_r0}.input3D[1]", force=True)
+            cmds.connectAttr(f"{pma_r0}.output3D", f"{tang_root}.rotate", force=True)
+        except Exception:
+            pass
+
+        for ci, jt in enumerate(tang_chain[1:], start=2):
+            try:
+                rest_r = cmds.getAttr(f"{jt}.rotate")[0]
+                pma_r = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangR{ci}_pma"))
+                cmds.setAttr(f"{pma_r}.input3D[0]", rest_r[0], rest_r[1], rest_r[2], type="double3")
+                md_r = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tangR{ci}_md"))
+                cmds.connectAttr(f"{c_tang}.WanQu_ShangXia", f"{md_r}.input1X", force=True)
+                cmds.connectAttr(f"{c_tang}.BaiDong_ZuoYou", f"{md_r}.input1Y", force=True)
+                cmds.setAttr(f"{md_r}.input2X", 0.55); cmds.setAttr(f"{md_r}.input2Y", 0.55); cmds.setAttr(f"{md_r}.input2Z", 0.0)
+                cmds.connectAttr(f"{md_r}.output", f"{pma_r}.input3D[1]", force=True)
+                fk_idx = min(len(fk_ctrls) - 1, max(0, ci - 2))
+                cmds.connectAttr(f"{fk_ctrls[fk_idx]}.rotate", f"{pma_r}.input3D[2]", force=True)
+                cmds.connectAttr(f"{pma_r}.output3D", f"{jt}.rotate", force=True)
+            except Exception:
+                pass
+
+    # 2. Detect multi-bone vs single-bone `o_tang` skinCluster.
+    if tang_mesh and cmds.objExists(tang_mesh):
+        _, t_skin, _ = _find_mesh_skin_and_bs(tang_mesh)
+        t_infs = set()
+        if t_skin:
+            for inf in cmds.skinCluster(t_skin, q=True, influence=True) or []:
+                for fp in cmds.ls(inf, long=True) or []:
+                    t_infs.add(fp)
+        tang_inf_count = sum(1 for j in tang_chain if j in t_infs)
+        if tang_inf_count >= 2:
+            summary["tang_mode"] = "multi_bone"
+        else:
+            summary["tang_mode"] = "single_bone"
+            try:
+                t_shp, _, _ = _find_mesh_skin_and_bs(tang_mesh)
+                bb = cmds.exactWorldBoundingBox(t_shp or tang_mesh)
+                t_cx = 0.5 * (bb[0] + bb[3])
+                t_cy = 0.5 * (bb[1] + bb[4])
+                z_back, z_front = float(bb[2]), float(bb[5])
+                L_z = max(0.8, z_front - z_back)
+                # Build post-BS, pre-skin bendUD + bendLR deformers running along world +Z.
+                cmds.select(clear=True)
+                b_ud, bh_ud = cmds.nonLinear(tang_mesh, type="bend", name=sanitize_maya_name(f"{prefix}_tangBendUD"))
+                bh_ud = cmds.ls(cmds.parent(bh_ud, def_root)[0], long=True)[0]
+                cmds.xform(bh_ud, ws=True, t=(t_cx, t_cy, z_back), ro=(90.0, 0.0, 90.0))
+                cmds.setAttr(f"{b_ud}.lowBound", 0.0); cmds.setAttr(f"{b_ud}.highBound", L_z)
+                pma_ud = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangBendUD_sum"))
+                cmds.connectAttr(f"{c_tang}.WanQu_ShangXia", f"{pma_ud}.input1D[0]", force=True)
+                cmds.connectAttr(f"{fk_ctrls[1]}.rotateX", f"{pma_ud}.input1D[1]", force=True)
+                cmds.connectAttr(f"{fk_ctrls[2]}.rotateX", f"{pma_ud}.input1D[2]", force=True)
+                md_ud = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tangBendUD_md"))
+                cmds.connectAttr(f"{pma_ud}.output1D", f"{md_ud}.input1X", force=True)
+                cmds.setAttr(f"{md_ud}.input2X", 1.2)
+                cmds.connectAttr(f"{md_ud}.outputX", f"{b_ud}.curvature", force=True)
+
+                cmds.select(clear=True)
+                b_lr, bh_lr = cmds.nonLinear(tang_mesh, type="bend", name=sanitize_maya_name(f"{prefix}_tangBendLR"))
+                bh_lr = cmds.ls(cmds.parent(bh_lr, def_root)[0], long=True)[0]
+                cmds.xform(bh_lr, ws=True, t=(t_cx, t_cy, z_back), ro=(90.0, 0.0, 0.0))
+                cmds.setAttr(f"{b_lr}.lowBound", 0.0); cmds.setAttr(f"{b_lr}.highBound", L_z)
+                pma_lr = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangBendLR_sum"))
+                cmds.connectAttr(f"{c_tang}.BaiDong_ZuoYou", f"{pma_lr}.input1D[0]", force=True)
+                cmds.connectAttr(f"{fk_ctrls[1]}.rotateY", f"{pma_lr}.input1D[1]", force=True)
+                cmds.connectAttr(f"{fk_ctrls[2]}.rotateY", f"{pma_lr}.input1D[2]", force=True)
+                md_lr = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tangBendLR_md"))
+                cmds.connectAttr(f"{pma_lr}.output1D", f"{md_lr}.input1X", force=True)
+                cmds.setAttr(f"{md_lr}.input2X", 1.2)
+                cmds.connectAttr(f"{md_lr}.outputX", f"{b_lr}.curvature", force=True)
+                cmds.select(clear=True)
+
+                # Local translate/rotate relative cluster on all `o_tang` vertices.
+                num_v = cmds.polyEvaluate(t_shp or tang_mesh, vertex=True) or 0
+                cl_t, t_off, t_drv = _create_post_bs_cluster(prefix, "tangLocal", tang_mesh, list(range(int(num_v))), def_root, None)
+                if t_off and t_drv:
+                    cmds.xform(t_off, ws=True, t=(t_cx, t_cy, z_back))
+                    pma_tt = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangLocT_pma"))
+                    cmds.connectAttr(f"{c_tang}.translate", f"{pma_tt}.input3D[0]", force=True)
+                    md_ex = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tangLocExt_md"))
+                    for ax, val in (("X", 0.0), ("Y", -0.35 * fs), ("Z", 1.25 * fs)):
+                        cmds.connectAttr(f"{clp_ext}.outputR", f"{md_ex}.input1{ax}", force=True)
+                        cmds.setAttr(f"{md_ex}.input2{ax}", val)
+                    cmds.connectAttr(f"{md_ex}.output", f"{pma_tt}.input3D[1]", force=True)
+                    cmds.connectAttr(f"{pma_tt}.output3D", f"{t_drv}.translate", force=True)
+
+                    pma_tr = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangLocR_pma"))
+                    cmds.connectAttr(f"{c_tang}.rotate", f"{pma_tr}.input3D[0]", force=True)
+                    cmds.connectAttr(f"{fk_ctrls[0]}.rotate", f"{pma_tr}.input3D[1]", force=True)
+                    cmds.connectAttr(f"{pma_tr}.output3D", f"{t_drv}.rotate", force=True)
+
+                # Enforce strict stack order: orig -> blendShape -> bendUD -> bendLR -> tangLocal_CL -> skinCluster
+                _place_deformer_post_bs_pre_skin(tang_mesh, b_ud)
+                _place_deformer_post_bs_pre_skin(tang_mesh, b_lr)
+                if cl_t:
+                    _place_deformer_post_bs_pre_skin(tang_mesh, cl_t)
+                summary["tang_bend_ud"] = b_ud
+                summary["tang_bend_lr"] = b_lr
+                summary["tang_local_cluster"] = cl_t
+            except Exception as exc:
+                summary["tang_single_bone_error"] = str(exc)
+
+    return extra_ctrls, summary
+
+
 def _build_on_face_facial_controls(
     prefix: str,
     root_group: str,
@@ -513,6 +1223,7 @@ def _build_on_face_facial_controls(
     split_ctx: dict,
     fx_meshes: Optional[Dict[str, str]] = None,
     brow_down_plugs: Optional[Dict[str, List[str]]] = None,
+    out_oral_summary: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     on_face_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_Lianbu_Kongzhiqi_GRP"), parent=root_group)
     on_face_grp = f"{root_group}|{on_face_grp.split('|')[-1]}"
@@ -556,7 +1267,7 @@ def _build_on_face_facial_controls(
                 brow_down_plugs.setdefault(s_key, []).append(src_plug)
 
     def _wrap_face_ctrl(crv: str, wpos: Tuple[float, float, float], color_idx: int) -> Tuple[str, str]:
-        _set_color(crv, color_idx, line_width=1.9, on_top=True)
+        _set_color(crv, color_idx, line_width=1.9, on_top=False)
         short = crv.split("|")[-1]
         off = cmds.group(empty=True, name=f"{short}_OFF", parent=on_face_grp)
         off = f"{on_face_grp}|{off.split('|')[-1]}"
@@ -783,60 +1494,29 @@ def _build_on_face_facial_controls(
     tz_pos, _ = _split_axis_pos_neg(c_tang, "translateZ", span_t * 1.3, 0.5, f"{prefix}_stZ")
     _wire_spec("Mouth_Tongue", f"{c_tang}.ShenChu", "mouth", side="B")
     _wire_spec("Mouth_Tongue", tz_pos, "mouth", side="B")
-
-    tang_root = _find_fb("cf_J_Tang_01", "cm_J_Tang_01")
-    if tang_root:
-        try:
-            pma_ext = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangExtSum"))
-            cmds.connectAttr(f"{c_mouth}.TuShe", f"{pma_ext}.input1D[0]", force=True)
-            cmds.connectAttr(f"{c_tang}.ShenChu", f"{pma_ext}.input1D[1]", force=True)
-            cmds.connectAttr(tz_pos, f"{pma_ext}.input1D[2]", force=True)
-            clp_ext = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_tangExtClp"))
-            cmds.setAttr(f"{clp_ext}.minR", 0.0)
-            cmds.setAttr(f"{clp_ext}.maxR", 1.2)
-            cmds.connectAttr(f"{pma_ext}.output1D", f"{clp_ext}.inputR", force=True)
-
-            d_loc = _world_delta_to_parent_local((0.0, -0.35 * fs, 1.25 * fs), tang_root)
-            d_x = _world_delta_to_parent_local((0.45, 0.0, 0.0), tang_root)
-            d_y = _world_delta_to_parent_local((0.0, 0.45, 0.0), tang_root)
-            rest_t = cmds.getAttr(f"{tang_root}.translate")[0]
-
-            pma_t = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangRoot_pma"))
-            cmds.setAttr(f"{pma_t}.input3D[0]", rest_t[0], rest_t[1], rest_t[2], type="double3")
-
-            for idx_s, (drv_p, vec, tag_s) in enumerate((
-                (f"{clp_ext}.outputR", d_loc, "ext"),
-                (f"{c_tang}.translateX", d_x, "tx"),
-                (f"{c_tang}.translateY", d_y, "ty"),
-            ), start=1):
-                md_t = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tang_{tag_s}_md"))
-                for ax, val in zip(("X", "Y", "Z"), vec):
-                    cmds.connectAttr(drv_p, f"{md_t}.input1{ax}", force=True)
-                    cmds.setAttr(f"{md_t}.input2{ax}", val)
-                cmds.connectAttr(f"{md_t}.output", f"{pma_t}.input3D[{idx_s}]", force=True)
-            cmds.connectAttr(f"{pma_t}.output3D", f"{tang_root}.translate", force=True)
-        except Exception:
-            pass
-
-    for seg_i in (2, 3, 4):
-        jt = _find_fb(f"cf_J_Tang_0{seg_i}", f"cm_J_Tang_0{seg_i}")
-        if not jt:
-            continue
-        try:
-            rest_r = cmds.getAttr(f"{jt}.rotate")[0]
-            pma_r = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangR{seg_i}_pma"))
-            cmds.setAttr(f"{pma_r}.input3D[0]", rest_r[0], rest_r[1], rest_r[2], type="double3")
-            md_r = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_tangR{seg_i}_md"))
-            cmds.connectAttr(f"{c_tang}.WanQu_ShangXia", f"{md_r}.input1X", force=True)
-            cmds.connectAttr(f"{c_tang}.BaiDong_ZuoYou", f"{md_r}.input1Y", force=True)
-            cmds.setAttr(f"{md_r}.input2X", 0.55)
-            cmds.setAttr(f"{md_r}.input2Y", 0.55)
-            cmds.setAttr(f"{md_r}.input2Z", 0.0)
-            cmds.connectAttr(f"{md_r}.output", f"{pma_r}.input3D[1]", force=True)
-            cmds.connectAttr(f"{pma_r}.output3D", f"{jt}.rotate", force=True)
-        except Exception:
-            pass
     created["Shetou"] = c_tang
+
+    # 9.5 Universal Upper/Lower Teeth, Oral Cavity & Dual-Mode Tongue Chain/Bend Controllers
+    oral_ctrls, oral_summary = _build_oral_teeth_and_tongue_controls(
+        prefix=prefix,
+        root_group=root_group,
+        on_face_grp=on_face_grp,
+        head_joint=head_joint,
+        face_ctrl=face_ctrl,
+        c_mouth=c_mouth,
+        c_tang=c_tang,
+        tz_pos=tz_pos,
+        anchors=anchors,
+        part_id_to_bs=part_id_to_bs,
+        bone_name_to_node=bone_name_to_node,
+        geo_group=geo_group,
+        fx_meshes=fx_meshes,
+        wrap_fn=_wrap_face_ctrl,
+        bone_offset_fn=_add_bone_world_offset,
+    )
+    created.update(oral_ctrls)
+    if out_oral_summary is not None:
+        out_oral_summary.update(oral_summary)
 
     # 10. Left & Right Cheek / Facial FX Controllers
     for side, col, anchor_key in (("L", 20, "cheek_l"), ("R", 20, "cheek_r")):
@@ -948,16 +1628,20 @@ def build_facial_controller(
         cmds.connectAttr(f"{rev_fh}.outputX", f"{pc}.{w_attrs[1]}", force=True)
 
     fx_meshes = fx_meshes or {}
+    tang_mesh_resolved = _find_tang_mesh(fx_meshes, geo_group)
     for attr_name, nice_n, key in (
         ("Tears_S", "小泪", "namida_s"),
         ("Tears_M", "中泪", "namida_m"),
         ("Tears_L", "大泪", "namida_l"),
-        ("TongueVisible", "显示舌头", "tang"),
+        ("TongueVisible", "3D独立舌头(互斥)", "tang"),
     ):
         cmds.addAttr(ctrl, longName=attr_name, niceName=nice_n, attributeType="bool", defaultValue=False, keyable=True)
-        mnode = fx_meshes.get(key)
+        mnode = tang_mesh_resolved if key == "tang" else fx_meshes.get(key)
         if mnode and cmds.objExists(mnode):
             cmds.connectAttr(f"{ctrl}.{attr_name}", f"{mnode}.visibility", force=True)
+
+    rev_tang_mut = cmds.createNode("reverse", name=sanitize_maya_name(f"{prefix}_tangMutexRev"))
+    cmds.connectAttr(f"{ctrl}.TongueVisible", f"{rev_tang_mut}.inputX", force=True)
 
     def _create_2d_joystick(jname: str, lbl: str, pos_xy: Tuple[float, float], size: float, parent_ctrl: str, col_idx: int):
         res = create_ctrlbox_2d_slider(jname, lbl, pos_xy, size, parent_ctrl, col_idx, mode="quad")
@@ -1112,26 +1796,8 @@ def build_facial_controller(
         if sid == "Mouth_Tongue":
             mouth_tongue_out_plug = out_plug
 
-    tang_mesh = fx_meshes.get("tang")
-    if tang_mesh and cmds.objExists(tang_mesh) and mouth_tongue_out_plug:
-        tang_cnd = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_tangAutoCnd"))
-        cmds.setAttr(f"{tang_cnd}.operation", 2)
-        cmds.setAttr(f"{tang_cnd}.secondTerm", 0.05)
-        cmds.setAttr(f"{tang_cnd}.colorIfTrueR", 1.0)
-        cmds.setAttr(f"{tang_cnd}.colorIfFalseR", 0.0)
-        cmds.connectAttr(mouth_tongue_out_plug, f"{tang_cnd}.firstTerm", force=True)
-
-        tang_or = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_tangVisOR"))
-        cmds.connectAttr(f"{ctrl}.TongueVisible", f"{tang_or}.input1D[0]", force=True)
-        cmds.connectAttr(f"{tang_cnd}.outColorR", f"{tang_or}.input1D[1]", force=True)
-
-        tang_clp = cmds.createNode("clamp", name=sanitize_maya_name(f"{prefix}_tangVisClp"))
-        cmds.setAttr(f"{tang_clp}.minR", 0.0)
-        cmds.setAttr(f"{tang_clp}.maxR", 1.0)
-        cmds.connectAttr(f"{tang_or}.output1D", f"{tang_clp}.inputR", force=True)
-        cmds.connectAttr(f"{tang_clp}.outputR", f"{tang_mesh}.visibility", force=True)
-
-    # --- 1.5 Build 15 Direct ON-FACE Pinyin Expression Controllers ---
+    # --- 1.5 Build Direct ON-FACE Pinyin Expression + Oral/Teeth/Tongue Controllers ---
+    oral_rig_summary: Dict[str, Any] = {}
     on_face_grp, on_face_ctrls = _build_on_face_facial_controls(
         prefix=prefix,
         root_group=root_group,
@@ -1148,6 +1814,7 @@ def build_facial_controller(
         split_ctx=split_ctx,
         fx_meshes=fx_meshes,
         brow_down_plugs=brow_down_plugs,
+        out_oral_summary=oral_rig_summary,
     )
 
     def_fade_plugs: Dict[str, str] = {}
@@ -1316,7 +1983,8 @@ def build_facial_controller(
         if not cmds.objExists(dst_plug):
             continue
         unique_srcs = list(dict.fromkeys(src_plugs))
-        if len(unique_srcs) == 1:
+        is_bt_tongue = _is_builtin_face_tongue_plug(dst_plug)
+        if len(unique_srcs) == 1 and not is_bt_tongue:
             try:
                 cmds.connectAttr(unique_srcs[0], dst_plug, force=True)
             except Exception:
@@ -1331,8 +1999,14 @@ def build_facial_controller(
             cmds.setAttr(f"{clp}.maxR", 1.0)
             cmds.connectAttr(f"{pma}.output1D", f"{clp}.inputR", force=True)
             target_pmas[dst_plug] = pma
+            out_plug = f"{clp}.outputR"
+            if is_bt_tongue:
+                md_mut = cmds.createNode("multiplyDivide", name=f"{safe}_mutMD")
+                cmds.connectAttr(out_plug, f"{md_mut}.input1X", force=True)
+                cmds.connectAttr(f"{rev_tang_mut}.outputX", f"{md_mut}.input2X", force=True)
+                out_plug = f"{md_mut}.outputX"
             try:
-                cmds.connectAttr(f"{clp}.outputR", dst_plug, force=True)
+                cmds.connectAttr(out_plug, dst_plug, force=True)
             except Exception:
                 pass
 
@@ -1369,6 +2043,10 @@ def build_facial_controller(
         out_on_face["fallback_ctrl"] = fallback_ctrl
         out_on_face["bs_ledger"] = ledger
         out_on_face["fallback_ledger"] = ledger.get("fallback_ledger", [])
+        out_on_face["oral_rig"] = oral_rig_summary
+
+    _disable_on_top(board_off)
+    _disable_on_top(on_face_grp)
 
     if face_ctrl_layer and cmds.objExists(face_ctrl_layer):
         try:
