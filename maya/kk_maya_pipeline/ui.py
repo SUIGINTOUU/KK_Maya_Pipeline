@@ -10,6 +10,7 @@ Tabs:
 
 import json
 import os
+import time
 import traceback
 from typing import Dict, List, Optional
 
@@ -1035,7 +1036,17 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     # =========================================================================
     def _append_log(self, msg: str):
         self.txt_log.appendPlainText(msg)
-        QtWidgets.QApplication.processEvents()
+        if getattr(self, "_in_append_log", False):
+            return
+        now = time.monotonic()
+        if (now - float(getattr(self, "_last_log_flush_t", 0.0))) < 0.15:
+            return
+        self._in_append_log = True
+        try:
+            self._last_log_flush_t = now
+            self.txt_log.repaint()
+        finally:
+            self._in_append_log = False
 
     def _on_optimize_viewport(self):
         setup_anime_viewport()

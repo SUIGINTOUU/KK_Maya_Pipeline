@@ -1694,6 +1694,13 @@ def apply_pose_entry(
     bind_mat16_cache: Dict[str, List[float]] = {}
     prev_euler_cache: Dict[str, Tuple[float, float, float]] = {}
 
+    _prev_em_mode: Optional[str] = None
+    try:
+        _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
+        if _prev_em_mode != "off":
+            cmds.evaluationManager(mode="off")
+    except Exception:
+        _prev_em_mode = None
     cmds.undoInfo(openChunk=True, chunkName="KK_ApplyPose")
     try:
         if reset_before_apply:
@@ -1745,6 +1752,11 @@ def apply_pose_entry(
         if anim_layer:
             _restore_anim_layer_selection(prev_layers, anim_layer)
         cmds.undoInfo(closeChunk=True)
+        if _prev_em_mode and _prev_em_mode != "off":
+            try:
+                cmds.evaluationManager(mode=_prev_em_mode)
+            except Exception:
+                pass
     if stats_out is not None:
         stats_out["applied"] = applied
         stats_out["keyed"] = keyed
@@ -1956,6 +1968,13 @@ def reset_character_to_tpose(
         return 0
     eff_scope = "full" if scope in ("auto", "", None) else scope
     rig = detect_character_rig(prefix)
+    _prev_em_mode: Optional[str] = None
+    try:
+        _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
+        if _prev_em_mode != "off":
+            cmds.evaluationManager(mode="off")
+    except Exception:
+        _prev_em_mode = None
     cmds.undoInfo(openChunk=True, chunkName="KK_ResetTPose")
     try:
         cnt, muted_layers, cleared_layers = _reset_character_to_tpose_unlocked(
@@ -1963,6 +1982,11 @@ def reset_character_to_tpose(
         )
     finally:
         cmds.undoInfo(closeChunk=True)
+        if _prev_em_mode and _prev_em_mode != "off":
+            try:
+                cmds.evaluationManager(mode=_prev_em_mode)
+            except Exception:
+                pass
 
     if stats_out is not None:
         stats_out["reset_count"] = cnt
@@ -2375,7 +2399,23 @@ def apply_animation_clip(
     t0 = float(start_frame) if start_frame is not None else (tl_start if tl_start is not None else orig_time)
     if align_integer_frames:
         t0 = float(round(t0))
-    src_fps = float((data or {}).get("fps", 30.0)) or 30.0
+    declared_fps = float((data or {}).get("fps", 30.0)) or 30.0
+    src_fps = declared_fps
+    seg_sec = 0.0
+    anime_meta = (data or {}).get("animeMeta")
+    if isinstance(anime_meta, dict) and len(frames) >= 2:
+        try:
+            clip_len = float(anime_meta.get("clipLengthSec") or 0.0)
+            s_norm = float(anime_meta["startNorm"]) if anime_meta.get("startNorm") is not None else 0.0
+            e_norm = float(anime_meta["endNorm"]) if anime_meta.get("endNorm") is not None else 1.0
+            if clip_len > 0.0:
+                seg_sec = clip_len * max(0.05, e_norm - s_norm)
+                if seg_sec > 1e-3:
+                    # Exporter samples inclusively from sNorm..eNorm across (N - 1) intervals with no per-frame t field.
+                    src_fps = float(len(frames) - 1) / seg_sec
+        except (TypeError, ValueError):
+            src_fps = declared_fps
+            seg_sec = 0.0
     maya_fps = _get_maya_scene_fps()
     step_scale = (maya_fps / src_fps) / max(0.05, float(speed))
     n_loops = max(1, int(loops))
@@ -2436,6 +2476,13 @@ def apply_animation_clip(
     keys_after = 0
     euler_filtered = 0
 
+    _prev_em_mode: Optional[str] = None
+    try:
+        _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
+        if _prev_em_mode != "off":
+            cmds.evaluationManager(mode="off")
+    except Exception:
+        _prev_em_mode = None
     cmds.undoInfo(openChunk=True, chunkName="KK_ApplyAnimClip")
     try:
         if reset_before_apply:
@@ -2556,6 +2603,11 @@ def apply_animation_clip(
         if anim_layer:
             _restore_anim_layer_selection(prev_layers, anim_layer)
         cmds.undoInfo(closeChunk=True)
+        if _prev_em_mode and _prev_em_mode != "off":
+            try:
+                cmds.evaluationManager(mode=_prev_em_mode)
+            except Exception:
+                pass
 
     if stats_out is not None:
         stats_out["frames"] = applied_frames
@@ -2566,6 +2618,10 @@ def apply_animation_clip(
         stats_out["end_frame"] = round(end_frame, 2)
         stats_out["maya_fps"] = round(maya_fps, 3)
         stats_out["source_fps"] = round(src_fps, 3)
+        stats_out["declared_fps"] = round(declared_fps, 3)
+        stats_out["effective_fps"] = round(src_fps, 3)
+        if seg_sec > 0.0:
+            stats_out["clip_duration_sec"] = round(seg_sec, 3)
         stats_out["skipped_dup_frame"] = bool(skip_dup_frame)
         stats_out["anim_layer"] = anim_layer or ""
         stats_out["limb_modes"] = limb_modes
