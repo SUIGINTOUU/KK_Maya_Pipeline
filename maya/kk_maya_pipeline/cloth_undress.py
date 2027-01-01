@@ -116,7 +116,7 @@ def _disable_body_masks_for_undress(prefix: str, fx_grp: str) -> None:
         return
     if not cmds.attributeQuery("kkSavedOutfitState", node=fx_grp, exists=True):
         orig_mask = int(cmds.getAttr(f"{oc}.BodyAlphaMask")) if cmds.attributeQuery("BodyAlphaMask", node=oc, exists=True) else 1
-        orig_fit = bool(cmds.getAttr(f"{oc}.AutoFitBody")) if cmds.attributeQuery("AutoFitBody", node=oc, exists=True) else True
+        orig_fit = bool(cmds.getAttr(f"{oc}.AutoFitBody")) if cmds.attributeQuery("AutoFitBody", node=oc, exists=True) else False
         cmds.addAttr(fx_grp, longName="kkOrigBodyAlphaMask", attributeType="long", defaultValue=orig_mask, keyable=False)
         cmds.addAttr(fx_grp, longName="kkOrigAutoFitBody", attributeType="bool", defaultValue=orig_fit, keyable=False)
         cmds.addAttr(fx_grp, longName="kkSavedOutfitState", attributeType="bool", defaultValue=True, keyable=False)

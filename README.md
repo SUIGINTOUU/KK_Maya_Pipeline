@@ -1,4 +1,4 @@
-# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.1.0)
+# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.2.0)
 
 一个面向 **个人学习与技术交流** 的工具集，用来把 **恋活 (Koikatsu)** 里的角色、衣服、饰品、贴图、表情和动作，方便干净地导进 **Autodesk Maya 2027**（兼容 Maya 2022–2027），并自动搭好一套可直接 K 帧做动画的控制系统。
 
@@ -8,20 +8,29 @@
 
 ## 这个插件能干什么？
 
-1. **游戏端一键导出（`KK_MayaExporter.dll` v5.0.2）**
-   - 在游戏 Maker 或 Studio 按 **`F7`** 即可导出当前角色（支持多服装槽位、MoreAccessories 20+ 扩展饰品、男/女体型、动态骨骼信息、表情形态键、以及多 UV 贴图）。
+1. **游戏端一键导出（`KK_MayaExporter.dll` v5.1.1.3）**
+   - 在游戏 Maker 或 Studio 按 **`F7`** 即可导出当前角色（支持多服装槽位、场景内全角色按顺序批导、仅导出当前服装模式、IMGUI 防穿透防抢视角、MoreAccessories 20+ 扩展饰品、男/女体型、动态骨骼信息、表情形态键、多 UV 贴图，以及保留 Pushup 托胸形变的 `ClothedBodyFit` 与标准站立 `cf_j_hips` T-Pose 基准）。
    - 支持 **`KK_Stiletto`** 插件：自动读取鞋子预设里的高跟鞋俯仰角与脚趾回翘角（只导角度，不导游戏高度，避免和 Maya 单位换算冲突）。
    - 支持 **`KK_Accessory_States`** 插件：自动把“脱衣/半脱时联动隐藏配套饰品”的规则一起导出来。
    - 内置 **Live Bridge** 本地回环服务（默认端口 `17890`）：游戏开着时，Maya 可以直接连上来查看场景、抓姿势/手势、导出动作片段、同步机位和舞台布局。
    - 支持 `BatchCardQueue` 批量队列读卡导出与统一的 8 字段 `fallback_ledger` 降级台账（老 Mod 缺字段时自动记录并跳过，不崩流程）。
 
-2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.1.0）**
+2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.2.0）**
    - **身体控制绑定（ADV-Style 主线）**：脚底三层同心大圈 `Main` / `Main_Mid` / `Main_Inner`、真盆骨重心 `RootX_M`、躯干/脊柱/头 FK、双臂双腿 IK/FK 自由切换、脚部滚动（`FootRoll` / `ToeTap` / `HeelPivot`）、极向量 `Follow` 跟随开关、头部与大臂 `Global` 全局空间切换、以及手指握拳/张开总控。
    - **高跟鞋自动贴地**：优先吃游戏导出的 `KK_Stiletto` 真实角度（老包自动回退鞋底几何估算）；通过隐藏组 `Main_HeelLift_GRP` 整体抬升角色和双脚 IK，三层地圈始终稳贴 `Y=0`，脚趾可逆回翘，并自动隐藏残留的紫色辅助线。
    - **衣服穿脱与饰品联动**：`CTRL_Outfit` 支持整套服装切换与 9 类部位的「穿 / 半脱 / 脱下」，穿衣自动启用防穿模遮罩与乳头收平，半脱/脱下自动恢复；若导出包带 `accessoryStates`，自动用轻量原生节点联动隐藏配套饰品。
    - **表情与私密细节控制**：3D 视口表情板 + Tab 3 Picker，左右眉/眼/嘴角完全独立不串扰；`CTRL_Intimate` 提供局部微调与呼吸蠕动控制（支持纯 DG 实时播放）。
    - **材质与渲染**：VP2 二次元清爽肤色（修复发黑/透明异常）、Arnold `aiToon` 自动材质分档与 RTX 4060 预设（低显存自动回退 CPU）、以及一键高清拍屏（含可选 Z-Depth 深度图输出，结束后自动还原轻量视口）。
    - **姿势/动作库与实用动画工具**：Tab 7 内置手势预设和常用全身 Pose（支持左右镜像、权重、中文显示、独立 Override 动画层、淡入淡出、抽稀与欧拉滤波）；Tab 8 集成一键捏穿模（ShotSculpt）、软肉压陷球（ContactSquish）、脱衣变形（cloth_undress）、惯性甩动烘焙（overlap_baker）、无缝空间/IK-FK 切换（anim_snap）与电影呼吸微晃相机（cam_playblast）。
+
+---
+
+## v5.2.0 更新内容（Maya 端 v5.2.0 / 游戏导出器 DLL v5.1.1.3）
+
+- **穿衣贴合根治与默认值调整**：导出端保留体型/托胸骨骼并等待 Pushup 刷新以采集 `ClothedBodyFit_s*_full/_bra`，Maya 端改为残余求解与 `active=false` 子网格 `kkExportInactive` 隐藏护栏；**`CTRL_Outfit.AutoFitBody`（几何内缩防穿模）默认改为 `False (0)`**（保留 `BodyFitStrength = 1.0` 与 `BodyAlphaMask = 1 Auto`，按需手动打开 `AutoFitBody=1` 即按原强度生效）。
+- **游戏端 v5.1.1.3 增强**：新增场景全部角色按顺序批导、「仅导出当前服装」模式、IMGUI 窗口防点击穿透与视角锁定，并修复躺姿 `cf_j_hips` 未重置导致的动作导出基准偏移。
+- **高跟、脊柱、裙摆与私密通道升级**：支持三节高跟鞋联动、脊柱 IK/FK 切换、自动掀裙模块（`ctrl_skirt_lift.py`）与双模后庭通道（`anus_canal_builder.py`）；新增真 FK 舌头、曲面 3D 线框表情面板（`ctrl_facial_panel.py`）与 `Touding_Zongkong.Biaoqing_Yangshi`（新版 3D / 旧版 2D）切换。
+- **材质、视口与稳定性修复**：控制器默认关闭透视显示（统一由 `Touding_Zongkong.Kongzhiqi_Toushi` 按需开关）；通用 `_ColorMask` 头发着色、薄纱 VP2 透明/剔除与乳头红斑缓解；补齐并行求值（Parallel EM）防崩护栏与按真实时长/当前 FPS 同步动画导出导入。
 
 ---
 

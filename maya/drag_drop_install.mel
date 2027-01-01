@@ -1,5 +1,5 @@
 // Drag & Drop this file directly into the Maya viewport!
-// It opens the KK -> Maya Importer & Controller UI (v4.5.0) and adds/updates the "KK2Maya" button on your active Shelf.
+// It opens the KK -> Maya Importer & Controller UI (v5.2.0) and adds/updates the "KK2Maya" button on your active Shelf.
 
 global proc kkMayaInstallLocator() {}
 
@@ -27,7 +27,7 @@ global proc kkMayaDragDropInstall()
         }
         if ($existingBtn != "") {
             shelfButton -e
-                -annotation "KK -> Maya 角色导入与绑定控制器 v4.5.0"
+                -annotation "KK -> Maya 角色导入与绑定控制器 v5.2.0"
                 -command $pyCmd
                 $existingBtn;
         } else {
@@ -35,7 +35,7 @@ global proc kkMayaDragDropInstall()
                 -parent $curShelf
                 -label "KK2Maya"
                 -imageOverlayLabel "KK"
-                -annotation "KK -> Maya 角色导入与绑定控制器 v4.5.0"
+                -annotation "KK -> Maya 角色导入与绑定控制器 v5.2.0"
                 -image1 "character.svg"
                 -sourceType "python"
                 -command $pyCmd;

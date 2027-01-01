@@ -1589,7 +1589,7 @@ def wire_auto_fit_body(
         return out
     outfit_ctrl = ctrl_hits[0]
     if not cmds.attributeQuery("AutoFitBody", node=outfit_ctrl, exists=True):
-        cmds.addAttr(outfit_ctrl, longName="AutoFitBody", niceName="穿衣全身自动防穿模", attributeType="bool", defaultValue=True, keyable=True)
+        cmds.addAttr(outfit_ctrl, longName="AutoFitBody", niceName="穿衣全身自动防穿模", attributeType="bool", defaultValue=False, keyable=True)
     if not cmds.attributeQuery("BodyFitStrength", node=outfit_ctrl, exists=True):
         cmds.addAttr(outfit_ctrl, longName="BodyFitStrength", niceName="穿衣防穿模收缩强度", attributeType="double", min=0.0, max=2.0, defaultValue=1.0, keyable=True)
 

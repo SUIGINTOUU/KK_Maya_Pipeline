@@ -1,4 +1,4 @@
-"""Direct launcher script for Maya Script Editor (v5.0.2).
+"""Direct launcher script for Maya Script Editor (v5.2.0).
 
 Run in Maya Script Editor (Python tab):
     exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())

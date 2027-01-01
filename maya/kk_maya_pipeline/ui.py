@@ -123,7 +123,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or _get_maya_main_window())
         self.setObjectName(WINDOW_OBJECT_NAME)
-        self.setWindowTitle("KK -> Maya ADV-Style 绑定与控制面板 v5.1.0")
+        self.setWindowTitle("KK -> Maya ADV-Style 绑定与控制面板 v5.2.0")
         self.resize(575, 810)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 

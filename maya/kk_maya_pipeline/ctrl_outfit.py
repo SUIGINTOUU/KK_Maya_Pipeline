@@ -324,7 +324,7 @@ def build_outfit_controller(
     cmds.addAttr(ctrl, longName="Accessories", niceName="显示饰品", attributeType="bool", defaultValue=True, keyable=True)
     cmds.addAttr(ctrl, longName="BodyAlphaMask", niceName="身体防穿模遮罩", attributeType="enum", enumName="Off:Auto:ForceOn", defaultValue=1, keyable=True)
     cmds.addAttr(ctrl, longName="AutoFlattenNipple", niceName="穿衣自动收平乳头", attributeType="bool", defaultValue=True, keyable=True)
-    cmds.addAttr(ctrl, longName="AutoFitBody", niceName="穿衣全身自动防穿模", attributeType="bool", defaultValue=True, keyable=True)
+    cmds.addAttr(ctrl, longName="AutoFitBody", niceName="穿衣全身自动防穿模", attributeType="bool", defaultValue=False, keyable=True)
     cmds.addAttr(ctrl, longName="BodyFitStrength", niceName="穿衣防穿模收缩强度", attributeType="double", min=0.0, max=2.0, defaultValue=1.0, keyable=True)
     cmds.addAttr(ctrl, longName="ClothesOffset", niceName="衣服整体外扩贴合", attributeType="double", min=-0.5, max=2.0, defaultValue=0.0, keyable=True)
     for _ln, _nn in (
