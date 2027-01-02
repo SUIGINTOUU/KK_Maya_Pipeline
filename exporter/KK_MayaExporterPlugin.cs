@@ -13,11 +13,12 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 [assembly: AssemblyTitle("KK_MayaExporter")]
 [assembly: AssemblyProduct("KK_MayaExporter")]
-[assembly: AssemblyVersion("5.0.2.0")]
-[assembly: AssemblyFileVersion("5.0.2.0")]
+[assembly: AssemblyVersion("5.1.1.5")]
+[assembly: AssemblyFileVersion("5.1.1.5")]
 
 namespace KK_MayaExporter
 {
@@ -26,7 +27,7 @@ namespace KK_MayaExporter
     {
         public const string GUID = "com.local.kk.mayaexporter";
         public const string PluginName = "KK_MayaExporter";
-        public const string Version = "5.0.2";
+        public const string Version = "5.1.1.5";
 
         private ConfigEntry<int> _bridgePort;
         private TcpListener _bridgeListener;
@@ -72,11 +73,18 @@ namespace KK_MayaExporter
         private ConfigEntry<bool> _exportPhysics;
         private ConfigEntry<bool> _exportTextures;
         private ConfigEntry<bool> _exportInactiveVariants;
+        private ConfigEntry<bool> _exportCurrentSlotOnly;
         private ConfigEntry<bool> _showOnStart;
 
         private bool _uiVisible;
         private bool _isExporting;
-        private Rect _winRect = new Rect(40, 80, 490, 715);
+        private bool _sceneBatchRunning = false;
+        private bool _isDestroyed = false;
+        private bool _isMouseOverWindow = false;
+        private bool _isDraggingWindow = false;
+        private float _lastCamScanTime = -10f;
+        private readonly List<CameraHookEntry> _hookedCameras = new List<CameraHookEntry>();
+        private Rect _winRect = new Rect(40, 80, 510, 770);
         private string _statusMsg = "就绪：Live Bridge v3 已启动 (F7 开关调试面板)。v4.3 支持手势预设、Pose 采样、可选 PBR 参数与在线检视。";
         private string _lastExportDir = "";
         private Vector2 _logScrollPos;
@@ -132,15 +140,265 @@ namespace KK_MayaExporter
             _exportPhysics = Config.Bind("Export", "ExportPhysics", true, "导出 DynamicBone 飘带骨骼链与碰撞体");
             _exportTextures = Config.Bind("Export", "ExportTextures", true, "导出贴图 (PNG) 与材质参数");
             _exportInactiveVariants = Config.Bind("Export", "ExportInactiveVariants", true, "导出道具隐藏变体/子件 (标记 active=false)");
+            _exportCurrentSlotOnly = Config.Bind("Export", "ExportCurrentSlotOnly", false, "仅导出角色当前穿着的 1 个服装槽位 (单人导出与场景批量导出通用)");
             _showOnStart = Config.Bind("UI", "ShowOnStart", false, "启动时自动显示面板");
             _bridgePort = Config.Bind("LiveBridge", "Port", 17890, "Maya Live Bridge 本地监听端口");
             _uiVisible = _showOnStart.Value;
+            SceneManager.sceneLoaded += OnSceneLoaded;
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
+            SceneManager.activeSceneChanged += OnActiveSceneChanged;
             StartBridgeServer();
+        }
+
+        private void OnDisable()
+        {
+            _isMouseOverWindow = false;
+            _isDraggingWindow = false;
+            ReleaseAllCameraHooks();
         }
 
         private void OnDestroy()
         {
+            _isDestroyed = true;
+            _uiVisible = false;
+            _isMouseOverWindow = false;
+            _isDraggingWindow = false;
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            SceneManager.sceneUnloaded -= OnSceneUnloaded;
+            SceneManager.activeSceneChanged -= OnActiveSceneChanged;
+            ReleaseAllCameraHooks();
             StopBridgeServer();
+        }
+
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            _isMouseOverWindow = false;
+            _isDraggingWindow = false;
+            ReleaseAllCameraHooks();
+        }
+
+        private void OnSceneUnloaded(Scene scene)
+        {
+            _isMouseOverWindow = false;
+            _isDraggingWindow = false;
+            ReleaseAllCameraHooks();
+        }
+
+        private void OnActiveSceneChanged(Scene prevScene, Scene nextScene)
+        {
+            _isMouseOverWindow = false;
+            _isDraggingWindow = false;
+            ReleaseAllCameraHooks();
+        }
+
+        private bool IsExporterBusy()
+        {
+            return _isExporting || _batchRunning || _sceneBatchRunning;
+        }
+
+        private class CameraHookEntry
+        {
+            public UnityEngine.Object CameraObj;
+            public BaseCameraControl BaseCam;
+            public BaseCameraControl.NoCtrlFunc BaseOrigNo;
+            public BaseCameraControl.NoCtrlFunc BaseOrigZoom;
+            public BaseCameraControl.NoCtrlFunc BaseWrapNo;
+            public BaseCameraControl.NoCtrlFunc BaseWrapZoom;
+
+            public BaseCameraControl_Ver2 Ver2Cam;
+            public BaseCameraControl_Ver2.NoCtrlFunc Ver2OrigNo;
+            public BaseCameraControl_Ver2.NoCtrlFunc Ver2OrigZoom;
+            public BaseCameraControl_Ver2.NoCtrlFunc Ver2WrapNo;
+            public BaseCameraControl_Ver2.NoCtrlFunc Ver2WrapZoom;
+
+            public Studio.CameraControl StudioCam;
+            public Studio.CameraControl.NoCtrlFunc StudioOrigNo;
+            public Studio.CameraControl.NoCtrlFunc StudioOrigZoom;
+            public Studio.CameraControl.NoCtrlFunc StudioWrapNo;
+            public Studio.CameraControl.NoCtrlFunc StudioWrapZoom;
+        }
+
+        private bool ShouldBlockCameraInput()
+        {
+            if (_isDestroyed || !_uiVisible) return false;
+            if (!Input.GetMouseButton(0)) _isDraggingWindow = false;
+            Vector2 guiMouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            bool overNow = _winRect.Contains(guiMouse);
+            return overNow || _isDraggingWindow;
+        }
+
+        private bool HasCameraHook(UnityEngine.Object camObj)
+        {
+            for (int i = 0; i < _hookedCameras.Count; i++)
+            {
+                if (_hookedCameras[i].CameraObj == camObj) return true;
+            }
+            return false;
+        }
+
+        private void HookBaseCamera(BaseCameraControl cam)
+        {
+            if (cam == null || HasCameraHook(cam)) return;
+            BaseCameraControl.NoCtrlFunc origNo = cam.NoCtrlCondition;
+            BaseCameraControl.NoCtrlFunc origZoom = cam.ZoomCondition;
+            BaseCameraControl.NoCtrlFunc wrapNo = delegate
+            {
+                return ShouldBlockCameraInput() || (origNo != null && origNo());
+            };
+            BaseCameraControl.NoCtrlFunc wrapZoom = delegate
+            {
+                return !ShouldBlockCameraInput() && (origZoom == null || origZoom());
+            };
+            cam.NoCtrlCondition = wrapNo;
+            cam.ZoomCondition = wrapZoom;
+            _hookedCameras.Add(new CameraHookEntry
+            {
+                CameraObj = cam,
+                BaseCam = cam,
+                BaseOrigNo = origNo,
+                BaseOrigZoom = origZoom,
+                BaseWrapNo = wrapNo,
+                BaseWrapZoom = wrapZoom
+            });
+        }
+
+        private void HookVer2Camera(BaseCameraControl_Ver2 cam)
+        {
+            if (cam == null || HasCameraHook(cam)) return;
+            BaseCameraControl_Ver2.NoCtrlFunc origNo = cam.NoCtrlCondition;
+            BaseCameraControl_Ver2.NoCtrlFunc origZoom = cam.ZoomCondition;
+            BaseCameraControl_Ver2.NoCtrlFunc wrapNo = delegate
+            {
+                return ShouldBlockCameraInput() || (origNo != null && origNo());
+            };
+            BaseCameraControl_Ver2.NoCtrlFunc wrapZoom = delegate
+            {
+                return !ShouldBlockCameraInput() && (origZoom == null || origZoom());
+            };
+            cam.NoCtrlCondition = wrapNo;
+            cam.ZoomCondition = wrapZoom;
+            _hookedCameras.Add(new CameraHookEntry
+            {
+                CameraObj = cam,
+                Ver2Cam = cam,
+                Ver2OrigNo = origNo,
+                Ver2OrigZoom = origZoom,
+                Ver2WrapNo = wrapNo,
+                Ver2WrapZoom = wrapZoom
+            });
+        }
+
+        private void HookStudioCamera(Studio.CameraControl cam)
+        {
+            if (cam == null || HasCameraHook(cam)) return;
+            Studio.CameraControl.NoCtrlFunc origNo = cam.noCtrlCondition;
+            Studio.CameraControl.NoCtrlFunc origZoom = cam.zoomCondition;
+            Studio.CameraControl.NoCtrlFunc wrapNo = delegate
+            {
+                return ShouldBlockCameraInput() || (origNo != null && origNo());
+            };
+            Studio.CameraControl.NoCtrlFunc wrapZoom = delegate
+            {
+                return !ShouldBlockCameraInput() && (origZoom == null || origZoom());
+            };
+            cam.noCtrlCondition = wrapNo;
+            cam.zoomCondition = wrapZoom;
+            _hookedCameras.Add(new CameraHookEntry
+            {
+                CameraObj = cam,
+                StudioCam = cam,
+                StudioOrigNo = origNo,
+                StudioOrigZoom = origZoom,
+                StudioWrapNo = wrapNo,
+                StudioWrapZoom = wrapZoom
+            });
+        }
+
+        private void EnsureCameraHooksInstalled()
+        {
+            for (int i = _hookedCameras.Count - 1; i >= 0; i--)
+            {
+                if (_hookedCameras[i].CameraObj == null)
+                    _hookedCameras.RemoveAt(i);
+            }
+
+            try
+            {
+                if (Studio.Studio.IsInstance() && Studio.Studio.Instance != null && Studio.Studio.Instance.cameraCtrl != null)
+                    HookStudioCamera(Studio.Studio.Instance.cameraCtrl);
+            }
+            catch { }
+
+            try
+            {
+                Studio.CameraControl[] scs = UnityEngine.Object.FindObjectsOfType<Studio.CameraControl>();
+                if (scs != null)
+                {
+                    for (int i = 0; i < scs.Length; i++) HookStudioCamera(scs[i]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                BaseCameraControl_Ver2[] v2s = UnityEngine.Object.FindObjectsOfType<BaseCameraControl_Ver2>();
+                if (v2s != null)
+                {
+                    for (int i = 0; i < v2s.Length; i++) HookVer2Camera(v2s[i]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                BaseCameraControl[] bcs = UnityEngine.Object.FindObjectsOfType<BaseCameraControl>();
+                if (bcs != null)
+                {
+                    for (int i = 0; i < bcs.Length; i++) HookBaseCamera(bcs[i]);
+                }
+            }
+            catch { }
+        }
+
+        private void ReleaseAllCameraHooks()
+        {
+            for (int i = 0; i < _hookedCameras.Count; i++)
+            {
+                CameraHookEntry e = _hookedCameras[i];
+                try
+                {
+                    if (e.BaseCam != null)
+                    {
+                        if (e.BaseCam.NoCtrlCondition == e.BaseWrapNo) e.BaseCam.NoCtrlCondition = e.BaseOrigNo;
+                        if (e.BaseCam.ZoomCondition == e.BaseWrapZoom) e.BaseCam.ZoomCondition = e.BaseOrigZoom;
+                    }
+                    if (e.Ver2Cam != null)
+                    {
+                        if (e.Ver2Cam.NoCtrlCondition == e.Ver2WrapNo) e.Ver2Cam.NoCtrlCondition = e.Ver2OrigNo;
+                        if (e.Ver2Cam.ZoomCondition == e.Ver2WrapZoom) e.Ver2Cam.ZoomCondition = e.Ver2OrigZoom;
+                    }
+                    if (e.StudioCam != null)
+                    {
+                        if (e.StudioCam.noCtrlCondition == e.StudioWrapNo) e.StudioCam.noCtrlCondition = e.StudioOrigNo;
+                        if (e.StudioCam.zoomCondition == e.StudioWrapZoom) e.StudioCam.zoomCondition = e.StudioOrigZoom;
+                    }
+                }
+                catch { }
+            }
+            _hookedCameras.Clear();
+        }
+
+        private static Rect ClampWindowRectToScreen(Rect r)
+        {
+            float sw = Mathf.Max(320f, Screen.width);
+            float sh = Mathf.Max(240f, Screen.height);
+            r.width = Mathf.Min(r.width, sw);
+            r.height = Mathf.Min(r.height, sh);
+            float maxX = Mathf.Max(0f, sw - r.width);
+            float maxY = Mathf.Max(0f, sh - r.height);
+            r.x = Mathf.Clamp(r.x, 0f, maxX);
+            r.y = Mathf.Clamp(r.y, 0f, maxY);
+            return r;
         }
 
         private void Update()
@@ -160,30 +418,94 @@ namespace KK_MayaExporter
             if (_toggleHotkey.Value.IsDown())
             {
                 _uiVisible = !_uiVisible;
-                if (_uiVisible) RefreshActiveCharacter();
+                if (_uiVisible)
+                {
+                    RefreshActiveCharacter();
+                    _lastCamScanTime = -10f;
+                    EnsureCameraHooksInstalled();
+                }
+                else
+                {
+                    _isMouseOverWindow = false;
+                    _isDraggingWindow = false;
+                    ReleaseAllCameraHooks();
+                }
+            }
+            if (_uiVisible)
+            {
+                Vector2 guiMouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+                _isMouseOverWindow = _winRect.Contains(guiMouse);
+                if (!Input.GetMouseButton(0)) _isDraggingWindow = false;
+                if ((_isMouseOverWindow || _isDraggingWindow)
+                    && (_hookedCameras.Count == 0 || (Time.unscaledTime - _lastCamScanTime) > 0.5f))
+                {
+                    _lastCamScanTime = Time.unscaledTime;
+                    EnsureCameraHooksInstalled();
+                }
+            }
+            else if (_hookedCameras.Count > 0)
+            {
+                _isMouseOverWindow = false;
+                _isDraggingWindow = false;
+                ReleaseAllCameraHooks();
             }
         }
 
         private void OnGUI()
         {
             if (!_uiVisible) return;
+            _winRect = ClampWindowRectToScreen(_winRect);
             _winRect = GUI.Window(98766, _winRect, DrawWindow, PluginName + " v" + Version + " (KK -> Maya)");
+            _winRect = ClampWindowRectToScreen(_winRect);
+
+            Event ev = Event.current;
+            if (ev != null)
+            {
+                bool over = _winRect.Contains(ev.mousePosition);
+                _isMouseOverWindow = over;
+                Rect titleBar = new Rect(_winRect.x, _winRect.y, _winRect.width, 28f);
+                if (ev.type == EventType.MouseDown && ev.button == 0 && titleBar.Contains(ev.mousePosition))
+                    _isDraggingWindow = true;
+                else if (ev.type == EventType.MouseUp)
+                    _isDraggingWindow = false;
+
+                if (over && (ev.type == EventType.ScrollWheel
+                    || ev.type == EventType.MouseDown
+                    || ev.type == EventType.MouseUp
+                    || ev.type == EventType.MouseDrag))
+                {
+                    ev.Use();
+                }
+            }
         }
 
         private void DrawWindow(int id)
         {
+            bool busy = IsExporterBusy();
             GUILayout.BeginVertical();
             int port = _bridgePort != null ? _bridgePort.Value : 17890;
-            GUILayout.Label("Live Bridge 运行中: http://127.0.0.1:" + port + " — 请在 Maya 面板直接拉取");
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Live Bridge: http://127.0.0.1:" + port + " (F7 开关)");
+            if (GUILayout.Button("关闭", GUILayout.Width(48)))
+            {
+                _uiVisible = false;
+                _isMouseOverWindow = false;
+                _isDraggingWindow = false;
+                ReleaseAllCameraHooks();
+            }
+            GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
             string sexTag = (_cachedChara != null) ? (_cachedChara.sex == 0 ? " [男]" : " [女]") : "";
-            string countTag = _sceneCharas.Count > 1
-                ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1})", _selectedCharaIdx + 1, _sceneCharas.Count)
-                : "";
-            string charLabel = _cachedChara != null ? (GetCharacterName(_cachedChara) + sexTag + countTag) : "(未检测到角色)";
+            string countTag = string.Format(
+                CultureInfo.InvariantCulture,
+                " | 场景角色: {0} 人{1}",
+                _sceneCharas.Count,
+                _sceneCharas.Count > 0 ? string.Format(CultureInfo.InvariantCulture, " ({0}/{1})", _selectedCharaIdx + 1, _sceneCharas.Count) : ""
+            );
+            string charLabel = _cachedChara != null ? (GetCharacterName(_cachedChara) + sexTag + countTag) : ("(未检测到角色)" + countTag);
             GUILayout.Label("当前角色: " + charLabel);
-            GUI.enabled = !_isExporting && !_batchRunning;
+            GUI.enabled = !busy;
             if (_sceneCharas.Count > 1)
             {
                 if (GUILayout.Button("<", GUILayout.Width(26))) SwitchCharacter(-1);
@@ -195,7 +517,7 @@ namespace KK_MayaExporter
 
             GUILayout.Space(4);
             GUILayout.BeginHorizontal();
-            GUI.enabled = (!_isExporting && !_batchRunning && _cachedChara != null);
+            GUI.enabled = (!busy && _cachedChara != null);
             if (GUILayout.Button("全穿 (On)")) _cachedChara.SetClothesStateAll(0);
             if (GUILayout.Button("半脱 (Half)")) _cachedChara.SetClothesStateAll(1);
             if (GUILayout.Button("仅脱下装"))
@@ -210,8 +532,30 @@ namespace KK_MayaExporter
 
             GUILayout.Space(6);
             GUILayout.Label("手动导出 / 单独导出配置 (支持离线直接选文件):");
-            GUI.enabled = (!_isExporting && !_batchRunning && _cachedChara != null);
-            if (GUILayout.Button("手动导出当前角色 (完整角色包)", GUILayout.Height(26))) StartExport();
+            bool curOnly = _exportCurrentSlotOnly != null && _exportCurrentSlotOnly.Value;
+            GUI.enabled = !busy;
+            bool newCurOnly = GUILayout.Toggle(curOnly, " 仅导出当前服装 (跳过其余服装槽位，单人与场景批导通用)");
+            if (_exportCurrentSlotOnly != null && newCurOnly != _exportCurrentSlotOnly.Value)
+                _exportCurrentSlotOnly.Value = newCurOnly;
+            curOnly = newCurOnly;
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = (!busy && _cachedChara != null);
+            string singleBtnLbl = curOnly ? "手动导出当前角色 (仅当前服装)" : "手动导出当前角色 (全槽位)";
+            if (GUILayout.Button(singleBtnLbl, GUILayout.Height(26))) StartExport(null);
+            if (GUILayout.Button("仅导出当前服装", GUILayout.Width(120), GUILayout.Height(26))) StartExport(true);
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+
+            GUI.enabled = (!busy && _sceneCharas.Count > 0);
+            string allBtnLbl = string.Format(
+                CultureInfo.InvariantCulture,
+                "按顺序导出场景全部角色 ({0} 人 · {1})",
+                _sceneCharas.Count,
+                curOnly ? "仅当前服装" : "全槽位"
+            );
+            if (GUILayout.Button(allBtnLbl, GUILayout.Height(26))) StartExportAllSceneCharacters();
+            GUI.enabled = (!busy && _cachedChara != null);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("导出渲染配置")) ManualExportRenderProfile();
             if (GUILayout.Button("导出当前姿势")) ManualExportCurrentPose();
@@ -235,7 +579,7 @@ namespace KK_MayaExporter
                 if (!_intimateDebugEnabled) ResetIntimateDebug(false);
             }
 
-            GUI.enabled = (_intimateDebugEnabled && !_isExporting && !_batchRunning && _cachedChara != null);
+            GUI.enabled = (_intimateDebugEnabled && !busy && _cachedChara != null);
             _dbgVaginaOpen = DrawDbgSlider("私处整体开合 (VaginaOpen)", _dbgVaginaOpen, 0f, 1f);
             _dbgCanalOpen = DrawDbgSlider("内部通道扩张 (Tongdao_Kaihe)", _dbgCanalOpen, 0f, 1f);
             _dbgLabiaL = DrawDbgSlider("左侧拨开 (LabiaSpreadL)", _dbgLabiaL, 0f, 1f);
@@ -256,7 +600,7 @@ namespace KK_MayaExporter
             GUILayout.EndScrollView();
 
             GUILayout.EndVertical();
-            GUI.DragWindow();
+            GUI.DragWindow(new Rect(0f, 0f, 10000f, 26f));
         }
 
         private static float DrawDbgSlider(string label, float val, float minV, float maxV)
@@ -270,7 +614,7 @@ namespace KK_MayaExporter
 
         private void LateUpdate()
         {
-            if (!_intimateDebugEnabled || _isExporting || _batchRunning || _cachedChara == null) return;
+            if (!_intimateDebugEnabled || IsExporterBusy() || _cachedChara == null) return;
             if (_dbgTargetChara != _cachedChara) CacheIntimateDebugBones(_cachedChara);
 
             float[] bell = new float[] { 0.45f, 0.85f, 1.0f, 0.85f, 0.45f };
@@ -453,9 +797,32 @@ namespace KK_MayaExporter
             for (int i = 0; i < _selectedSlots.Length; i++) _selectedSlots[i] = val;
         }
 
+        private static List<int> ResolveSlotsForCharacter(ChaControl cha, bool currentSlotOnly)
+        {
+            List<int> slots = new List<int>();
+            int slotCount = 7;
+            if (cha != null && cha.chaFile != null && cha.chaFile.coordinate != null && cha.chaFile.coordinate.Length > 0)
+                slotCount = cha.chaFile.coordinate.Length;
+            int curSlot = (cha != null && cha.fileStatus != null) ? cha.fileStatus.coordinateType : 0;
+            if (curSlot < 0 || curSlot >= slotCount) curSlot = 0;
+
+            if (currentSlotOnly)
+            {
+                slots.Add(curSlot);
+                return slots;
+            }
+            for (int i = 0; i < slotCount; i++) slots.Add(i);
+            return slots;
+        }
+
         private void StartExport()
         {
-            if (_isExporting || _batchRunning) return;
+            StartExport(null);
+        }
+
+        private void StartExport(bool? forceCurrentOnly)
+        {
+            if (IsExporterBusy()) return;
             if (_cachedChara == null) RefreshActiveCharacter();
             if (_cachedChara == null)
             {
@@ -463,18 +830,168 @@ namespace KK_MayaExporter
                 return;
             }
 
-            List<int> slotsToExport = new List<int>();
-            for (int i = 0; i < _selectedSlots.Length; i++)
+            bool onlyCur = forceCurrentOnly.HasValue
+                ? forceCurrentOnly.Value
+                : (_exportCurrentSlotOnly != null && _exportCurrentSlotOnly.Value);
+            List<int> slotsToExport = ResolveSlotsForCharacter(_cachedChara, onlyCur);
+            StartCoroutine(ExportRoutine(_cachedChara, slotsToExport));
+        }
+
+        private void StartExportAllSceneCharacters()
+        {
+            if (IsExporterBusy()) return;
+            RefreshActiveCharacter();
+            if (_sceneCharas.Count == 0)
             {
-                if (_selectedSlots[i]) slotsToExport.Add(i);
+                SetStatus("场景中未检测到已初始化的有效角色，无法批量导出。");
+                return;
             }
-            if (slotsToExport.Count == 0)
+            List<ChaControl> targets = new List<ChaControl>(_sceneCharas);
+            bool onlyCur = (_exportCurrentSlotOnly != null && _exportCurrentSlotOnly.Value);
+            StartCoroutine(ExportAllSceneCharactersRoutine(targets, onlyCur));
+        }
+
+        private IEnumerator ExportAllSceneCharactersRoutine(List<ChaControl> targets, bool currentSlotOnly)
+        {
+            _sceneBatchRunning = true;
+            int total = targets.Count;
+            int okCount = 0;
+            int failCount = 0;
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+            string batchId = stamp + "_SceneAll_" + total.ToString(CultureInfo.InvariantCulture) + "Chars";
+            string batchRoot = Path.Combine(_exportRootDir.Value, batchId);
+            string modeDesc = currentSlotOnly ? "仅当前服装" : "全槽位";
+
+            try
             {
-                int cur = _cachedChara.fileStatus != null ? _cachedChara.fileStatus.coordinateType : 0;
-                slotsToExport.Add(cur);
+                Directory.CreateDirectory(batchRoot);
+                Log.LogInfo(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[KK_MayaExporter] 开始按顺序导出场景全部角色: 共 {0} 人 ({1}) -> {2}",
+                    total, modeDesc, batchRoot
+                ));
+
+                for (int i = 0; i < total; i++)
+                {
+                    ChaControl cha = targets[i];
+                    if (!IsValidInitializedChaControl(cha))
+                    {
+                        failCount++;
+                        string skipMsg = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[{0}/{1}] 跳过无效/已销毁角色",
+                            i + 1, total
+                        );
+                        SetStatus(skipMsg);
+                        Log.LogWarning("[KK_MayaExporter] " + skipMsg);
+                        continue;
+                    }
+
+                    string charName = GetCharacterName(cha);
+                    string safeName = SanitizeFileName(charName);
+                    string subDir = Path.Combine(
+                        batchRoot,
+                        string.Format(CultureInfo.InvariantCulture, "{0:D2}_{1}", i + 1, safeName)
+                    );
+                    List<int> slots = ResolveSlotsForCharacter(cha, currentSlotOnly);
+                    string progMsg = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "[{0}/{1}] 正在导出 {2} ({3}, {4} 个槽位)...",
+                        i + 1, total, charName, modeDesc, slots.Count
+                    );
+                    SetStatus(progMsg);
+                    Log.LogInfo("[KK_MayaExporter] " + progMsg);
+
+                    CharacterSnapshot backupSnap = null;
+                    try { backupSnap = CaptureSnapshot(cha); }
+                    catch { backupSnap = null; }
+
+                    _overrideNextExportDir = subDir;
+                    _activeSourceCardContext = new SourceCardContext
+                    {
+                        LoadedVia = "scene_batch",
+                        BatchId = batchId
+                    };
+                    _lastBridgeExportError = "";
+
+                    bool threw = false;
+                    string errMsg = "";
+                    IEnumerator inner = ExportRoutine(cha, slots, null);
+                    while (true)
+                    {
+                        bool hasNext = false;
+                        object current = null;
+                        try
+                        {
+                            hasNext = inner.MoveNext();
+                            if (hasNext) current = inner.Current;
+                        }
+                        catch (Exception ex)
+                        {
+                            threw = true;
+                            errMsg = ex.Message;
+                            Log.LogError(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "[KK_MayaExporter] [{0}/{1}] 导出异常 {2}: {3}",
+                                i + 1, total, charName, ex
+                            ));
+                            break;
+                        }
+                        if (!hasNext) break;
+                        yield return current;
+                    }
+
+                    if (threw)
+                    {
+                        _isExporting = false;
+                        if (backupSnap != null && cha != null)
+                        {
+                            yield return StartCoroutine(RestoreSnapshot(cha, backupSnap));
+                        }
+                        failCount++;
+                        SetStatus(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[{0}/{1}] 导出失败 {2}: {3}（已恢复角色状态，继续下一个）",
+                            i + 1, total, charName, errMsg
+                        ));
+                    }
+                    else if (!string.IsNullOrEmpty(_lastBridgeExportError))
+                    {
+                        failCount++;
+                        Log.LogError(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[KK_MayaExporter] [{0}/{1}] 导出失败 {2}: {3}",
+                            i + 1, total, charName, _lastBridgeExportError
+                        ));
+                    }
+                    else
+                    {
+                        okCount++;
+                        Log.LogInfo(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[KK_MayaExporter] [{0}/{1}] 导出成功 {2} -> {3}",
+                            i + 1, total, charName, subDir
+                        ));
+                    }
+                    yield return null;
+                }
+            }
+            finally
+            {
+                _sceneBatchRunning = false;
+                _isExporting = false;
+                _overrideNextExportDir = "";
+                _activeSourceCardContext = null;
             }
 
-            StartCoroutine(ExportRoutine(_cachedChara, slotsToExport));
+            _lastExportDir = batchRoot;
+            string doneMsg = string.Format(
+                CultureInfo.InvariantCulture,
+                "场景全部角色导出完成: 成功 {0} / 失败 {1} (共 {2} 人, {3})\n输出目录: {4}",
+                okCount, failCount, total, modeDesc, batchRoot
+            );
+            SetStatus(doneMsg);
+            Log.LogInfo("[KK_MayaExporter] " + doneMsg.Replace("\n", " | "));
         }
 
         private void ManualExportRenderProfile()
@@ -508,7 +1025,7 @@ namespace KK_MayaExporter
 
         private void ManualExportAnimeClip()
         {
-            string err = StartBridgeAnimeClipExport(_selectedCharaIdx, -1, -1, -1, 30, 120, 0f, 1f, 0f, -1, -999f, -999f, null, "ui_anim");
+            string err = StartBridgeAnimeClipExport(_selectedCharaIdx, -1, -1, -1, 30, 600, 0f, 1f, 0f, -1, -999f, -999f, null, "ui_anim");
             SetStatus(string.IsNullOrEmpty(err) ? "已触发当前动作片段导出 (30fps) -> _PoseLibrary" : ("导出动作失败: " + err));
         }
 
@@ -820,24 +1337,63 @@ namespace KK_MayaExporter
 
         private void ApplyTPoseKeepBodyShape(ChaControl cha, CharacterSnapshot snap)
         {
+            ApplyTPoseKeepBodyShape(cha, snap, null);
+        }
+
+        private void ApplyTPoseKeepBodyShape(ChaControl cha, CharacterSnapshot snap, FallbackLedger ledger)
+        {
             if (cha.animBody != null) cha.animBody.enabled = false;
             if (cha.neckLookCtrl != null) cha.neckLookCtrl.enabled = false;
             if (cha.eyeLookCtrl != null) cha.eyeLookCtrl.enabled = false;
             if (cha.expression != null) cha.expression.enabled = false;
             DisableDynamicBones(cha, snap);
 
-            // Build bind-pose world rotation map from body & head SkinnedMeshRenderers
+            // Build bind-pose world rotation map STRICTLY from official body/face renderers.
+            // NEVER merge clothes/gloves/shoes/accessory Mod SMRs into bindMap (dirty Mod bindposes
+            // e.g. +90 deg glove/bracelet rigs would twist core forearm/hand T-Pose bones!).
             Dictionary<Transform, Matrix4x4> bindMap = new Dictionary<Transform, Matrix4x4>();
             List<SkinnedMeshRenderer> refSmrs = new List<SkinnedMeshRenderer>();
-            if (cha.rendBody is SkinnedMeshRenderer) refSmrs.Add((SkinnedMeshRenderer)cha.rendBody);
-            if (cha.rendFace is SkinnedMeshRenderer) refSmrs.Add((SkinnedMeshRenderer)cha.rendFace);
+            if (cha.rendBody is SkinnedMeshRenderer)
+            {
+                refSmrs.Add((SkinnedMeshRenderer)cha.rendBody);
+            }
+            else if (cha.objBody != null)
+            {
+                SkinnedMeshRenderer[] bSmrs = cha.objBody.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                for (int i = 0; i < bSmrs.Length; i++)
+                {
+                    SkinnedMeshRenderer smr = bSmrs[i];
+                    if (smr == null) continue;
+                    string sn = smr.name;
+                    if (string.Equals(sn, "o_body_a", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "o_body_cf", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "o_body_cm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!refSmrs.Contains(smr)) refSmrs.Add(smr);
+                    }
+                }
+            }
+            if (cha.rendFace is SkinnedMeshRenderer)
+            {
+                refSmrs.Add((SkinnedMeshRenderer)cha.rendFace);
+            }
+            else if (cha.objHead != null)
+            {
+                SkinnedMeshRenderer[] hSmrs = cha.objHead.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                for (int i = 0; i < hSmrs.Length; i++)
+                {
+                    SkinnedMeshRenderer smr = hSmrs[i];
+                    if (smr == null) continue;
+                    string sn = smr.name;
+                    if (string.Equals(sn, "cf_O_face", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "cm_O_face", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!refSmrs.Contains(smr)) refSmrs.Add(smr);
+                    }
+                }
+            }
 
             Transform rootTr = cha.objTop != null ? cha.objTop.transform : cha.transform;
-            SkinnedMeshRenderer[] allSmrs = rootTr.GetComponentsInChildren<SkinnedMeshRenderer>(true);
-            for (int i = 0; i < allSmrs.Length; i++)
-            {
-                if (allSmrs[i] != null && !refSmrs.Contains(allSmrs[i])) refSmrs.Add(allSmrs[i]);
-            }
 
             for (int i = 0; i < refSmrs.Count; i++)
             {
@@ -857,6 +1413,8 @@ namespace KK_MayaExporter
 
             Quaternion charRot = rootTr.rotation;
             Transform bodyBoneRoot = cha.objBodyBone != null ? cha.objBodyBone.transform : rootTr;
+            Transform hipsTr = null;
+            HashSet<string> warnedSanity = new HashSet<string>(StringComparer.Ordinal);
 
             // Walk top-down so parent rotations are updated before children
             Queue<Transform> q = new Queue<Transform>();
@@ -878,19 +1436,28 @@ namespace KK_MayaExporter
                 }
                 else if (n == "cf_j_hips" || n == "cm_j_hips")
                 {
+                    hipsTr = t;
                     t.rotation = charRot;
                     if (bindMap.ContainsKey(t))
                     {
                         Matrix4x4 inv = bindMap[t].inverse;
                         Quaternion bindRot = ExtractRotation(inv);
-                        t.rotation = charRot * bindRot;
-                        // Keep hips centered on X/Z at bind standing Y
-                        Vector3 lp = t.localPosition;
-                        Vector3 bindPos = new Vector3(inv.m03, inv.m13, inv.m23);
-                        if (Mathf.Abs(bindPos.y) > 0.05f)
-                            t.localPosition = new Vector3(0f, bindPos.y, 0f);
+                        float devDeg = Quaternion.Angle(Quaternion.identity, bindRot);
+                        if (devDeg > 45f)
+                        {
+                            if (warnedSanity.Add(n))
+                            {
+                                string msg = string.Format(CultureInfo.InvariantCulture, "Body bindpose on {0} deviates {1:F2} deg from identity; fallback to identity T-Pose.", n, devDeg);
+                                Log.LogWarning("[KK_MayaExporter] " + msg);
+                                if (ledger != null)
+                                    ledger.Add("EXP_SKEL_BINDPOSE_SANITY", "warn", n, msg, "fallback_identity_local_rotation", true, "{\"angleDeg\":" + devDeg.ToString("F2", CultureInfo.InvariantCulture) + "}");
+                            }
+                            t.rotation = charRot;
+                        }
                         else
-                            t.localPosition = new Vector3(0f, lp.y, 0f);
+                        {
+                            t.rotation = charRot * bindRot;
+                        }
                     }
                 }
                 else if (IsAnimationJointName(n))
@@ -899,6 +1466,24 @@ namespace KK_MayaExporter
                     {
                         Matrix4x4 inv = bindMap[t].inverse;
                         Quaternion bindRot = ExtractRotation(inv);
+                        // Exclude finger joints (e.g. cf_j_thumb01_L legitimately ~92.7 deg in official o_body_a).
+                        if (!IsFingerJointName(n))
+                        {
+                            float devDeg = Quaternion.Angle(Quaternion.identity, bindRot);
+                            if (devDeg > 45f)
+                            {
+                                if (warnedSanity.Add(n))
+                                {
+                                    string msg = string.Format(CultureInfo.InvariantCulture, "Body bindpose on {0} deviates {1:F2} deg from identity; fallback to identity T-Pose.", n, devDeg);
+                                    Log.LogWarning("[KK_MayaExporter] " + msg);
+                                    if (ledger != null)
+                                        ledger.Add("EXP_SKEL_BINDPOSE_SANITY", "warn", n, msg, "fallback_identity_local_rotation", true, "{\"angleDeg\":" + devDeg.ToString("F2", CultureInfo.InvariantCulture) + "}");
+                                }
+                                t.localRotation = Quaternion.identity;
+                                for (int c0 = 0; c0 < t.childCount; c0++) q.Enqueue(t.GetChild(c0));
+                                continue;
+                            }
+                        }
                         t.rotation = charRot * bindRot;
                     }
                     else
@@ -913,6 +1498,11 @@ namespace KK_MayaExporter
                 }
             }
 
+            if (hipsTr != null)
+            {
+                ResetHipsLocalPositionToStandingBind(hipsTr, rootTr, cha, bindMap);
+            }
+
             // Re-apply Koikatsu body/face shape sliders (cf_s_* bones)
             try
             {
@@ -920,6 +1510,92 @@ namespace KK_MayaExporter
                 cha.UpdateShapeFace();
             }
             catch { }
+        }
+
+        private static void ResetHipsLocalPositionToStandingBind(
+            Transform hipsTr,
+            Transform rootTr,
+            ChaControl cha,
+            Dictionary<Transform, Matrix4x4> bindMap)
+        {
+            if (hipsTr == null) return;
+
+            float targetY = -1f;
+            // Tier 1: direct hips entry in bindMap (if any SMR skinned directly to hips)
+            Matrix4x4 hipsBind;
+            if (bindMap != null && bindMap.TryGetValue(hipsTr, out hipsBind))
+            {
+                Matrix4x4 inv = hipsBind.inverse;
+                if (inv.m13 > 0.40f && inv.m13 < 2.20f)
+                    targetY = inv.m13;
+            }
+
+            // Tier 2: derive exact unscaled standing hips Y from a bound child in o_body_a bindposes
+            // (cf_s_waist02 / cm_s_waist02 sits directly under cf_j_waist02 with zero leg/waist-Y drift,
+            //  working identically across standing/lying poses, height sliders, ABMX, and male/female).
+            if (targetY <= 0f && bindMap != null)
+            {
+                Dictionary<string, Transform> byName = new Dictionary<string, Transform>(StringComparer.Ordinal);
+                Transform[] sub = hipsTr.GetComponentsInChildren<Transform>(true);
+                for (int i = 0; i < sub.Length; i++)
+                {
+                    if (sub[i] != null && !byName.ContainsKey(sub[i].name))
+                        byName[sub[i].name] = sub[i];
+                }
+
+                string[] cands = new string[]
+                {
+                    "cf_j_waist02", "cm_j_waist02",
+                    "cf_s_waist02", "cm_s_waist02",
+                    "cf_j_waist01", "cm_j_waist01",
+                    "cf_s_waist01", "cm_s_waist01",
+                    "cf_j_foot_L",  "cm_j_foot_L",
+                    "cf_j_foot_R",  "cm_j_foot_R"
+                };
+                Transform refSpace = hipsTr.parent != null ? hipsTr.parent : rootTr;
+                Vector3 curHipsInSpace = refSpace != null
+                    ? refSpace.InverseTransformPoint(hipsTr.position)
+                    : hipsTr.localPosition;
+
+                for (int ci = 0; ci < cands.Length; ci++)
+                {
+                    Transform refTr;
+                    Matrix4x4 refBind;
+                    if (!byName.TryGetValue(cands[ci], out refTr) || refTr == null) continue;
+                    if (!bindMap.TryGetValue(refTr, out refBind)) continue;
+
+                    // For cf_s_waist* / cm_s_waist* shape bones, measure vertical span to their rigid cf_j_waist* parent
+                    // so body-shape / ABMX local Y offsets on cf_s_* never skew hips Y.
+                    Transform spanTr = refTr;
+                    if ((cands[ci].StartsWith("cf_s_waist") || cands[ci].StartsWith("cm_s_waist"))
+                        && refTr.parent != null
+                        && (refTr.parent.name.StartsWith("cf_j_waist") || refTr.parent.name.StartsWith("cm_j_waist")))
+                    {
+                        spanTr = refTr.parent;
+                    }
+
+                    Matrix4x4 invRef = refBind.inverse;
+                    Vector3 spanInSpace = refSpace != null
+                        ? refSpace.InverseTransformPoint(spanTr.position)
+                        : spanTr.position;
+                    float deltaY = spanInSpace.y - curHipsInSpace.y;
+                    float candY = invRef.m13 - deltaY;
+                    if (candY > 0.40f && candY < 2.20f)
+                    {
+                        targetY = candY;
+                        break;
+                    }
+                }
+            }
+
+            // Tier 3: Koikatsu standard prefab standing hips Y fallback (female 1.1435m / male 1.22m)
+            if (targetY <= 0f)
+            {
+                bool isMale = (cha != null && cha.sex == 0) || hipsTr.name == "cm_j_hips";
+                targetY = isMale ? 1.22f : 1.1435f;
+            }
+
+            hipsTr.localPosition = new Vector3(0f, targetY, 0f);
         }
 
         // STRICT whitelist of humanoid animation pose joints to reset for T-Pose.
@@ -1205,7 +1881,7 @@ namespace KK_MayaExporter
                 yield return null;
                 try
                 {
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                     restRots = CaptureJointLocalRotations(cha, false);
                     restHipsPos = CaptureHipsLocalPos(cha);
                 }
@@ -1242,6 +1918,16 @@ namespace KK_MayaExporter
             bool hasMainHair = false;
             int meshCounter = 0;
 
+            SkinnedMeshRenderer bareBodySmr = null;
+            ExportedPartInfo bareBodyPartInfo = null;
+            CachedBodyKMesh bareBodyKmesh = null;
+            Dictionary<Transform, KeyValuePair<Vector3, Quaternion>> barePoseJoints = null;
+            Transform bareRootTr = null;
+            Matrix4x4 bareRootInChar = Matrix4x4.identity;
+            List<string> clothedFitNames = new List<string>();
+            List<int[]> clothedFitIndices = new List<int[]>();
+            List<Vector3[]> clothedFitDeltas = new List<Vector3[]>();
+
             if (exportError == null)
             {
                 // Strip clothes temporarily before exporting Base Parts so bare/nude body
@@ -1259,11 +1945,15 @@ namespace KK_MayaExporter
                     yield return null;
                     try
                     {
-                        if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                        RefreshBodyShapeAndPushup(cha, snap);
+                        if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
+                        DisableDynamicBones(cha, snap);
                     }
                     catch (Exception ex) { exportError = ex; }
                     yield return null;
+                    yield return null;
                     yield return new WaitForEndOfFrame();
+                    DisableDynamicBones(cha, snap);
                 }
             }
 
@@ -1353,13 +2043,29 @@ namespace KK_MayaExporter
                                 IsHairLike = (cat == "Hair"),
                                 SemanticType = (cat == "Hair") ? "base_hair" : cat.ToLowerInvariant()
                             };
+                            bool isMainBody = (bareBodyKmesh == null)
+                                && string.Equals(cat, "Body", StringComparison.OrdinalIgnoreCase)
+                                && (rend is SkinnedMeshRenderer)
+                                && ((cha.rendBody != null && rend == cha.rendBody)
+                                    || string.Equals(rend.gameObject.name, "o_body_a", StringComparison.OrdinalIgnoreCase));
+                            CachedBodyKMesh bodyCap = isMainBody ? new CachedBodyKMesh() : null;
                             ExportedPartInfo info = ExportRenderer(
                                 rend, partId, cat, subCat, -1, -1,
                                 outDir, worldToChar, matReg, boneCol, _exportBlendShapes.Value,
-                                cha, sMeta, ledger
+                                cha, sMeta, ledger, bodyCap
                             );
                             if (info != null)
                             {
+                                if (isMainBody && bodyCap != null && bodyCap.Verts != null && bodyCap.Verts.Length > 0)
+                                {
+                                    bareBodySmr = (SkinnedMeshRenderer)rend;
+                                    bareBodyPartInfo = info;
+                                    bareBodyKmesh = bodyCap;
+                                    barePoseJoints = CaptureHumanoidPoseJoints(cha);
+                                    bareRootTr = FindBodyRootTransform(cha);
+                                    if (bareRootTr != null)
+                                        bareRootInChar = worldToChar * Matrix4x4.TRS(bareRootTr.position, bareRootTr.rotation, Vector3.one);
+                                }
                                 baseParts.Add(info);
                                 allExportedParts.Add(info);
                                 if (hairSlotParts != null && info.VertexCount > 0)
@@ -1428,23 +2134,17 @@ namespace KK_MayaExporter
                 string slotName = ResolveSlotName(cha, slot);
                 SetStatus(string.Format(CultureInfo.InvariantCulture, "4/6 导出服装槽位 ({0}/{1}): [{2}] {3}...", sIdx + 1, slotsToExport.Count, slot, slotName));
 
-                bool switchedSlot = false;
+                // Always reload the coordinate (even when slot == current coordinateType) so
+                // slot 0 receives a full KK_Pushup / ABMX / shape-body refresh before baking.
                 try
                 {
-                    if (cha.fileStatus != null && cha.fileStatus.coordinateType != slot)
-                    {
-                        cha.ChangeCoordinateTypeAndReload((ChaFileDefine.CoordinateType)slot, false);
-                        switchedSlot = true;
-                    }
+                    cha.ChangeCoordinateTypeAndReload((ChaFileDefine.CoordinateType)slot, false);
                 }
                 catch (Exception ex) { exportError = ex; }
 
                 if (exportError != null) break;
-                if (switchedSlot)
-                {
-                    yield return null;
-                    yield return null;
-                }
+                yield return null;
+                yield return null;
 
                 try
                 {
@@ -1457,14 +2157,135 @@ namespace KK_MayaExporter
                 yield return null;
                 try
                 {
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    RefreshBodyShapeAndPushup(cha, snap);
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
+                    DisableDynamicBones(cha, snap);
+                }
+                catch (Exception ex) { exportError = ex; }
+                if (exportError != null) break;
+                yield return null;
+                yield return null;
+                yield return new WaitForEndOfFrame();
+                DisableDynamicBones(cha, snap);
+                try
+                {
                     restRots = CaptureJointLocalRotations(cha, false);
                     restHipsPos = CaptureHipsLocalPos(cha);
                 }
                 catch (Exception ex) { exportError = ex; }
                 if (exportError != null) break;
-                yield return null;
-                yield return new WaitForEndOfFrame();
+
+                if (bareBodyKmesh != null)
+                {
+                    SkinnedMeshRenderer curBodySmr = (cha.rendBody as SkinnedMeshRenderer) ?? bareBodySmr;
+                    try
+                    {
+                        int[] fullIdx;
+                        Vector3[] fullVec;
+                        float fullMaxDisp;
+                        bool fullCaptured = CaptureClothedBodyFitDelta(
+                            cha, curBodySmr, worldToChar, bareBodyKmesh.Verts, barePoseJoints,
+                            bareRootTr, bareRootInChar, 0.0002f, out fullIdx, out fullVec, out fullMaxDisp
+                        );
+                        Log.LogInfo(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "[KK_MayaExporter] ClothedBodyFit_s{0}_full: captured={1}, verts={2}, maxDisp={3:F2}mm",
+                            slot, fullCaptured ? "true" : "false", fullIdx != null ? fullIdx.Length : 0, fullMaxDisp * 1000f
+                        ));
+                        if (fullCaptured)
+                        {
+                            clothedFitNames.Add("ClothedBodyFit_s" + slot.ToString(CultureInfo.InvariantCulture) + "_full");
+                            clothedFitIndices.Add(fullIdx);
+                            clothedFitDeltas.Add(fullVec);
+                        }
+                    }
+                    catch (Exception exFit)
+                    {
+                        ledger.Add("EXP_MESH_BAKE_FAILED", "warn", "ClothedBodyFit_s" + slot.ToString(CultureInfo.InvariantCulture) + "_full",
+                            "全穿态 ClothedBodyFit 采样失败: " + exFit.Message, "skip_clothed_body_fit", true, "{}");
+                    }
+
+                    bool hasTop = false;
+                    bool hasBra = false;
+                    try { hasTop = cha.IsClothes(0); hasBra = cha.IsClothes(2); } catch { }
+                    if (hasTop && hasBra)
+                    {
+                        try
+                        {
+                            cha.SetClothesState(0, 3, false);
+                            cha.SetClothesState(2, 0, false);
+                        }
+                        catch (Exception ex) { exportError = ex; }
+                        if (exportError == null)
+                        {
+                            yield return null;
+                            try
+                            {
+                                RefreshBodyShapeAndPushup(cha, snap);
+                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
+                                DisableDynamicBones(cha, snap);
+                            }
+                            catch (Exception ex) { exportError = ex; }
+                        }
+                        if (exportError == null)
+                        {
+                            yield return null;
+                            yield return null;
+                            yield return new WaitForEndOfFrame();
+                            DisableDynamicBones(cha, snap);
+                            try
+                            {
+                                int[] braIdx;
+                                Vector3[] braVec;
+                                float braMaxDisp;
+                                bool braCaptured = CaptureClothedBodyFitDelta(
+                                    cha, curBodySmr, worldToChar, bareBodyKmesh.Verts, barePoseJoints,
+                                    bareRootTr, bareRootInChar, 0.0002f, out braIdx, out braVec, out braMaxDisp
+                                );
+                                Log.LogInfo(string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "[KK_MayaExporter] ClothedBodyFit_s{0}_bra: captured={1}, verts={2}, maxDisp={3:F2}mm",
+                                    slot, braCaptured ? "true" : "false", braIdx != null ? braIdx.Length : 0, braMaxDisp * 1000f
+                                ));
+                                if (braCaptured)
+                                {
+                                    clothedFitNames.Add("ClothedBodyFit_s" + slot.ToString(CultureInfo.InvariantCulture) + "_bra");
+                                    clothedFitIndices.Add(braIdx);
+                                    clothedFitDeltas.Add(braVec);
+                                }
+                            }
+                            catch (Exception exBraFit)
+                            {
+                                ledger.Add("EXP_MESH_BAKE_FAILED", "warn", "ClothedBodyFit_s" + slot.ToString(CultureInfo.InvariantCulture) + "_bra",
+                                    "内衣态 ClothedBodyFit 采样失败: " + exBraFit.Message, "skip_clothed_body_fit_bra", true, "{}");
+                            }
+                        }
+                        if (exportError == null)
+                        {
+                            try { cha.SetClothesState(0, 0, false); }
+                            catch (Exception ex) { exportError = ex; }
+                        }
+                        if (exportError == null)
+                        {
+                            yield return null;
+                            try
+                            {
+                                RefreshBodyShapeAndPushup(cha, snap);
+                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
+                                DisableDynamicBones(cha, snap);
+                            }
+                            catch (Exception ex) { exportError = ex; }
+                        }
+                        if (exportError == null)
+                        {
+                            yield return null;
+                            yield return null;
+                            yield return new WaitForEndOfFrame();
+                            DisableDynamicBones(cha, snap);
+                        }
+                        if (exportError != null) break;
+                    }
+                }
 
                 string bodyMaskRel = "";
                 try
@@ -1711,6 +2532,32 @@ namespace KK_MayaExporter
                 try
                 {
                     SetStatus("5/6 写入骨架、材质、物理与总清单...");
+
+                    if (bareBodyKmesh != null && bareBodyPartInfo != null && clothedFitNames.Count > 0)
+                    {
+                        for (int fi = 0; fi < clothedFitNames.Count; fi++)
+                        {
+                            bareBodyKmesh.BsNames.Add(clothedFitNames[fi]);
+                            bareBodyKmesh.BsDeltaIndices.Add(clothedFitIndices[fi]);
+                            bareBodyKmesh.BsDeltaVecs.Add(clothedFitDeltas[fi]);
+                            bareBodyPartInfo.BlendShapeNames.Add(clothedFitNames[fi]);
+                        }
+                        bareBodyPartInfo.BlendShapeCount = bareBodyPartInfo.BlendShapeNames.Count;
+                        WriteBinaryKMesh(
+                            bareBodyKmesh.FullPath,
+                            bareBodyKmesh.Verts,
+                            bareBodyKmesh.Norms,
+                            bareBodyKmesh.Uvs,
+                            bareBodyKmesh.SubMatIndices,
+                            bareBodyKmesh.SubIndices,
+                            bareBodyKmesh.BoneIds,
+                            bareBodyKmesh.Weights,
+                            bareBodyKmesh.BsNames,
+                            bareBodyKmesh.BsDeltaIndices,
+                            bareBodyKmesh.BsDeltaVecs,
+                            bareBodyKmesh.ExtraUvs
+                        );
+                    }
 
                     bool abmxPresent = false;
                     List<AbmxBoneModifierRecord> abmxMods = ReadAbmxModifiersSafe(cha, ledger, out abmxPresent);
@@ -1999,10 +2846,293 @@ namespace KK_MayaExporter
             return false;
         }
 
+        private class CachedBodyKMesh
+        {
+            public string FullPath;
+            public Vector3[] Verts;
+            public Vector3[] Norms;
+            public Vector2[] Uvs;
+            public int[] SubMatIndices;
+            public int[][] SubIndices;
+            public int[] BoneIds;
+            public BoneWeight[] Weights;
+            public List<string> BsNames;
+            public List<int[]> BsDeltaIndices;
+            public List<Vector3[]> BsDeltaVecs;
+            public List<KeyValuePair<int, Vector2[]>> ExtraUvs;
+        }
+
+        private static bool IsHeadOrFaceExpressionPart(string category, string topoKind, string goName)
+        {
+            if (string.Equals(category, "Head", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!string.IsNullOrEmpty(topoKind))
+            {
+                string tk = topoKind.ToLowerInvariant();
+                if (tk == "face_card" || tk == "eyebrow_card" || tk == "eyelash_card" || tk == "iris_card")
+                    return true;
+            }
+            if (!string.IsNullOrEmpty(goName))
+            {
+                string gn = goName.ToLowerInvariant();
+                if (gn.Contains("o_head") || gn.Contains("o_face") || gn.Contains("o_mayuge")
+                    || gn.Contains("o_eyelash") || gn.Contains("o_eyeline") || gn.Contains("o_hitomi")
+                    || gn.Contains("o_sirome") || gn.Contains("o_tooth") || gn.Contains("o_tang")
+                    || gn.Contains("o_namida") || gn.Contains("cf_o_face") || gn.Contains("cm_o_face"))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool _pushupReflectInit = false;
+        private static Type _pushupPluginType = null;
+        private static Type _pushupCtrlType = null;
+        private static MethodInfo _pushupGetCtrlMi = null;
+        private static MethodInfo _pushupRecalcMi = null;
+        private static MethodInfo _pushupClothesEvtMi = null;
+
+        private static bool IsBodyShapeOrBustJoint(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string n = name.ToLowerInvariant();
+            return n.StartsWith("cf_s_") || n.StartsWith("cm_s_")
+                || n.StartsWith("cf_d_bust") || n.StartsWith("cm_d_bust")
+                || n.StartsWith("cf_j_bust") || n.StartsWith("cm_j_bust")
+                || n.StartsWith("cf_j_bnip") || n.StartsWith("cm_j_bnip")
+                || n.StartsWith("cf_d_bnip") || n.StartsWith("cm_d_bnip")
+                || n.StartsWith("cf_s_bnip") || n.StartsWith("cm_s_bnip");
+        }
+
+        private static Transform FindBodyRootTransform(ChaControl cha)
+        {
+            if (cha == null) return null;
+            Transform searchRoot = cha.objBodyBone != null ? cha.objBodyBone.transform : cha.transform;
+            if (searchRoot != null)
+            {
+                Transform[] trs = searchRoot.GetComponentsInChildren<Transform>(true);
+                for (int i = 0; i < trs.Length; i++)
+                {
+                    Transform t = trs[i];
+                    if (t != null && (t.name == "cf_j_root" || t.name == "cm_j_root"))
+                        return t;
+                }
+            }
+            return searchRoot;
+        }
+
+        private static void EnsurePushupReflection()
+        {
+            if (_pushupReflectInit) return;
+            _pushupReflectInit = true;
+            try
+            {
+                Assembly[] asms = AppDomain.CurrentDomain.GetAssemblies();
+                Assembly pushupAsm = null;
+                for (int i = 0; i < asms.Length; i++)
+                {
+                    if (string.Equals(asms[i].GetName().Name, "KK_Pushup", StringComparison.OrdinalIgnoreCase))
+                    {
+                        pushupAsm = asms[i];
+                        break;
+                    }
+                }
+                if (pushupAsm == null) return;
+                _pushupPluginType = pushupAsm.GetType("KK_Plugins.Pushup");
+                _pushupCtrlType = pushupAsm.GetType("KK_Plugins.Pushup+PushupController");
+                if (_pushupPluginType != null)
+                    _pushupGetCtrlMi = _pushupPluginType.GetMethod("GetCharaController", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new Type[] { typeof(ChaControl) }, null);
+                if (_pushupCtrlType != null)
+                {
+                    _pushupRecalcMi = _pushupCtrlType.GetMethod("RecalculateBody", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
+                    _pushupClothesEvtMi = _pushupCtrlType.GetMethod("ClothesStateChangeEvent", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshBodyShapeAndPushup(ChaControl cha, CharacterSnapshot snap)
+        {
+            if (cha == null) return;
+            DisableDynamicBones(cha, snap);
+            try
+            {
+                EnsurePushupReflection();
+                if (_pushupCtrlType != null)
+                {
+                    object ctrl = null;
+                    if (_pushupGetCtrlMi != null)
+                        ctrl = _pushupGetCtrlMi.Invoke(null, new object[] { cha });
+                    if (ctrl == null)
+                        ctrl = cha.GetComponent(_pushupCtrlType);
+                    if (ctrl != null)
+                    {
+                        if (_pushupRecalcMi != null)
+                            _pushupRecalcMi.Invoke(ctrl, new object[] { true, false });
+                        else if (_pushupClothesEvtMi != null)
+                            _pushupClothesEvtMi.Invoke(ctrl, null);
+                    }
+                }
+            }
+            catch { }
+            try { cha.UpdateShapeBody(); } catch { }
+            try { cha.UpdateShapeBodyCalcForce(); } catch { }
+            DisableDynamicBones(cha, snap);
+        }
+
+        private static Dictionary<Transform, KeyValuePair<Vector3, Quaternion>> CaptureHumanoidPoseJoints(ChaControl cha)
+        {
+            Dictionary<Transform, KeyValuePair<Vector3, Quaternion>> map = new Dictionary<Transform, KeyValuePair<Vector3, Quaternion>>();
+            if (cha == null) return map;
+            Transform root = cha.objBodyBone != null ? cha.objBodyBone.transform : cha.transform;
+            if (root == null) return map;
+            Transform[] trs = root.GetComponentsInChildren<Transform>(true);
+            for (int i = 0; i < trs.Length; i++)
+            {
+                Transform t = trs[i];
+                if (t == null) continue;
+                string n = t.name;
+                if (IsBodyShapeOrBustJoint(n) || n == "cf_j_root" || n == "cm_j_root")
+                    continue;
+                if (IsAnimationJointName(n))
+                {
+                    if (!map.ContainsKey(t))
+                        map[t] = new KeyValuePair<Vector3, Quaternion>(t.localPosition, t.localRotation);
+                }
+            }
+            return map;
+        }
+
+        private static bool CaptureClothedBodyFitDelta(
+            ChaControl cha,
+            SkinnedMeshRenderer smr,
+            Matrix4x4 worldToChar,
+            Vector3[] bareVerts,
+            Dictionary<Transform, KeyValuePair<Vector3, Quaternion>> barePoseJoints,
+            Transform bareRootTr,
+            Matrix4x4 bareRootInChar,
+            float thresholdMeters,
+            out int[] outIndices,
+            out Vector3[] outDeltas,
+            out float outMaxDispMeters)
+        {
+            outIndices = null;
+            outDeltas = null;
+            outMaxDispMeters = 0f;
+            if (smr == null || smr.sharedMesh == null || bareVerts == null) return false;
+            if (smr.sharedMesh.vertexCount != bareVerts.Length) return false;
+
+            bool origRendEnabled = smr.enabled;
+            List<GameObject> activatedAncestors = new List<GameObject>();
+            List<MonoBehaviour> tempDisabledDyn = new List<MonoBehaviour>();
+            List<KeyValuePair<Transform, KeyValuePair<Vector3, Quaternion>>> savedPose = new List<KeyValuePair<Transform, KeyValuePair<Vector3, Quaternion>>>();
+            Mesh baked = null;
+            List<int> dIdx = new List<int>();
+            List<Vector3> dVec = new List<Vector3>();
+            float maxSq = 0f;
+
+            try
+            {
+                Transform dynRoot = (cha != null && cha.objTop != null) ? cha.objTop.transform : (cha != null ? cha.transform : null);
+                if (dynRoot != null)
+                {
+                    MonoBehaviour[] mbs = dynRoot.GetComponentsInChildren<MonoBehaviour>(true);
+                    for (int i = 0; i < mbs.Length; i++)
+                    {
+                        MonoBehaviour mb = mbs[i];
+                        if (mb == null || !mb.enabled) continue;
+                        if (mb is DynamicBone || mb is DynamicBone_Ver01 || mb is DynamicBone_Ver02)
+                        {
+                            mb.enabled = false;
+                            tempDisabledDyn.Add(mb);
+                        }
+                    }
+                }
+
+                Transform curAnc = smr.transform;
+                while (curAnc != null)
+                {
+                    if (!curAnc.gameObject.activeSelf)
+                        activatedAncestors.Add(curAnc.gameObject);
+                    curAnc = curAnc.parent;
+                }
+                for (int ai = activatedAncestors.Count - 1; ai >= 0; ai--)
+                    activatedAncestors[ai].SetActive(true);
+                if (!origRendEnabled) smr.enabled = true;
+
+                if (barePoseJoints != null)
+                {
+                    foreach (KeyValuePair<Transform, KeyValuePair<Vector3, Quaternion>> kv in barePoseJoints)
+                    {
+                        Transform t = kv.Key;
+                        if (t == null || IsBodyShapeOrBustJoint(t.name)) continue;
+                        savedPose.Add(new KeyValuePair<Transform, KeyValuePair<Vector3, Quaternion>>(
+                            t, new KeyValuePair<Vector3, Quaternion>(t.localPosition, t.localRotation)));
+                        t.localPosition = kv.Value.Key;
+                        t.localRotation = kv.Value.Value;
+                    }
+                }
+
+                Matrix4x4 alignToBareRoot = Matrix4x4.identity;
+                if (bareRootTr != null)
+                {
+                    Matrix4x4 curRootInChar = worldToChar * Matrix4x4.TRS(bareRootTr.position, bareRootTr.rotation, Vector3.one);
+                    alignToBareRoot = bareRootInChar * curRootInChar.inverse;
+                }
+
+                Matrix4x4 bakeToChar = worldToChar * Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
+                baked = new Mesh();
+                smr.BakeMesh(baked);
+                Vector3[] rawVerts = baked.vertices;
+                if (rawVerts == null || rawVerts.Length != bareVerts.Length) return false;
+
+                float threshSq = thresholdMeters * thresholdMeters;
+                for (int v = 0; v < rawVerts.Length; v++)
+                {
+                    Vector3 charV = alignToBareRoot.MultiplyPoint3x4(bakeToChar.MultiplyPoint3x4(rawVerts[v]));
+                    Vector3 d = charV - bareVerts[v];
+                    float sq = d.sqrMagnitude;
+                    if (sq > maxSq) maxSq = sq;
+                    if (sq > threshSq)
+                    {
+                        dIdx.Add(v);
+                        dVec.Add(d);
+                    }
+                }
+                outMaxDispMeters = Mathf.Sqrt(maxSq);
+            }
+            finally
+            {
+                if (baked != null) UnityEngine.Object.Destroy(baked);
+                for (int si = 0; si < savedPose.Count; si++)
+                {
+                    Transform t = savedPose[si].Key;
+                    if (t != null)
+                    {
+                        t.localPosition = savedPose[si].Value.Key;
+                        t.localRotation = savedPose[si].Value.Value;
+                    }
+                }
+                for (int di = 0; di < tempDisabledDyn.Count; di++)
+                {
+                    if (tempDisabledDyn[di] != null)
+                        tempDisabledDyn[di].enabled = true;
+                }
+                if (smr.enabled != origRendEnabled) smr.enabled = origRendEnabled;
+                for (int ai = 0; ai < activatedAncestors.Count; ai++)
+                    activatedAncestors[ai].SetActive(false);
+            }
+
+            if (dIdx.Count == 0) return false;
+            outIndices = dIdx.ToArray();
+            outDeltas = dVec.ToArray();
+            return true;
+        }
+
         private ExportedPartInfo ExportRenderer(
             Renderer rend, string partId, string category, string subCategory, int slotIndex, int clothesState,
             string outDir, Matrix4x4 worldToChar, MaterialRegistry matReg, BoneCollector boneCol, bool exportBlendShapes,
-            ChaControl cha = null, SourceSlotMeta sourceSlot = null, FallbackLedger ledger = null)
+            ChaControl cha = null, SourceSlotMeta sourceSlot = null, FallbackLedger ledger = null,
+            CachedBodyKMesh captureKmesh = null)
         {
             SkinnedMeshRenderer smr = rend as SkinnedMeshRenderer;
             MeshFilter mf = rend.GetComponent<MeshFilter>();
@@ -2078,10 +3208,16 @@ namespace KK_MayaExporter
                 bool origRendEnabled = smr.enabled;
                 bool wasActiveInHierarchy = origRendEnabled && smr.gameObject.activeInHierarchy;
 
+                bool zeroAllForBase = IsHeadOrFaceExpressionPart(category, topoKind, rend.gameObject.name);
+                int bsCount = srcMesh.blendShapeCount;
+                float[] prevWeights = new float[bsCount];
+                for (int b = 0; b < bsCount; b++)
+                    prevWeights[b] = smr.GetBlendShapeWeight(b);
+
                 List<GameObject> activatedAncestors = new List<GameObject>();
                 try
                 {
-                    if (exportBlendShapes && srcMesh.blendShapeCount > 0)
+                    if (exportBlendShapes && bsCount > 0)
                     {
                         Transform curAnc = smr.transform;
                         while (curAnc != null)
@@ -2093,15 +3229,15 @@ namespace KK_MayaExporter
                         for (int ai = activatedAncestors.Count - 1; ai >= 0; ai--)
                             activatedAncestors[ai].SetActive(true);
                     }
-                    if (exportBlendShapes && srcMesh.blendShapeCount > 0 && !origRendEnabled)
+                    if (exportBlendShapes && bsCount > 0 && !origRendEnabled)
                         smr.enabled = true;
 
-                    int bsCount = srcMesh.blendShapeCount;
-                    float[] prevWeights = new float[bsCount];
-                    for (int b = 0; b < bsCount; b++)
+                    if (zeroAllForBase)
                     {
-                        prevWeights[b] = smr.GetBlendShapeWeight(b);
-                        if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, 0f);
+                        for (int b = 0; b < bsCount; b++)
+                        {
+                            if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, 0f);
+                        }
                     }
 
                     Matrix4x4 bakeToChar = worldToChar * Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
@@ -2168,12 +3304,14 @@ namespace KK_MayaExporter
                         Mesh bakedTarget = new Mesh();
                         for (int b = 0; b < bsCount; b++)
                         {
+                            if (!zeroAllForBase && Mathf.Abs(prevWeights[b]) > 0.01f)
+                                continue;
                             string bsName = srcMesh.GetBlendShapeName(b);
                             try
                             {
                                 smr.SetBlendShapeWeight(b, 100f);
                                 smr.BakeMesh(bakedTarget);
-                                smr.SetBlendShapeWeight(b, 0f);
+                                smr.SetBlendShapeWeight(b, zeroAllForBase ? 0f : prevWeights[b]);
 
                                 Vector3[] tVerts = bakedTarget.vertices;
                                 List<int> dIdx = new List<int>();
@@ -2209,11 +3347,6 @@ namespace KK_MayaExporter
                     }
 
                     UnityEngine.Object.Destroy(bakedBase);
-
-                    for (int b = 0; b < bsCount; b++)
-                    {
-                        if (prevWeights[b] != 0f) smr.SetBlendShapeWeight(b, prevWeights[b]);
-                    }
                 }
                 catch (Exception exBake)
                 {
@@ -2223,6 +3356,8 @@ namespace KK_MayaExporter
                 }
                 finally
                 {
+                    for (int b = 0; b < bsCount; b++)
+                        smr.SetBlendShapeWeight(b, prevWeights[b]);
                     if (smr.enabled != origRendEnabled) smr.enabled = origRendEnabled;
                     for (int ai = 0; ai < activatedAncestors.Count; ai++)
                         activatedAncestors[ai].SetActive(false);
@@ -2232,6 +3367,22 @@ namespace KK_MayaExporter
                 List<int> uvChs = new List<int>();
                 if (uvs != null && uvs.Length == verts.Length) uvChs.Add(1);
                 for (int ui = 0; ui < extraUvs.Count; ui++) uvChs.Add(extraUvs[ui].Key);
+
+                if (captureKmesh != null)
+                {
+                    captureKmesh.FullPath = fullMeshPath;
+                    captureKmesh.Verts = verts;
+                    captureKmesh.Norms = norms;
+                    captureKmesh.Uvs = uvs;
+                    captureKmesh.SubMatIndices = subMatIndices;
+                    captureKmesh.SubIndices = subIndices;
+                    captureKmesh.BoneIds = boneIds;
+                    captureKmesh.Weights = weights;
+                    captureKmesh.BsNames = new List<string>(bsNames);
+                    captureKmesh.BsDeltaIndices = new List<int[]>(bsDeltaIndices);
+                    captureKmesh.BsDeltaVecs = new List<Vector3[]>(bsDeltaVecs);
+                    captureKmesh.ExtraUvs = extraUvs;
+                }
 
                 WriteBinaryKMesh(
                     fullMeshPath, verts, norms, uvs, subMatIndices, subIndices,
@@ -3974,21 +5125,117 @@ namespace KK_MayaExporter
             return null;
         }
 
+        private static bool IsValidInitializedChaControl(ChaControl cha)
+        {
+            if (cha == null || cha.gameObject == null) return false;
+            if (!cha.isActiveAndEnabled || !cha.gameObject.activeInHierarchy) return false;
+            try
+            {
+                return cha.loadEnd
+                    && cha.objBody != null
+                    && cha.objBodyBone != null
+                    && cha.chaFile != null
+                    && cha.fileStatus != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string BuildHierarchyOrderKey(Transform t)
+        {
+            if (t == null) return "";
+            List<int> indices = new List<int>();
+            Transform cur = t;
+            while (cur != null)
+            {
+                indices.Add(cur.GetSiblingIndex());
+                cur = cur.parent;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = indices.Count - 1; i >= 0; i--)
+            {
+                if (sb.Length > 0) sb.Append('.');
+                sb.Append(indices[i].ToString("D5", CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
         private static List<ChaControl> FindAllActiveChaControls()
         {
             List<ChaControl> result = new List<ChaControl>();
-            ChaControl[] chars = UnityEngine.Object.FindObjectsOfType<ChaControl>();
-            if (chars == null || chars.Length == 0) return result;
-            for (int i = 0; i < chars.Length; i++)
+            HashSet<ChaControl> seen = new HashSet<ChaControl>();
+
+            // 1. Prefer CharaStudio scene object order (dicKey ascending) when Studio is active
+            try
             {
-                if (chars[i] != null && chars[i].isActiveAndEnabled && chars[i].gameObject.activeInHierarchy)
-                    result.Add(chars[i]);
+                if (Studio.Studio.IsInstance() && Studio.Studio.Instance != null && Studio.Studio.Instance.dicObjectCtrl != null)
+                {
+                    List<KeyValuePair<int, Studio.OCIChar>> studioList = new List<KeyValuePair<int, Studio.OCIChar>>();
+                    foreach (KeyValuePair<int, Studio.ObjectCtrlInfo> kv in Studio.Studio.Instance.dicObjectCtrl)
+                    {
+                        Studio.OCIChar oci = kv.Value as Studio.OCIChar;
+                        if (oci != null && oci.charInfo != null)
+                            studioList.Add(new KeyValuePair<int, Studio.OCIChar>(kv.Key, oci));
+                    }
+                    studioList.Sort(delegate(KeyValuePair<int, Studio.OCIChar> a, KeyValuePair<int, Studio.OCIChar> b)
+                    {
+                        return a.Key.CompareTo(b.Key);
+                    });
+                    for (int i = 0; i < studioList.Count; i++)
+                    {
+                        ChaControl c = studioList[i].Value.charInfo;
+                        if (IsValidInitializedChaControl(c) && seen.Add(c))
+                            result.Add(c);
+                    }
+                }
             }
-            if (result.Count == 0)
+            catch { }
+
+            // 2. Append any remaining initialized ChaControls in deterministic hierarchy order
+            ChaControl[] chars = UnityEngine.Object.FindObjectsOfType<ChaControl>();
+            if (chars != null && chars.Length > 0)
             {
+                List<KeyValuePair<string, ChaControl>> extra = new List<KeyValuePair<string, ChaControl>>();
                 for (int i = 0; i < chars.Length; i++)
                 {
-                    if (chars[i] != null) result.Add(chars[i]);
+                    ChaControl c = chars[i];
+                    if (c == null || seen.Contains(c)) continue;
+                    if (IsValidInitializedChaControl(c))
+                        extra.Add(new KeyValuePair<string, ChaControl>(BuildHierarchyOrderKey(c.transform), c));
+                }
+                extra.Sort(delegate(KeyValuePair<string, ChaControl> a, KeyValuePair<string, ChaControl> b)
+                {
+                    int cmp = string.CompareOrdinal(a.Key, b.Key);
+                    if (cmp != 0) return cmp;
+                    return a.Value.GetInstanceID().CompareTo(b.Value.GetInstanceID());
+                });
+                for (int i = 0; i < extra.Count; i++)
+                {
+                    if (seen.Add(extra[i].Value))
+                        result.Add(extra[i].Value);
+                }
+
+                // 3. Conservative fallback if loadEnd is false in a custom scene (still skip uninitialized objects)
+                if (result.Count == 0)
+                {
+                    List<KeyValuePair<string, ChaControl>> fallback = new List<KeyValuePair<string, ChaControl>>();
+                    for (int i = 0; i < chars.Length; i++)
+                    {
+                        ChaControl c = chars[i];
+                        if (c == null || !c.isActiveAndEnabled || !c.gameObject.activeInHierarchy) continue;
+                        if (c.objBody != null && c.objBodyBone != null && c.chaFile != null)
+                            fallback.Add(new KeyValuePair<string, ChaControl>(BuildHierarchyOrderKey(c.transform), c));
+                    }
+                    fallback.Sort(delegate(KeyValuePair<string, ChaControl> a, KeyValuePair<string, ChaControl> b)
+                    {
+                        int cmp = string.CompareOrdinal(a.Key, b.Key);
+                        if (cmp != 0) return cmp;
+                        return a.Value.GetInstanceID().CompareTo(b.Value.GetInstanceID());
+                    });
+                    for (int i = 0; i < fallback.Count; i++)
+                        result.Add(fallback[i].Value);
                 }
             }
             return result;
@@ -4323,7 +5570,7 @@ namespace KK_MayaExporter
 
         private string StartBridgeHandPresetsExport(int index, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting || _batchRunning) return "exporter busy";
+            if (IsExporterBusy()) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -4533,7 +5780,7 @@ namespace KK_MayaExporter
             int index, string mode, string folder, int offset, int limit,
             int group, int category, int no, float normTime, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting || _batchRunning) return "exporter busy";
+            if (IsExporterBusy()) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -5173,7 +6420,7 @@ namespace KK_MayaExporter
             float param1Override, float param2Override,
             BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting || _batchRunning) return "exporter busy";
+            if (IsExporterBusy()) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -5182,7 +6429,7 @@ namespace KK_MayaExporter
             SetBridgeState(false, "", "starting", "anime_clip", "", reqId);
             StartCoroutine(ExportAnimeClipRoutine(
                 _cachedChara, group, category, no,
-                fps > 0 ? fps : 30, maxFrames > 0 ? maxFrames : 120,
+                fps > 0 ? fps : 30, maxFrames > 0 ? maxFrames : 600,
                 startNorm, endNorm, speedOverride, patternOverride, param1Override, param2Override,
                 doneSignal, reqId
             ));
@@ -5205,6 +6452,10 @@ namespace KK_MayaExporter
             string outFile = "";
             int stateHash = 0;
             float clipLen = 1.5f;
+            float stateSpeed = 1f;
+            float animBodySpeed = 1f;
+            float effectiveDuration = 1.5f;
+            List<KeyValuePair<Behaviour, bool>> disabledStudioKins = new List<KeyValuePair<Behaviour, bool>>();
 
             // Read live Studio animation control parameters (and restore after sampling)
             float metaSpeed = 1f;
@@ -5269,6 +6520,42 @@ namespace KK_MayaExporter
             try
             {
                 snap = CaptureSnapshot(cha);
+
+                // Temporarily disable Studio FullBodyBipedIK / FKCtrl BEFORE T-Pose capture
+                // so LateUpdate does not pull restRots or sampled frames back to IK targets.
+                HashSet<Behaviour> seenKin = new HashSet<Behaviour>();
+                Behaviour[] allBeh = cha.GetComponentsInChildren<Behaviour>(true);
+                if (allBeh != null)
+                {
+                    for (int bi = 0; bi < allBeh.Length; bi++)
+                    {
+                        Behaviour b = allBeh[bi];
+                        if (b == null || seenKin.Contains(b)) continue;
+                        string tn = b.GetType().Name;
+                        if (tn == "FullBodyBipedIK" || tn == "FKCtrl" || tn == "IKExecutionOrder")
+                        {
+                            seenKin.Add(b);
+                            disabledStudioKins.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
+                            if (b.enabled) b.enabled = false;
+                        }
+                    }
+                }
+                if (ociChar != null)
+                {
+                    Type ocTk = ociChar.GetType();
+                    string[] kinMembers = new string[] { "finalIK", "fkCtrl" };
+                    for (int km = 0; km < kinMembers.Length; km++)
+                    {
+                        Behaviour kb = GetMemberValue(ocTk, ociChar, kinMembers[km]) as Behaviour;
+                        if (kb != null && !seenKin.Contains(kb))
+                        {
+                            seenKin.Add(kb);
+                            disabledStudioKins.Add(new KeyValuePair<Behaviour, bool>(kb, kb.enabled));
+                            if (kb.enabled) kb.enabled = false;
+                        }
+                    }
+                }
+
                 if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
             }
             catch (Exception ex) { err = ex; }
@@ -5300,12 +6587,16 @@ namespace KK_MayaExporter
                             PropertyInfo p2p = ocT.GetProperty("animeOptionParam2", BindingFlags.Public | BindingFlags.Instance);
                             if (p2p != null && p2p.CanWrite) { p2p.SetValue(ociChar, param2Override, null); metaOpt2 = param2Override; }
                         }
-                        if (speedOverride > 0.05f) metaSpeed = speedOverride;
                         if (group >= 0 && category >= 0 && no >= 0)
                         {
                             MethodInfo la = ocT.GetMethod("LoadAnime", BindingFlags.Public | BindingFlags.Instance);
                             if (la != null) la.Invoke(ociChar, new object[] { group, category, no, sNorm });
                         }
+                    }
+                    for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+                    {
+                        Behaviour kb = disabledStudioKins[ki].Key;
+                        if (kb != null && kb.enabled) kb.enabled = false;
                     }
                 }
                 catch (Exception ex) { err = ex; }
@@ -5320,14 +6611,25 @@ namespace KK_MayaExporter
                     {
                         AnimatorStateInfo st = cha.animBody.GetCurrentAnimatorStateInfo(0);
                         stateHash = st.fullPathHash;
+                        float stSpd = Mathf.Abs(st.speed * st.speedMultiplier);
+                        if (stSpd > 0.01f && stSpd < 100f) stateSpeed = stSpd;
+                        float abSpd = Mathf.Abs(cha.animBody.speed);
+                        if (abSpd > 0.01f && abSpd < 100f) animBodySpeed = abSpd;
                         AnimatorClipInfo[] clips = cha.animBody.GetCurrentAnimatorClipInfo(0);
                         if (clips != null && clips.Length > 0 && clips[0].clip != null && clips[0].clip.length > 0.1f)
-                            clipLen = Mathf.Clamp(clips[0].clip.length, 0.2f, 12.0f);
+                            clipLen = Mathf.Clamp(clips[0].clip.length, 0.2f, 30.0f);
                     }
                 }
                 catch { }
 
-                float segLen = clipLen * Mathf.Max(0.05f, eNorm - sNorm);
+                // Use the game's true playback speed (not UI speedOverride) to avoid double-scaling in Maya.
+                float effAnimeSpd = hasOciAnimeState
+                    ? ((origSpeed > 0.01f) ? origSpeed : 1f)
+                    : ((animBodySpeed > 0.01f) ? animBodySpeed : 1f);
+                metaSpeed = effAnimeSpd;
+                float totalRate = Mathf.Clamp(stateSpeed * effAnimeSpd, 0.05f, 20.0f);
+                effectiveDuration = Mathf.Clamp(clipLen / totalRate, 0.1f, 30.0f);
+                float segLen = effectiveDuration * Mathf.Max(0.05f, eNorm - sNorm);
                 int frameCount = Mathf.Clamp(Mathf.RoundToInt(segLen * fps), 6, maxFrames);
                 float restY = Mathf.Abs(restHipsPos.y) > 0.05f ? restHipsPos.y : 0.72f;
                 for (int fi = 0; err == null && fi < frameCount; fi++)
@@ -5345,6 +6647,11 @@ namespace KK_MayaExporter
                         {
                             cha.animBody.Play(stateHash, 0, normT);
                             cha.animBody.Update(0f);
+                        }
+                        for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+                        {
+                            Behaviour kb = disabledStudioKins[ki].Key;
+                            if (kb != null && kb.enabled) kb.enabled = false;
                         }
                     }
                     catch (Exception ex) { err = ex; break; }
@@ -5380,11 +6687,11 @@ namespace KK_MayaExporter
                     outFile = Path.Combine(animDir, stamp + "_" + SanitizeFileName(clipName) + ".json");
                     string metaJson = string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{\"group\":{0},\"category\":{1},\"no\":{2},\"groupName\":\"{3}\",\"categoryName\":\"{4}\",\"speed\":{5:F3},\"pattern\":{6},\"isLoop\":{7},\"optionParam1\":{8:F3},\"optionParam2\":{9:F3},\"optionVisible\":{10},\"startNorm\":{11:F3},\"endNorm\":{12:F3},\"clipLengthSec\":{13:F3}}}",
+                        "{{\"group\":{0},\"category\":{1},\"no\":{2},\"groupName\":\"{3}\",\"categoryName\":\"{4}\",\"speed\":{5:F3},\"stateSpeed\":{6:F3},\"pattern\":{7},\"isLoop\":{8},\"optionParam1\":{9:F3},\"optionParam2\":{10:F3},\"optionVisible\":{11},\"startNorm\":{12:F3},\"endNorm\":{13:F3},\"clipLengthSec\":{14:F3},\"effectiveDurationSec\":{15:F3}}}",
                         effGroup, effCat, effNo, EscapeJson(groupName), EscapeJson(catName),
-                        metaSpeed, metaPattern, metaForceLoop ? "true" : "false",
+                        metaSpeed, stateSpeed, metaPattern, metaForceLoop ? "true" : "false",
                         metaOpt1, metaOpt2, metaOptVis ? "true" : "false",
-                        sNorm, eNorm, clipLen
+                        sNorm, eNorm, clipLen, effectiveDuration
                     );
                     string json = string.Format(
                         CultureInfo.InvariantCulture,
@@ -5395,6 +6702,17 @@ namespace KK_MayaExporter
                     SetBridgeExtendedResult(animDir, outFile, frameJsons.Count, metaJson, "", reqId);
                 }
                 catch (Exception ex) { err = ex; }
+            }
+
+            // Always restore temporarily disabled Studio IK/FK components before restoring snapshot
+            for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+            {
+                try
+                {
+                    if (disabledStudioKins[ki].Key != null)
+                        disabledStudioKins[ki].Key.enabled = disabledStudioKins[ki].Value;
+                }
+                catch { }
             }
 
             if (hasOciAnimeState && ociChar != null)
@@ -5699,7 +7017,7 @@ namespace KK_MayaExporter
                         int cat = ParseQueryInt(query, "category", -1);
                         int no = ParseQueryInt(query, "no", -1);
                         int fps = ParseQueryInt(query, "fps", 30);
-                        int maxF = ParseQueryInt(query, "maxFrames", 120);
+                        int maxF = ParseQueryInt(query, "maxFrames", 600);
                         float sNorm = ParseQueryFloat(query, "startNorm", 0f);
                         float eNorm = ParseQueryFloat(query, "endNorm", 1f);
                         float spd = ParseQueryFloat(query, "speed", 0f);
@@ -5713,7 +7031,7 @@ namespace KK_MayaExporter
                             string startErr = RunOnMainThreadSync(delegate() { return StartBridgeAnimeClipExport(idx, grp, cat, no, fps, maxF, sNorm, eNorm, spd, pat, p1, p2, doneSignal, reqId); }, 10000);
                             if (!string.IsNullOrEmpty(startErr))
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
-                            else if (!doneSignal.WaitOne(180000))
+                            else if (!doneSignal.WaitOne(300000))
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"anime export timeout\"}";
                             else
                             {
@@ -5766,12 +7084,12 @@ namespace KK_MayaExporter
                         BridgeWaitHandle doneSignal = new BridgeWaitHandle();
                         try
                         {
-                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, slotsParam, doneSignal, reqId); }, 10000);
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, slotsParam, doneSignal, reqId); }, 30000);
                             if (!string.IsNullOrEmpty(startErr))
                             {
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
                             }
-                            else if (!doneSignal.WaitOne(120000))
+                            else if (!doneSignal.WaitOne(600000))
                             {
                                 SetBridgeState(false, "", "timeout", "", "character export timeout", reqId);
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"character export timeout\"}";
@@ -5808,12 +7126,12 @@ namespace KK_MayaExporter
                         BridgeWaitHandle doneSignal = new BridgeWaitHandle();
                         try
                         {
-                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal, reqId, includeInactive); }, 10000);
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal, reqId, includeInactive); }, 30000);
                             if (!string.IsNullOrEmpty(startErr))
                             {
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
                             }
-                            else if (!doneSignal.WaitOne(120000))
+                            else if (!doneSignal.WaitOne(600000))
                             {
                                 SetBridgeState(false, "", "timeout", "", "prop export timeout", reqId);
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"prop export timeout\"}";
@@ -5958,7 +7276,7 @@ namespace KK_MayaExporter
                 EscapeJson(PluginName),
                 EscapeJson(Version),
                 port,
-                (_isExporting || _batchRunning) ? "true" : "false",
+                IsExporterBusy() ? "true" : "false",
                 EscapeJson(reqId),
                 EscapeJson(activeTask),
                 EscapeJson(phase),
@@ -5966,7 +7284,7 @@ namespace KK_MayaExporter
                 EscapeJson(lastDir),
                 EscapeJson(lastErr),
                 expInactive ? "true" : "false",
-                _batchRunning ? "true" : "false"
+                (_batchRunning || _sceneBatchRunning) ? "true" : "false"
             );
         }
 
@@ -5974,7 +7292,8 @@ namespace KK_MayaExporter
         {
             T result = default(T);
             Exception captured = null;
-            using (ManualResetEvent mre = new ManualResetEvent(false))
+            BridgeWaitHandle wait = new BridgeWaitHandle();
+            try
             {
                 lock (_bridgeLock)
                 {
@@ -5982,11 +7301,15 @@ namespace KK_MayaExporter
                     {
                         try { result = fn(); }
                         catch (Exception ex) { captured = ex; }
-                        finally { mre.Set(); }
+                        finally { wait.Signal(); }
                     });
                 }
-                if (!mre.WaitOne(timeoutMs))
+                if (!wait.WaitOne(timeoutMs))
                     throw new TimeoutException("MainThread timeout");
+            }
+            finally
+            {
+                wait.CloseSafe();
             }
             if (captured != null) throw captured;
             return result;
@@ -6723,7 +8046,7 @@ namespace KK_MayaExporter
 
         private string StartBridgeCharacterExport(int index, string slotsParam, BridgeWaitHandle doneSignal, string reqId)
         {
-            if (_isExporting || _batchRunning) return "exporter busy";
+            if (IsExporterBusy()) return "exporter busy";
             RefreshActiveCharacter();
             if (_sceneCharas.Count == 0) return "no character in scene";
             if (index < 0 || index >= _sceneCharas.Count) index = 0;
@@ -6793,7 +8116,7 @@ namespace KK_MayaExporter
 
         private string StartBridgePropExport(int instanceId, BridgeWaitHandle doneSignal, string reqId, bool includeInactive)
         {
-            if (_isExporting || _batchRunning) return "exporter busy";
+            if (IsExporterBusy()) return "exporter busy";
             List<StudioPropEntry> props = CollectStudioPropEntries();
             StudioPropEntry target = null;
             for (int i = 0; i < props.Count; i++)

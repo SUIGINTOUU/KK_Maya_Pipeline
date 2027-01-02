@@ -18,6 +18,18 @@ def _lock_xform_attrs(node: str, attrs: Tuple[str, ...]) -> None:
         cmds.setAttr(f"{node}.{a}", lock=True, keyable=False, channelBox=False)
 
 
+def _disable_on_top(node: str) -> None:
+    if not node or not cmds.objExists(node):
+        return
+    shps = list(cmds.listRelatives(node, shapes=True, type="nurbsCurve", fullPath=True) or [])
+    shps.extend(cmds.listRelatives(node, allDescendents=True, type="nurbsCurve", fullPath=True) or [])
+    for shp in set(shps):
+        try:
+            cmds.setAttr(f"{shp}.alwaysDrawOnTop", 0)
+        except Exception:
+            pass
+
+
 def _gate_anticlip(face_ctrl: str, name: str, true_plug: Any, false_plug: Any) -> str:
     cnd = cmds.createNode("condition", name=sanitize_maya_name(name))
     cmds.setAttr(f"{cnd}.operation", 0)
@@ -93,11 +105,12 @@ def create_ctrlbox_2d_slider(
             cmds.setAttr(f"{shp}.template", 1)
     _add_template_label(label, (0.0, half + 0.55, 0.0), 0.28, frm, f"{name}_lbl")
     hdl = cmds.circle(name=name, normal=(0, 0, 1), radius=max(0.38, size * 0.14), ch=False)[0]
-    _set_color(hdl, col_idx, line_width=2.0, on_top=True)
+    _set_color(hdl, col_idx, line_width=2.0, on_top=False)
     hdl = cmds.ls(cmds.parent(hdl, frm)[0], long=True)[0]
     cmds.setAttr(f"{hdl}.translate", 0.0, 0.0, 0.0)
     cmds.transformLimits(hdl, tx=(-half, half), etx=(True, True), ty=(-half, half), ety=(True, True), tz=(0.0, 0.0), etz=(True, True))
     _lock_xform_attrs(hdl, ("tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
+    _disable_on_top(frm)
 
     out: Dict[str, Any] = {"handle": hdl, "frame": frm, "half": half}
     if mode == "quad":
@@ -124,13 +137,14 @@ def create_ctrlbox_1d_slider(name: str, label: str, local_pos: Tuple[float, floa
     cmds.setAttr(f"{rail}.overrideEnabled", 1); cmds.setAttr(f"{rail}.overrideDisplayType", 1)
 
     hdl = cmds.circle(name=name, normal=(0, 0, 1), radius=0.42, ch=False)[0]
-    _set_color(hdl, col_idx, line_width=2.0, on_top=True)
+    _set_color(hdl, col_idx, line_width=2.0, on_top=False)
     hdl = cmds.ls(cmds.parent(hdl, base_grp)[0], long=True)[0]
     cmds.setAttr(f"{hdl}.translate", 0.0, 0.0, 0.0); cmds.setAttr(f"{hdl}.rotate", 0.0, 0.0, 0.0)
     half = rail_height * 0.5
     cmds.transformLimits(hdl, ty=(-half, half) if bipolar else (0.0, rail_height), ety=(True, True))
     _lock_xform_attrs(hdl, ("tx", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
     _add_template_label(label, (0.0, -half - 0.75 if bipolar else -0.85, 0.0), 0.26, base_grp, name)
+    _disable_on_top(base_grp)
 
     res: Dict[str, Any] = {"handle": hdl, "group": base_grp, "half": half}
     if bipolar:
@@ -190,20 +204,26 @@ def wire_eye_size_sliders(prefix: str, ctrl: str, pos_l: Tuple[float, float, flo
     sl_r = create_ctrlbox_1d_slider(sanitize_maya_name(f"{prefix}_SLD_EyeSize_R"), "ESZ_R", pos_r, ctrl, 13, 2.2, bipolar=True)
 
     for side, sinfo in (("L", sl_l), ("R", sl_r)):
-        hdl, half = sinfo["handle"], sinfo["half"]
-        rv_cl = create_remap_driver(f"{hdl}.translateY", -half, half, 0.78, 1.0 + 0.22 * gap_info[f"ratio_{side}"], f"{prefix}_eszCl_{side}")
-        rv_fr = create_remap_driver(f"{hdl}.translateY", -half, half, 0.78, 1.30, f"{prefix}_eszFr_{side}")
-        sc_plug = _gate_anticlip(ctrl, f"{prefix}_eszGate_{side}", rv_cl, rv_fr)
+        # Two-piece mapping centered strictly at 0 -> 1.000: 1.0 + pos*up_gain - neg*0.22
+        up_gain = _gate_anticlip(ctrl, f"{prefix}_eszUpGate_{side}", 0.22 * gap_info[f"ratio_{side}"], 0.30)
+        md_d = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_eszDelta_{side}"))
+        cmds.connectAttr(sinfo["pos_plug"], f"{md_d}.input1X", force=True); cmds.connectAttr(up_gain, f"{md_d}.input2X", force=True)
+        cmds.connectAttr(sinfo["neg_plug"], f"{md_d}.input1Y", force=True); cmds.setAttr(f"{md_d}.input2Y", -0.22)
+        pma_sc = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_eszSc_{side}"))
+        cmds.setAttr(f"{pma_sc}.input1D[0]", 1.0); cmds.connectAttr(f"{md_d}.outputX", f"{pma_sc}.input1D[1]", force=True); cmds.connectAttr(f"{md_d}.outputY", f"{pma_sc}.input1D[2]", force=True)
+        sc_plug = f"{pma_sc}.output1D"
 
+        # Scale ONLY ONE eye bone per side (prefer eye orbit root, fallback to iris bone) on X/Y to prevent squared scaling & Z recession.
         for bname in (f"cf_J_Eye_rz_{side}", f"cm_J_Eye_rz_{side}", f"cf_J_hitomi_tx_{side}", f"cm_J_hitomi_tx_{side}"):
             jnt = bmap.get(bname)
-            if not jnt or not cmds.objExists(jnt) or any(cmds.getAttr(f"{jnt}.{a}", lock=True) for a in ("sx", "sy", "sz")) or any(cmds.listConnections(f"{jnt}.{a}", s=True, d=False) for a in ("scale", "sx", "sy", "sz")):
+            if not jnt or not cmds.objExists(jnt) or any(cmds.getAttr(f"{jnt}.{a}", lock=True) for a in ("sx", "sy")) or any(cmds.listConnections(f"{jnt}.{a}", s=True, d=False) for a in ("scale", "sx", "sy")):
                 continue
             rest_s = cmds.getAttr(f"{jnt}.scale")[0]
             md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_esz_{bname}"))
-            for ax, rv in zip(("X", "Y", "Z"), rest_s):
+            for ax, ch, rv in (("X", "scaleX", rest_s[0]), ("Y", "scaleY", rest_s[1])):
                 cmds.connectAttr(sc_plug, f"{md}.input1{ax}", force=True); cmds.setAttr(f"{md}.input2{ax}", float(rv))
-            cmds.connectAttr(f"{md}.output", f"{jnt}.scale", force=True)
+                cmds.connectAttr(f"{md}.output{ax}", f"{jnt}.{ch}", force=True)
+            break
 
         for _, (bs_node, name_map) in part_id_to_bs.items():
             for raw_n, alias in name_map.items():
@@ -250,6 +270,7 @@ def build_mod_fallback_and_ledger(prefix: str, char_name: str, ctrl: str, part_i
         cmds.setAttr(f"{fb_ctrl}.translate", fallback_pos[0], fallback_pos[1], fallback_pos[2])
         _lock_xform_attrs(fb_ctrl, ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v"))
         _add_template_label("MOD FALLBACK", (0.0, -1.05, 0.0), 0.24, fb_ctrl, f"{fb_name}_lbl")
+        _disable_on_top(fb_ctrl)
 
         for entry in fallback_entries:
             if added >= max_fallback_attrs:

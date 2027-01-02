@@ -1,86 +1,59 @@
-# KK_Maya_Pipeline — 恋活 (Koikatsu) 到 Maya 角色导出与自动绑定工具 (v5.1.0)
+# KK_Maya_Pipeline (v5.2.1)
 
-一个面向 **个人学习与技术交流** 的工具集，用来把 **恋活 (Koikatsu)** 里的角色、衣服、饰品、贴图、表情和动作，方便干净地导进 **Autodesk Maya 2027**（兼容 Maya 2022–2027），并自动搭好一套可直接 K 帧做动画的控制系统。
+一个把 **恋活 (Koikatsu)** 角色、衣服、饰品、贴图、表情和动作导进 **Autodesk Maya** 做动画的小工具（支持 Maya 2022–2027，主要在 Maya 2027 上测试）。仅供个人学习和技术交流使用。
 
-> **当前主线说明**：目前仅维护免插件内置的 **ADV-Style** 绑定主线；官方 AdvancedSkeleton（`rig_adv.py`）与 HumanIK（`rig_hik.py`）分支已冻结，不再继续迭代。
-
----
-
-## 这个插件能干什么？
-
-1. **游戏端一键导出（`KK_MayaExporter.dll` v5.0.2）**
-   - 在游戏 Maker 或 Studio 按 **`F7`** 即可导出当前角色（支持多服装槽位、MoreAccessories 20+ 扩展饰品、男/女体型、动态骨骼信息、表情形态键、以及多 UV 贴图）。
-   - 支持 **`KK_Stiletto`** 插件：自动读取鞋子预设里的高跟鞋俯仰角与脚趾回翘角（只导角度，不导游戏高度，避免和 Maya 单位换算冲突）。
-   - 支持 **`KK_Accessory_States`** 插件：自动把“脱衣/半脱时联动隐藏配套饰品”的规则一起导出来。
-   - 内置 **Live Bridge** 本地回环服务（默认端口 `17890`）：游戏开着时，Maya 可以直接连上来查看场景、抓姿势/手势、导出动作片段、同步机位和舞台布局。
-   - 支持 `BatchCardQueue` 批量队列读卡导出与统一的 8 字段 `fallback_ledger` 降级台账（老 Mod 缺字段时自动记录并跳过，不崩流程）。
-
-2. **Maya 端一键导入与自动绑定（`maya/kk_maya_pipeline` v5.1.0）**
-   - **身体控制绑定（ADV-Style 主线）**：脚底三层同心大圈 `Main` / `Main_Mid` / `Main_Inner`、真盆骨重心 `RootX_M`、躯干/脊柱/头 FK、双臂双腿 IK/FK 自由切换、脚部滚动（`FootRoll` / `ToeTap` / `HeelPivot`）、极向量 `Follow` 跟随开关、头部与大臂 `Global` 全局空间切换、以及手指握拳/张开总控。
-   - **高跟鞋自动贴地**：优先吃游戏导出的 `KK_Stiletto` 真实角度（老包自动回退鞋底几何估算）；通过隐藏组 `Main_HeelLift_GRP` 整体抬升角色和双脚 IK，三层地圈始终稳贴 `Y=0`，脚趾可逆回翘，并自动隐藏残留的紫色辅助线。
-   - **衣服穿脱与饰品联动**：`CTRL_Outfit` 支持整套服装切换与 9 类部位的「穿 / 半脱 / 脱下」，穿衣自动启用防穿模遮罩与乳头收平，半脱/脱下自动恢复；若导出包带 `accessoryStates`，自动用轻量原生节点联动隐藏配套饰品。
-   - **表情与私密细节控制**：3D 视口表情板 + Tab 3 Picker，左右眉/眼/嘴角完全独立不串扰；`CTRL_Intimate` 提供局部微调与呼吸蠕动控制（支持纯 DG 实时播放）。
-   - **材质与渲染**：VP2 二次元清爽肤色（修复发黑/透明异常）、Arnold `aiToon` 自动材质分档与 RTX 4060 预设（低显存自动回退 CPU）、以及一键高清拍屏（含可选 Z-Depth 深度图输出，结束后自动还原轻量视口）。
-   - **姿势/动作库与实用动画工具**：Tab 7 内置手势预设和常用全身 Pose（支持左右镜像、权重、中文显示、独立 Override 动画层、淡入淡出、抽稀与欧拉滤波）；Tab 8 集成一键捏穿模（ShotSculpt）、软肉压陷球（ContactSquish）、脱衣变形（cloth_undress）、惯性甩动烘焙（overlap_baker）、无缝空间/IK-FK 切换（anim_snap）与电影呼吸微晃相机（cam_playblast）。
+目前只维护免插件的内置 **ADV-Style** 绑定路线；旧的官方 AdvancedSkeleton 和 HumanIK 分支已停止更新。
 
 ---
 
-## v5.1.0 更新内容（Maya 端；导出器 DLL 保持 v5.0.2.0 无需重编）
+## 主要功能
 
-- **单脚高跟微调与快捷操作**：左右脚 `IKLeg_L/R` 支持独立 `HeelPitchOffset` / `ToeCounterOffset` 微调；导入面板新增「按基准还原高跟」与「一键归零平脚」按钮，并支持 Reference 角色自动识别与无损 `Reset T-Pose`。
-- **合入 v4.8.2 六项实用修复**：
-  - `shot_sculpt.py`：修复首次捏穿模后烘焙误报「未检测到顶点位移」；
-  - `cam_playblast.py`：呼吸微晃改绑外层 `SwayGRP`（相机本体可自由推拉 K 帧），Z-Depth 深度图自动隐藏 `eyeline`/`mayuge` 等透明贴片，默认分辨率升至 1080p；
-  - `cloth_undress.py`：下装 nCloth 将原蒙皮 `worldMesh[0]` 实时连入输入端，脱衣前完整跟随动作；
-  - `anim_snap.py`：补齐 `detect_space_attr`（兼容可撕乳贴 `AttachToHand` 等空间切换），并用 `bindPreMatrix` 读取站姿脚踝高度防悬空；
-  - `contact_squish.py`：改从 `Main`/`ROOT` 读取统一缩放并优先选 `cf_j_*` 骨骼，避免丰满体型 `cf_s_*` 非均匀缩放干扰；
-  - `ui_animator_tools.py`：修复「创建斥衣球」误读半径框问题，补齐双选挂载、空间切换中文下拉与 720p/1080p/2K 分辨率切换。
-- **绑定下拉框与多角色 Reference 修复**：无论本机是否装有官方 AdvancedSkeleton，绑定模式下拉框首位与默认均固定为内置 `ADV-Style`（已冻结的官方 ADV 与 HumanIK 移至末尾标明兼容保留）；Tab 2~7 全面支持无命名空间、单层及多层 Reference 命名空间（如 `CharA:`）扫描与操作。
-- **文档与日志清理**：统一去掉过时版本示例与不当措辞，补全目录说明。
+- **游戏端导出（`KK_MayaExporter.dll` v5.1.1.5）**
+  在 Maker 或 Studio 里按 `F7` 就能导出角色，支持多套衣服槽位、场景多角色按顺序批导、只导当前身上那一套、扩展饰品、动态骨骼、表情形态键，以及 `KK_Stiletto` 高跟鞋角度和 `KK_Accessory_States` 脱衣联动饰品规则。开着游戏时还能通过本地 Live Bridge 让 Maya 直接拉模型、抓姿势、导出动作片段和渲染配置。
+- **Maya 端自动绑定与控制（v5.2.1）**
+  导入后自动搭好全身控制器（脚底三层总控、盆骨重心、脊柱与四肢 IK/FK 切换、脚部滚转、手部/头部全局空间、高跟鞋自动贴地、头发裙摆次级 FK），自带头顶快捷总控、服装穿脱与防穿模控制、3D 视口表情板、私密细节微调、角色渲染描边，以及内置姿势/动作库和修型、脱衣、拍屏等常用动画小工具。
 
 ---
 
-## v5.0.2 主要修复了哪些 Bug？
+## v5.2.1 改了什么
 
-- **修复开启 `Global`（全局空间）后套用 Pose 姿态跑偏**：之前先归零控制器再算旋转，导致开启 `Global=10` 时头部与大臂丢失上游脊柱/锁骨旋转，且 `AutoClavicle` 产生耦合偏差。现在改为按目标世界矩阵反算局部欧拉角，并对锁骨与大臂做 5 轮交替收敛，实测 `Global=0` 与 `Global=10` 误差压到 `0.0000 cm / 0.0000°`。
-- **修复脚部 IK 模式下套用 Pose 脚位错位与膝盖极向量飞偏**：补齐了 `ankleDrv` 与 `ikLegH` 的位置偏移及 `orientConstraint.offset` 补偿；极向量改为「三点弯曲平面法向 + 膝/肘局部前向轴」混合防反折，并在 `IKLeg` 更新后重求值 `PoleLeg` 父空间再写入局部坐标（黄金对照脚踝/膝盖误差 `< 0.4 cm`、`< 0.6°`）。
-- **修复「恢复 T-Pose」在 IK 模式和动画层下失效**：补全双脚/双臂 IK 控制器、极向量与脚部滚转属性（`FootRoll` / `ToeTap` / `HeelPivot`）的归零；修复 `animLayer` 返回长属性名（`translateX` / `rotateX`）导致旧 Override 动画层未被识别静音的问题；恢复时完整保留 `IKFKBlend`、`.Global` 与高跟三圈着地状态（实测恢复误差 `0.0000 cm / 0.0000°`）。
-- **修复高跟鞋直接抬升 `Main.translateY` 导致地圈浮空**：改为统一走 `Main.HeelHeightOffset -> Main_HeelLift_GRP.translateY`，保持三层可见地圈稳贴 `Y=0`，并清理/隐藏残留紫色 `ikHandle` 辅助线。
-- **修复 Tab 7 不识别 Reference 角色与静默吞错**：支持识别 `CharA:` 等带命名空间的 Maya Reference 角色；所有操作报错均在状态栏、日志与弹窗中显性提示。
-- **修复导出 DLL 版本号显示为 `0.0.0.0` 与热重载漏模块**：给 C# 插件补上 `AssemblyVersion / FileVersion = 5.0.2.0`；在 `launch_kk_maya.py` 补齐 `face_contract_v5` 与 `face_adv_panel` 按依赖顺序热重载。
-- **修复导出端与早期版本的已知缺陷**：统一 `schemaVersion: "5.0.0"` 与 8 字段 `fallback_ledger`；修复 `pose_library.py` 渲染 JSON 参数名拼写错误与动作多帧率同步问题；修复 `importer.py` 初始 DQ 蒙皮误把 `cf_s_` 缩放骨纳入混合的问题；修复贴图缓存丢失 `alphaStats`、多服装槽重复导动态骨、对称双马尾误判重复发片等问题。
+这一版主要解决了一批日常 K 帧时最影响手感的崩溃和导出问题：
 
----
+- **播动画不再闪退或卡死**：把 IK 脊柱驱动曲线改成骨骼绑皮，修掉了 Maya 并行求值下按 `Alt+V` 播放闪退的问题；启动和导入时会自动关掉当前会话里有死循环 Bug 的 `deformer` 并行评估器（不改 Maya 全局偏好设置）。
+- **修掉高跟与 Mod 导致的姿势变形**：导出 T-Pose 时只认本体和脸部骨骼，不再被手套/饰品 Mod 的脏绑定矩阵拧歪小臂和手腕（`Axilya` 等角色已恢复正常）；导出动作片段前会先临时关掉 Studio 的 IK/FK 锁，解决钢管舞等动作手脚僵死不动的问题。
+- **拉取模型不再中途超时，导动画更快**：把游戏直连拉取超时放宽到 10 分钟，多套服装的大角色也能完整拉完；导入长动作时暂停视口重绘并缓存查询，速度比之前快 2 倍多，同时支持最长 600 帧、按 Maya 当前帧率自动换算速度、以及非实时播放提醒。
+- **面板与小工具补齐**：
+  - 渲染区新增一行角色描边开关和线宽调节，改完直接生效；
+  - 私处驱动区补齐后庭独立调节、预设和重建按钮，并补上 `anus_canal_geom` 热重载；
+  - 姿势/动作库现在兼容新 IK 脊柱（套用姿势或导动画会自动切回 FK 并支持单步撤销），扩展库右上角新增了 `🗑` 删除按钮，方便清理自己导入的条目（内置预设受保护不会误删）。
 
-## 未来展望（规划方向）
-
-1. **实机样本覆盖扩展**：收集并压测更多带真实 `KK_Stiletto` `.txt` 预设和 `KK_Accessory_States` 复杂规则的角色卡，继续完善特殊 Mod 的自动识别率。
-2. **导出与绑定提速**：进一步优化大骨骼角色（3000+ 骨）导入时的 `auto_skin` / `AutoFitBody` / `ClothesOffset` 计算耗时，缩短从游戏到 Maya 的等待时间。
-3. **表情与动捕体验打磨**：持续优化不同画风 Mod 脸模的眼眉防穿、口型衔接与跨角色表情迁移稳定性。
-4. **文档与社区协作**：完善常见问题排查与新手示例，欢迎通过 Issue 反馈具体报错日志或异常角色特征。
+> 本版已用 7 个不同复杂度的角色包跑通无头批量导入和双 Reference 复用测试，全部通过且零节点循环。
 
 ---
 
-## 快速上手
+## 怎么用
 
-1. **安装导出端**：把 `exporter/bin/KK_MayaExporter.dll` 复制到 `<游戏目录>\BepInEx\plugins\KK_MayaExporter.dll`，进游戏按 **`F7`** 导出角色到 `F:\KK\KKGAME\Export_Maya\`。
-2. **启动 Maya 端**：把 `maya/drag_drop_install.mel` 直接拖进 Maya 视口（或在 Python Script Editor 执行 `exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())`）。
-3. **详细说明**：见同目录下的 [使用教程.md](使用教程.md) 与清单契约 [MANIFEST_SCHEMA_V5.md](MANIFEST_SCHEMA_V5.md)。
+1. **安装游戏端**：把 `exporter/bin/KK_MayaExporter.dll` 复制到 `<游戏目录>\BepInEx\plugins\` 下，进游戏按 `F7` 打开面板即可导出。
+2. **安装 Maya 端**：把 `maya/drag_drop_install.mel` 直接拖进 Maya 视口，会自动打开面板并在工具架加上 `KK2Maya` 按钮（不想用了拖入 `maya/uninstall_kk_maya.mel` 即可卸载）。
+3. **更多细节**：日常操作步骤见 [使用教程.md](使用教程.md)，导出文件格式见 [MANIFEST_SCHEMA_V5.md](MANIFEST_SCHEMA_V5.md)。
 4. **自行编译导出端**：
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\exporter\build.ps1
    ```
-5. **自动化质检（单角色冒烟 / 多卡批量回归）**：
-   ```powershell
-   & "C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe" ".\tests\smoke_test_maya.py"
-   & "C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe" ".\tests\batch_regression_maya.py" "F:\KK\KKGAME\Export_Maya"
-   ```
 
 ---
 
-## 免责声明（请务必阅读）
+## 历史版本简记
 
-1. **仅限个人学习与技术交流**：本项目及其全部源代码、脚本与文档，仅供 3D 绑定、动画管线、图形学与插件开发方面的 **个人学习与技术交流使用**，**严禁用于任何商业用途、收费服务或二次打包售卖**。
-2. **成人内容提示（18+）**：由于工具适配的游戏及部分第三方 Mod 可能涉及成人/NSFW 角色与私密结构（如 `CTRL_Intimate` 相关功能），请仅在您已年满 18 周岁（或符合所在地法定成年年龄）且处于个人本地环境时使用；严禁用于制作、传播任何违法违规或侵犯他人权益的内容。
-3. **正版授权与版权归属**：本仓库 **不包含** 任何游戏本体、角色卡、模型、贴图、音频或第三方 Mod 资产。使用者需自行拥有正版游戏软件及对应资产的合法使用权，并自行遵守游戏厂商条款、Mod 作者许可及所在地法律法规。
-4. **无担保声明**：本项目按「现状（AS IS）」提供，作者不对任何因使用本工具导致的数据丢失、工程损坏、软件崩溃、游戏封禁或法律纠纷承担任何责任，使用前请务必备份好自己的角色卡和 Maya 工程文件。
+- **v5.2.0**：加入穿衣托胸差分（`ClothedBodyFit`）、隐藏未激活服装子网格、几何防穿模默认改为关闭（可按需手动开启）、场景全角色顺序批导、仅导当前服装、窗口防点击穿透、三节高跟、脊柱 IK/FK、自动掀裙、曲面 3D 表情板与真 FK 舌头。
+- **v5.1.0**：单脚高跟微调、一键平脚/还原高跟、默认绑定主线固定为内置 ADV-Style、全面支持 Maya Reference 命名空间，并修复捏穿模、电影相机、脱衣和斥衣球等问题。
+- **v5.0.2**：接入 `KK_Stiletto` 与 `KK_Accessory_States`，修好开启 `Global` 和脚部 IK 下套用 Pose 跑偏及恢复 T-Pose 失效的问题。
+
+---
+
+## 免责声明
+
+1. **仅限学习交流**：本工具仅供个人学习 3D 绑定、动画流程和插件开发使用，严禁用于任何商业用途、收费服务或二次打包售卖。
+2. **成人内容提示（18+）**：由于工具适配的游戏及部分 Mod 可能包含成人内容，请仅在年满法定成年年龄且处于个人本地环境时使用，不要用于制作或传播违法违规内容。
+3. **不含任何游戏资产**：本仓库只包含插件代码与文档，不包含任何游戏本体、角色卡、模型、贴图或第三方 Mod。请自行使用合法授权的正版游戏，并遵守相关 Mod 作者的许可要求。
+4. **使用风险自负**：工具按现状提供，使用前请备份好角色卡和 Maya 工程文件，作者不对因使用本工具造成的数据丢失、软件崩溃或纠纷承担责任。

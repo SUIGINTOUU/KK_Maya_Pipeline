@@ -33,6 +33,8 @@ from .controllers import (
     build_overhead_master_controller,
     build_tiered_prop_rig,
 )
+from .ctrl_facial_panel import build_facial_panel
+from .ctrl_skirt_lift import build_skirt_auto_lift
 from .kmesh_io import (
     DEFAULT_SCALE,
     KMeshData,
@@ -73,6 +75,8 @@ class ImportOptions:
     use_namespace: bool = False              # Optional per-character namespace isolation (guarded with try..finally)
     build_vp2_outlines: bool = False         # Optional VP2 inverted-hull toon outlines after import
     vp2_outline_thickness: float = 0.08      # Default VP2 outline thickness when build_vp2_outlines=True
+    build_skirt_auto_lift: bool = True       # Auto-lift skirt FK panels driven by thigh motion (pure DG)
+    build_facial_panel: bool = True          # 3D wireframe-sphere slider facial panel (unified with Biaoqing_Mianban)
 
 
 @dataclass
@@ -219,6 +223,23 @@ def _tag_part_v5_attrs(mesh_tr: str, part_meta: dict) -> None:
             cmds.setAttr(f"{mesh_tr}.kkWindingFlipped", bool(ns.get("windingFlipped", False)))
     except Exception:
         pass
+
+
+def _apply_export_inactive_guard(mesh_tr: str, part_meta: dict) -> None:
+    """Hide sub-meshes exported with active==False and tag kkExportInactive=True."""
+    if not mesh_tr or not cmds.objExists(mesh_tr):
+        return
+    if not bool(part_meta.get("active", True)):
+        cmds.setAttr(f"{mesh_tr}.visibility", 0)
+        if not cmds.attributeQuery("kkExportInactive", node=mesh_tr, exists=True):
+            cmds.addAttr(
+                mesh_tr,
+                longName="kkExportInactive",
+                attributeType="bool",
+                defaultValue=True,
+                keyable=False,
+            )
+        cmds.setAttr(f"{mesh_tr}.kkExportInactive", True)
 
 
 def _collect_winding_flipped_meshes(part_records: List[Tuple[dict, str]]) -> List[str]:
@@ -825,6 +846,28 @@ def _finalize_part_deformers(
                 pass
 
 
+def disable_unsafe_deformer_evaluator(log_cb=None) -> bool:
+    """Disable Maya's `deformer` parallel evaluator for the current session only (prevents Maya 2027.3 livelock).
+
+    Never modifies userPrefs.mel and keeps Parallel skeleton evaluation enabled.
+    """
+    try:
+        registered = cmds.evaluator(q=True) or []
+        if "deformer" not in registered:
+            return False
+        if bool(cmds.evaluator(name="deformer", q=True, enable=True)):
+            cmds.evaluator(name="deformer", enable=False)
+            msg = "[KK_Maya] 已自动关闭当前会话的 deformer 并行变形评估器，以防 Maya 2027.3 死循环卡死（不影响骨架并行求值与全局偏好）。"
+            if callable(log_cb):
+                log_cb(msg)
+            else:
+                print(msg)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def import_character(
     manifest_path: str,
     options: Optional[ImportOptions] = None,
@@ -1180,6 +1223,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
 
@@ -1194,6 +1238,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
 
@@ -1247,6 +1292,7 @@ def import_character(
                             )
                             if mtr:
                                 _tag_part_v5_attrs(mtr, p)
+                                _apply_export_inactive_guard(mtr, p)
                                 all_part_records.append((p, mtr))
                                 res.mesh_count += 1
                                 part_meshes.append(mtr)
@@ -1334,6 +1380,7 @@ def import_character(
                 res.outfit_ctrl = build_outfit_controller(
                     outfits_to_import, outfit_slot_groups, body_shaders, base_dir, root_grp, prefix,
                     bone_name_to_node=bone_name_to_node,
+                    body_tr=body_tr,
                 )
             except Exception as exc:
                 unified_ledger.append(make_imp_ledger_entry(
@@ -1546,10 +1593,73 @@ def import_character(
             if hits:
                 res.physics_ctrl = hits[0]
 
+        # 7.5 Mount Auto Skirt-Lift (pure DG) & 3D Wireframe-Sphere Facial Panel BEFORE Overhead Master
+        # so Kongzhiqi_Toushi covers all panel curves and Biaoqing_Mianban drives the new panel.
+        if getattr(opts, "build_skirt_auto_lift", True) and res.rig_main:
+            try:
+                res.extra["skirt_auto_lift"] = build_skirt_auto_lift(prefix, main_ctrl=res.rig_main)
+            except Exception as exc:
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_SKIRT_LIFT_WARN", prefix,
+                    f"自动抬腿顶裙挂载异常：{exc}", "skip_skirt_auto_lift",
+                    severity="warn", recoverable=True,
+                ))
+
+        old_face_board_off = on_face_info.get("board_off") if isinstance(on_face_info.get("board_off"), str) else None
+        fp_panel_root: Optional[str] = None
+        if getattr(opts, "build_facial_panel", True) and opts.build_face_ctrl and part_id_to_bs:
+            try:
+                face_mesh_list = [
+                    m_tr for _, _, m_tr, _, _, cat in base_records
+                    if str(cat).lower() == "head" and cmds.objExists(m_tr)
+                ]
+                if not face_mesh_list:
+                    seen_fm = set()
+                    for _, (bs_n, _) in part_id_to_bs.items():
+                        for m_cand in cmds.listConnections(f"{bs_n}.outputGeometry", s=False, d=True) or []:
+                            tr_hits = cmds.listRelatives(m_cand, parent=True, fullPath=True) or []
+                            tr_n = tr_hits[0] if tr_hits else m_cand
+                            if "o_body" not in tr_n.lower() and tr_n not in seen_fm and cmds.objExists(tr_n):
+                                seen_fm.add(tr_n)
+                                face_mesh_list.append(tr_n)
+                head_jnt = bone_name_to_node.get("cf_j_head") or bone_name_to_node.get("cm_j_head")
+                if "Official" in str(res.rig_type):
+                    has_existing_eye_aim = True
+                else:
+                    bare_p = prefix.split(":")[-1]
+                    ea_short = sanitize_maya_name(f"{bare_p}_CTRL_EyeAim")
+                    ea_hits = cmds.ls(ea_short, f"*:{ea_short}", type="transform", long=True) or []
+                    has_existing_eye_aim = any(h.startswith(root_grp + "|") for h in ea_hits) if root_grp else bool(ea_hits)
+                fp_res = build_facial_panel(
+                    prefix=prefix,
+                    head_joint=head_jnt,
+                    face_meshes=face_mesh_list,
+                    main_ctrl=res.rig_main,
+                    parent_group=root_grp,
+                    enable_eye_aim=(not has_existing_eye_aim),
+                    existing_target_pmas=on_face_info.get("target_pmas"),
+                    def_fade_pmas=on_face_info.get("def_fade_pmas"),
+                )
+                res.extra["facial_panel"] = fp_res
+                cand_root = fp_res.get("panel_root") if isinstance(fp_res, dict) else None
+                if isinstance(cand_root, str) and cmds.objExists(cand_root):
+                    fp_panel_root = cand_root
+                    if old_face_board_off and cmds.objExists(old_face_board_off):
+                        try:
+                            cmds.setAttr(f"{old_face_board_off}.visibility", 0)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                unified_ledger.append(make_imp_ledger_entry(
+                    "IMP_FACIAL_PANEL_WARN", prefix,
+                    f"3D 线条圆球表情面板挂载异常：{exc}", "keep_legacy_face_board",
+                    severity="warn", recoverable=True,
+                ))
+
         # 8. Overhead Pinyin Master Controller (`*_Touding_Zongkong`) above Head
         _timings["trunk_rig"] = round(_time.perf_counter() - _t0, 3)
         _t0 = _time.perf_counter()
-        face_board_off = on_face_info.get("board_off") if isinstance(on_face_info.get("board_off"), str) else None
+        face_board_off = fp_panel_root if fp_panel_root else old_face_board_off
         try:
             res.overhead_ctrl = build_overhead_master_controller(
                 prefix=prefix,
@@ -1569,6 +1679,8 @@ def import_character(
                 jnt_layer=lyr_jnt_deform,
                 char_name=char_name,
             )
+            if fp_panel_root and res.overhead_ctrl and cmds.attributeQuery("Biaoqing_Mianban", node=res.overhead_ctrl, exists=True):
+                cmds.setAttr(f"{res.overhead_ctrl}.Biaoqing_Mianban", True)
         except Exception as exc:
             unified_ledger.append(make_imp_ledger_entry(
                 "IMP_OVERHEAD_CTRL_FALLBACK", prefix,
@@ -1696,6 +1808,7 @@ def import_character(
         log(f"导入全部完成！骨骼: {res.bone_count}，网格: {res.mesh_count}，绑定: {res.rig_type}，台账: {len(dedup_ledger)} 条，根节点: {root_grp}")
         return res
     finally:
+        disable_unsafe_deformer_evaluator(log_cb=log)
         if _prev_em_mode and _prev_em_mode != "off":
             try:
                 cmds.evaluationManager(mode=_prev_em_mode)

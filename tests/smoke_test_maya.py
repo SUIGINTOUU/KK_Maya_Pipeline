@@ -25,6 +25,9 @@ DEFAULT_EXPORT_DIR = r"F:\KK\KKGAME\Export_Maya"
 
 
 def _find_any_manifest(root: str) -> str:
+    env_mf = os.environ.get("KK_SMOKE_MANIFEST", "").strip()
+    if env_mf and os.path.isfile(env_mf):
+        return env_mf
     if not os.path.isdir(root):
         return ""
     for entry in sorted(os.listdir(root), reverse=True):
@@ -253,13 +256,25 @@ def _run_ui_only_check():
     except ImportError:
         from PySide2 import QtWidgets
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    from kk_maya_pipeline.ui import KKMayaPipelineDialog
+    from kk_maya_pipeline.ui import KKMayaPipelineDialog, _INTIMATE_SCALE10_ATTRS
+    assert "AnusCanal_Dilate" in _INTIMATE_SCALE10_ATTRS, "AnusCanal_Dilate missing from _INTIMATE_SCALE10_ATTRS"
     dlg = KKMayaPipelineDialog(parent=None)
     try:
         assert dlg.tabs.count() == 8, f"Expected 8 tabs, got {dlg.tabs.count()}"
-        for w_n in ("btn_create_cinema_cam", "chk_pb_depth", "btn_tab8_hq_playblast", "dsb_pin_radius"):
-            assert hasattr(dlg, w_n), f"Missing Tab 8 widget: {w_n}"
+        for w_n in (
+            "btn_create_cinema_cam", "chk_pb_depth", "btn_tab8_hq_playblast", "dsb_pin_radius",
+            "chk_anus_auto", "chk_anus_vis", "sld_anus_radius",
+            "chk_anus_bp_enable", "sld_anus_bp_rate", "sld_anus_bp_amp",
+            "chk_anus_tweakers", "cmb_anus_cutout", "sld_anus_opacity", "sld_anus_glow",
+            "cmb_anus_preset", "btn_apply_anus_preset", "btn_sel_anus_chufa",
+            "btn_snap_anus_trig_tab2", "btn_rebuild_anus", "btn_snap_anus_trig",
+        ):
+            assert hasattr(dlg, w_n), f"Missing UI widget: {w_n}"
+        for a_n in ("AnusCanal_Dilate", "AnusEversion"):
+            assert a_n in dlg._intimate_sliders, f"Missing intimate slider: {a_n}"
         assert "radius_cm 为创建时参数" in dlg.dsb_pin_radius.toolTip()
+        assert dlg.sld_anus_glow.value() == 72, f"Expected sld_anus_glow default 72, got {dlg.sld_anus_glow.value()}"
+        assert "默认 0.72" in dlg.sld_anus_glow.toolTip(), f"Unexpected sld_anus_glow tooltip: {dlg.sld_anus_glow.toolTip()}"
         missing_tips = []
         for w in dlg.findChildren(QtWidgets.QWidget):
             if isinstance(w, (QtWidgets.QPushButton, QtWidgets.QCheckBox, QtWidgets.QComboBox, QtWidgets.QSlider, QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox, QtWidgets.QLineEdit)):
@@ -440,15 +455,17 @@ def main():
                 ],
             },
         }
-        for unit, expect_fps, expect_end in (("film", 24.0, 4.8), ("ntsc", 30.0, 6.0), ("ntscf", 60.0, 12.0)):
+        for unit, expect_fps, expect_frames, expect_end in (("film", 24.0, 6, 5.0), ("ntsc", 30.0, 7, 6.0), ("ntscf", 60.0, 13, 12.0)):
             cmds.currentUnit(time=unit)
             st = {}
             n_f = apply_animation_clip(prefix, clip, start_frame=0.0, loops=2, apply_expression=True, stats_out=st)
-            assert n_f == 7, f"{unit}: expected 7 frames (skip dup closing frame), got {n_f}"
+            assert n_f == expect_frames, f"{unit}: expected {expect_frames} integer frames (skip dup closing frame), got {n_f}"
             assert st.get("skipped_dup_frame") is True
+            assert st.get("aligned_integer_frames") is True
             assert abs(st.get("maya_fps", 0.0) - expect_fps) < 0.01
             assert abs(st.get("end_frame", 0.0) - expect_end) < 0.05, f"{unit}: end_frame={st.get('end_frame')} != {expect_end}"
-        # Single loop keeps all 4 frames
+        # Single loop at source 30fps keeps all 4 frames
+        cmds.currentUnit(time="ntsc")
         st1 = {}
         assert apply_animation_clip(prefix, clip, start_frame=0.0, loops=1, stats_out=st1) == 4
         assert st1.get("skipped_dup_frame") is False
@@ -545,6 +562,144 @@ def main():
 
     _run("8_shot_sculpt", _t8_shot_sculpt)
 
+    # 8b. Rear anus canal attributes, 4 APIs, o_body deformation, front/rear cutout isolation, cycles & X-ray
+    def _t8b_anus_canal_contract():
+        import maya.api.OpenMaya as om2
+        from kk_maya_pipeline import anus_canal_builder as acb, ctrl_intimate as ci
+        from kk_maya_pipeline.ui import _INTIMATE_SCALE10_ATTRS
+
+        assert "AnusCanal_Dilate" in _INTIMATE_SCALE10_ATTRS
+        for fn_name in (
+            "rebuild_anus_canal_for_character",
+            "snap_anus_trigger_to_target",
+            "select_anus_trigger",
+            "set_anus_animation_preset",
+        ):
+            assert callable(getattr(acb, fn_name)), f"Missing {fn_name} in anus_canal_builder"
+            assert callable(getattr(ci, fn_name)), f"Missing {fn_name} re-export in ctrl_intimate"
+
+        ic_hits = cmds.ls(f"{prefix}_CTRL_Intimate", f"*:{prefix}_CTRL_Intimate", type="transform", long=True) or []
+        assert ic_hits, f"CTRL_Intimate not found for {prefix}"
+        ic = ic_hits[0]
+
+        if state.get("synthetic"):
+            acb.rebuild_anus_canal_for_character(prefix=prefix, intimate_ctrl=ic)
+
+        req_attrs = (
+            "AnusCanal_Dilate", "AnusEversion", "Anus_Zidong_Kaihe",
+            "Anus_Chufa_BanJing", "Anus_Chufa_Xianshi",
+            "Anus_BreathPulse_Enable", "Anus_BreathPulse_Rate", "Anus_BreathPulse_Amp",
+            "ShowAnusTweakers", "AnusCutout_Mode",
+            "AnusCanal_Opacity", "AnusCanal_InnerGlow",
+        )
+        missing_attrs = [a for a in req_attrs if not cmds.attributeQuery(a, node=ic, exists=True)]
+        assert not missing_attrs, f"CTRL_Intimate missing rear attrs: {missing_attrs}"
+
+        # Verify AnusOpen=10 deforms o_body on real character imports
+        body_tr = state.get("body", "")
+        max_vtx_delta = 0.0
+        if not state.get("synthetic") and body_tr and cmds.objExists(body_tr):
+            shps = [
+                s for s in (cmds.listRelatives(body_tr, shapes=True, type="mesh", fullPath=True) or [])
+                if not cmds.getAttr(f"{s}.intermediateObject")
+            ]
+            if shps:
+                sel_m = om2.MSelectionList()
+                sel_m.add(shps[0])
+                dag = sel_m.getDagPath(0)
+                fn_m = om2.MFnMesh(dag)
+                orig_open = float(cmds.getAttr(f"{ic}.AnusOpen")) if cmds.attributeQuery("AnusOpen", node=ic, exists=True) else 0.0
+                cmds.setAttr(f"{ic}.AnusOpen", 0.0)
+                pts0 = fn_m.getPoints(om2.MSpace.kWorld)
+                cmds.setAttr(f"{ic}.AnusOpen", 10.0)
+                pts1 = fn_m.getPoints(om2.MSpace.kWorld)
+                cmds.setAttr(f"{ic}.AnusOpen", orig_open)
+                for p0, p1 in zip(pts0, pts1):
+                    d = (p1 - p0).length()
+                    if d > max_vtx_delta:
+                        max_vtx_delta = d
+                assert max_vtx_delta > 0.05, f"AnusOpen=10 did not deform o_body (max_vtx_delta={max_vtx_delta:.5f} cm)"
+
+        # Verify AnusCutout_Mode=0 does not interfere with front Canal_Cutout_Mode
+        if cmds.attributeQuery("Canal_Cutout_Mode", node=ic, exists=True):
+            orig_f = int(cmds.getAttr(f"{ic}.Canal_Cutout_Mode"))
+            orig_r = int(cmds.getAttr(f"{ic}.AnusCutout_Mode"))
+            cmds.setAttr(f"{ic}.Canal_Cutout_Mode", 1)
+            cmds.setAttr(f"{ic}.AnusCutout_Mode", 0)
+            assert int(cmds.getAttr(f"{ic}.Canal_Cutout_Mode")) == 1, "AnusCutout_Mode=0 altered Canal_Cutout_Mode!"
+            cmds.setAttr(f"{ic}.AnusCutout_Mode", 1)
+            cmds.setAttr(f"{ic}.Canal_Cutout_Mode", 0)
+            assert int(cmds.getAttr(f"{ic}.AnusCutout_Mode")) == 1, "Canal_Cutout_Mode=0 altered AnusCutout_Mode!"
+            cmds.setAttr(f"{ic}.Canal_Cutout_Mode", orig_f)
+            cmds.setAttr(f"{ic}.AnusCutout_Mode", orig_r)
+
+        # Verify animation presets + trigger select & snap
+        p_on = ci.set_anus_animation_preset(ic, "idle_pulse")
+        assert p_on["preset"] == "idle_pulse" and cmds.getAttr(f"{ic}.Anus_BreathPulse_Enable") is True
+        p_off = ci.set_anus_animation_preset(ic, "off")
+        assert p_off["preset"] == "off" and cmds.getAttr(f"{ic}.Anus_BreathPulse_Enable") is False
+
+        chufa = ci.select_anus_trigger(ic)
+        if not state.get("synthetic"):
+            assert chufa and cmds.objExists(chufa), "Anus_Chufa_LOC missing on real character"
+        if chufa and cmds.objExists(chufa):
+            tmp_loc = cmds.spaceLocator(name=f"{prefix}_SmokeAnusTarget_TMP")[0]
+            try:
+                cmds.xform(tmp_loc, ws=True, translation=(0.0, 88.0, -12.0))
+                assert ci.snap_anus_trigger_to_target(ic, tmp_loc) is True
+                assert bool(cmds.getAttr(f"{ic}.Anus_Zidong_Kaihe")) is True
+                assert bool(cmds.getAttr(f"{ic}.Anus_Chufa_Xianshi")) is True
+            finally:
+                for old_c in cmds.listConnections(chufa, s=True, d=False, type="constraint") or []:
+                    try:
+                        cmds.delete(old_c)
+                    except Exception:
+                        pass
+                if cmds.objExists(tmp_loc):
+                    cmds.delete(tmp_loc)
+                cmds.setAttr(f"{ic}.Anus_Zidong_Kaihe", False)
+                cmds.setAttr(f"{ic}.Anus_Chufa_Xianshi", False)
+
+        # Verify alwaysDrawOnTop == False on all non-intermediate nurbsCurve shapes under character root
+        root_grp = state.get("root", "")
+        if root_grp and cmds.objExists(root_grp):
+            bad_xray = []
+            for shp in cmds.listRelatives(root_grp, allDescendents=True, type="nurbsCurve", fullPath=True) or []:
+                if cmds.attributeQuery("intermediateObject", node=shp, exists=True) and cmds.getAttr(f"{shp}.intermediateObject"):
+                    continue
+                if cmds.attributeQuery("alwaysDrawOnTop", node=shp, exists=True) and cmds.getAttr(f"{shp}.alwaysDrawOnTop"):
+                    bad_xray.append(shp)
+            assert not bad_xray, f"alwaysDrawOnTop=True found on curves: {bad_xray[:5]}"
+
+        # Window 3 regression locks: AnusCanal_InnerGlow=0.72, 480 faces, eye rest scale, FP_Board_OFF X>=30cm
+        glow_def = float(cmds.getAttr(f"{ic}.AnusCanal_InnerGlow"))
+        assert abs(glow_def - 0.72) < 1e-4, f"Expected AnusCanal_InnerGlow default 0.72, got {glow_def}"
+        ac_hits = cmds.ls(f"{prefix}_AnusCanal_Geo", f"*:{prefix}_AnusCanal_Geo", type="transform", long=True) or []
+        if ac_hits:
+            n_faces = int(cmds.polyEvaluate(ac_hits[0], face=True) or 0)
+            assert n_faces == 480, f"Expected AnusCanal_Geo to have 480 faces, got {n_faces}"
+        for sd in ("L", "R"):
+            for ej in (f"cf_J_Eye_rz_{sd}", f"cm_J_Eye_rz_{sd}"):
+                hits = cmds.ls(f"{prefix}_{ej}", ej, f"*:{ej}", type="joint", long=True) or []
+                if hits:
+                    sc = cmds.getAttr(f"{hits[0]}.scale")[0]
+                    assert all(abs(float(v) - 1.0) < 1e-4 for v in sc), f"Rest eye scale drift on {hits[0]}: {sc}"
+            for hj in (f"cf_J_hitomi_tx_{sd}", f"cm_J_hitomi_tx_{sd}"):
+                hits = cmds.ls(f"{prefix}_{hj}", hj, f"*:{hj}", type="joint", long=True) or []
+                if hits:
+                    for sa in ("scale", "scaleX", "scaleY", "scaleZ"):
+                        conns = cmds.listConnections(f"{hits[0]}.{sa}", s=True, d=False) or []
+                        assert not conns, f"Unexpected scale input on {hits[0]}.{sa}: {conns}"
+        fp_hits = cmds.ls(f"{prefix}_FP_Board_OFF", f"*:{prefix}_FP_Board_OFF", type="transform", long=True) or []
+        if fp_hits:
+            fp_x = float(cmds.xform(fp_hits[0], q=True, ws=True, translation=True)[0])
+            assert abs(fp_x) >= 30.0, f"FP_Board_OFF X expected >= 30.0cm, got {fp_x:.2f}cm"
+
+        _check_cycle_free(cmds, "anus_canal")
+        print(f"PASS anus_canal_contract (attrs={len(req_attrs)}, max_body_delta={max_vtx_delta:.3f}cm)", flush=True)
+
+    _run("8b_anus_canal_contract", _t8b_anus_canal_contract)
+
     # 9. Clean playblast VP2 restore + hot-reload list + UI 8-tab build check
     def _t9_playblast_reload_and_ui():
         from kk_maya_pipeline.cam_playblast import run_clean_hd_playblast
@@ -553,9 +708,11 @@ def main():
 
         # Verify launch_kk_maya.py reloads all required v4.8.1 modules
         launcher_src = open(os.path.join(MAYA_ROOT, "launch_kk_maya.py"), encoding="utf-8").read()
-        for mod_n in ("heel_fix", "cloth_undress", "overlap_baker", "anim_snap", "shot_sculpt", "contact_squish", "cam_playblast", "ui_animator_tools"):
+        for mod_n in ("anus_canal_geom", "heel_fix", "cloth_undress", "overlap_baker", "anim_snap", "shot_sculpt", "contact_squish", "cam_playblast", "ui_animator_tools"):
             assert f"kk_maya_pipeline.{mod_n}" in launcher_src, f"launch_kk_maya.py missing {mod_n}"
             assert launcher_src.count(f"kk_maya_pipeline.{mod_n}") >= 2, f"launch_kk_maya.py missing reload entry for {mod_n}"
+        assert launcher_src.index("import kk_maya_pipeline.anus_canal_geom") < launcher_src.index("import kk_maya_pipeline.anus_canal_builder")
+        assert launcher_src.index("kk_maya_pipeline.anus_canal_geom,") < launcher_src.index("kk_maya_pipeline.anus_canal_builder,")
 
         # Static Qt redline on ui.py & ui_animator_tools.py
         for fn in ("ui.py", "ui_animator_tools.py"):

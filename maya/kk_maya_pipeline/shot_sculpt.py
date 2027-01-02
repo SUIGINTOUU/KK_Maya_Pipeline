@@ -334,6 +334,7 @@ def finish_shot_sculpt(fade_in: int = 6, fade_out: int = 6) -> Dict[str, Any]:
     saved_locks: List[Dict[str, Any]] = sess.get("saved_locks") or []
     restored_layers: List[str] = []
 
+    cmds.undoInfo(openChunk=True, chunkName="KK_FinishShotSculpt")
     try:
         if cmds.objExists(tr) and (not cmds.objExists(shp) or cmds.getAttr(f"{shp}.intermediateObject")):
             tr, shp = _resolve_mesh_pair(tr)
@@ -432,6 +433,7 @@ def finish_shot_sculpt(fade_in: int = 6, fade_out: int = 6) -> Dict[str, Any]:
         if saved_locks:
             _restore_locks(saved_locks)
         _restore_object_mode(tr)
+        cmds.undoInfo(closeChunk=True)
 
 
 def list_shot_sculpt_keys(mesh_tr: Optional[str] = None) -> List[Dict[str, Any]]:

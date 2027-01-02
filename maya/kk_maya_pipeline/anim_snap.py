@@ -262,36 +262,60 @@ def match_ik_fk_seamless(
     if cmds.namespace(exists=f"{prefix}_ADV"):
         return _match_official_adv_fk_ik(prefix, limb, to_ik=to_ik, keyframe=keyframe)
 
-    from .rig_adv_style import _find_char_ctrl, snap_adv_style_fk_ik
-    sw = _find_char_ctrl(prefix, f"{prefix}_FKIK{limb}")
+    from .rig_adv_style import _find_char_ctrl, _split_ns_prefix, snap_adv_style_fk_ik
+    _, bare_prefix = _split_ns_prefix(prefix)
+    limb_norm = "Spine_M" if limb in ("Spine", "Spine_M") else limb
+    sw = _find_char_ctrl(prefix, f"{bare_prefix}_FKIK{limb_norm}")
     if not sw or not cmds.attributeQuery("IKFKBlend", node=sw, exists=True):
         return False
 
     t_cur = float(cmds.currentTime(q=True))
-    side = limb.split("_")[-1]
-    is_arm = limb.startswith("Arm_")
+    is_spine = limb_norm == "Spine_M"
+    side = limb_norm.split("_")[-1]
+    is_arm = limb_norm.startswith("Arm_")
 
     cmds.undoInfo(openChunk=True, chunkName="KK_MatchIKFKSeamless")
     try:
+        if is_spine:
+            ik_targets = [
+                _find_char_ctrl(prefix, f"{bare_prefix}_{base}")
+                for base in ("IKSpineHip_M", "IKSpineMid_M", "IKSpineChest_M")
+            ]
+            fk_targets = [
+                _find_char_ctrl(prefix, f"{bare_prefix}_{base}")
+                for base in ("RootX_M", "FKSpine1_M", "FKSpine2_M", "FKChest_M")
+            ]
+        else:
+            ik_targets = [
+                _find_char_ctrl(prefix, f"{bare_prefix}_{'IKArm' if is_arm else 'IKLeg'}_{side}"),
+                _find_char_ctrl(prefix, f"{bare_prefix}_{'PoleArm' if is_arm else 'PoleLeg'}_{side}"),
+            ]
+            fk_names = ("FKShoulder", "FKElbow", "FKWrist") if is_arm else ("FKHip", "FKKnee", "FKAnkle")
+            fk_targets = [_find_char_ctrl(prefix, f"{bare_prefix}_{base}_{side}") for base in fk_names]
+
+        # Lock previous frame (t_cur - 1) before switching so pre-switch animation never drifts
+        if keyframe:
+            cmds.setKeyframe(sw, attribute="IKFKBlend", time=t_cur - 1.0)
+            for n in (ik_targets if to_ik else fk_targets):
+                if n:
+                    _key_tr(n, t_cur - 1.0)
+
         # Force starting blend opposite to requested target so snap_adv_style_fk_ik matches requested direction
         if to_ik:
             cmds.setAttr(f"{sw}.IKFKBlend", 0.0)
-            ok = snap_adv_style_fk_ik(prefix, limb)
+            ok = snap_adv_style_fk_ik(prefix, limb_norm)
             if ok and keyframe:
                 cmds.setKeyframe(sw, attribute="IKFKBlend", time=t_cur)
-                for cn in (f"{prefix}_{'IKArm' if is_arm else 'IKLeg'}_{side}", f"{prefix}_{'PoleArm' if is_arm else 'PoleLeg'}_{side}"):
-                    n = _find_char_ctrl(prefix, cn)
+                for n in ik_targets:
                     if n:
                         _key_tr(n, t_cur)
             return ok
         else:
             cmds.setAttr(f"{sw}.IKFKBlend", 1.0)
-            ok = snap_adv_style_fk_ik(prefix, limb)
+            ok = snap_adv_style_fk_ik(prefix, limb_norm)
             if ok and keyframe:
                 cmds.setKeyframe(sw, attribute="IKFKBlend", time=t_cur)
-                names = ("FKShoulder", "FKElbow", "FKWrist") if is_arm else ("FKHip", "FKKnee", "FKAnkle")
-                for base in names:
-                    n = _find_char_ctrl(prefix, f"{prefix}_{base}_{side}")
+                for n in fk_targets:
                     if n:
                         _key_tr(n, t_cur)
             return ok

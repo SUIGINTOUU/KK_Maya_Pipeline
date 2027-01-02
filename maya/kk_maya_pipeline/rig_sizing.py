@@ -85,6 +85,25 @@ def classify_anatomical_zone(
     return "leg_foot"
 
 
+def is_real_body_mesh(tr_full_path: str) -> bool:
+    """Return True only for the character's bare o_body mesh (never tights/bra/outfit meshes)."""
+    if not tr_full_path:
+        return False
+    short_low = tr_full_path.split("|")[-1].split(":")[-1].lower()
+    full_low = tr_full_path.lower()
+    if "o_body" not in short_low:
+        return False
+    if any(bad in full_low for bad in ("_outfits_grp", "_half", "_clothes_")):
+        return False
+    garment_bad = (
+        "tights", "allbody", "bra", "shorts", "panst", "socks", "top", "bot",
+        "suit", "swim", "wear", "outfit", "acc", "cloth", "glove", "shoe",
+    )
+    if any(k in short_low for k in garment_bad):
+        return False
+    return True
+
+
 def sample_body_mesh_points(geo_group: Optional[str]) -> List[Tuple[float, float, float]]:
     """Sample bare body/face skin vertices in world space via OpenMaya v2 MFnMesh.getPoints."""
     if not geo_group or not cmds.objExists(geo_group):
@@ -102,7 +121,7 @@ def sample_body_mesh_points(geo_group: Optional[str]) -> List[Tuple[float, float
         full_low = par[0].lower()
         short_low = full_low.split("|")[-1]
         is_body_or_face = (
-            ("o_body" in short_low)
+            is_real_body_mesh(par[0])
             or ("cf_o_face" in short_low)
             or ("cm_o_face" in short_low)
             or ("o_face" in short_low)
@@ -144,9 +163,9 @@ CTRL_RADIUS_CLAMPS: Dict[str, Tuple[float, float]] = {
     "torso_chest": (18.0, 24.5),
     "torso_neck": (8.0, 11.5),
     "torso_head": (14.5, 19.0),
-    "shoulder": (8.5, 12.5),
-    "elbow": (7.0, 10.5),
-    "wrist": (6.0, 9.0),
+    "shoulder": (5.5, 8.2),
+    "elbow": (4.8, 7.2),
+    "wrist": (4.2, 6.2),
     "ik_arm": (5.2, 7.0),
     "hip": (10.5, 14.5),
     "knee": (8.0, 11.5),
@@ -308,25 +327,79 @@ def measure_character_metrics(
     head_y = _jy("cf_j_head", "cm_j_head", "Head", "head")
     hips_y = _jy("cf_j_hips", "cm_j_hips", "Root", "Hips", "hips")
     chest_y = _jy("cf_j_spine03", "cm_j_spine03", "Chest", "chest")
-    foot_y = _jy("cf_j_toes_L", "cm_j_toes_L", "cf_j_leg03_L", "cm_j_leg03_L")
+    ankle_y = _jy("cf_j_leg03_L", "cm_j_leg03_L", "cf_j_leg03_R", "cm_j_leg03_R")
+    foot_j_y = _jy("cf_j_foot_L", "cm_j_foot_L", "cf_j_foot_R", "cm_j_foot_R")
+    toes_j_y = _jy("cf_j_toes_L", "cm_j_toes_L", "cf_j_toes_R", "cm_j_toes_R")
+    foot_y = toes_j_y if toes_j_y is not None else (foot_j_y if foot_j_y is not None else ankle_y)
     shd_lx = _jx("cf_j_arm00_L", "cm_j_arm00_L", "Shoulder_L")
     shd_rx = _jx("cf_j_arm00_R", "cm_j_arm00_R", "Shoulder_R")
 
-    geo_min_y, geo_max_y = None, None
+    # Compute foot_floor_y strictly from bare o_body foot vertices + visible active shoes (NEVER whole Geo_GRP bbox!)
     foot_floor_y = None
+    geo_max_y = None
     if geo_group and cmds.objExists(geo_group):
-        try:
-            bb = cmds.exactWorldBoundingBox(geo_group)
-            if bb[4] > bb[1] + 20.0:
-                geo_min_y, geo_max_y = float(bb[1]), float(bb[4])
-                foot_floor_y = float(bb[1])
-        except Exception:
-            pass
+        cand_min_ys: List[float] = []
+        shoe_kw = ("shoe", "heel", "boot", "sandal", "slipper")
+        for shp in cmds.listRelatives(geo_group, allDescendents=True, type="mesh", fullPath=True) or []:
+            try:
+                if cmds.getAttr(f"{shp}.intermediateObject"):
+                    continue
+                pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
+                if not pars:
+                    continue
+                tr = pars[0]
+                full_low = tr.lower()
+                short_low = full_low.split("|")[-1].split(":")[-1]
+                is_body = is_real_body_mesh(tr)
+                is_shoe = ("_outfits_grp" in full_low) and ("_half" not in full_low) and any(k in short_low for k in shoe_kw)
+                if not (is_body or is_shoe):
+                    continue
+                if is_shoe:
+                    cur = tr
+                    vis = True
+                    while cur and cur != geo_group:
+                        if cmds.attributeQuery("visibility", node=cur, exists=True) and not cmds.getAttr(f"{cur}.visibility"):
+                            vis = False
+                            break
+                        ps = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+                        cur = ps[0] if ps else ""
+                    if not vis:
+                        continue
+                sel = om2.MSelectionList()
+                sel.add(shp)
+                fn_m = om2.MFnMesh(sel.getDagPath(0))
+                mpts = fn_m.getPoints(om2.MSpace.kWorld)
+                if not mpts:
+                    continue
+                if is_body:
+                    max_y_b = max(float(p.y) for p in mpts)
+                    geo_max_y = max(geo_max_y, max_y_b) if geo_max_y is not None else max_y_b
+                if ankle_y is not None:
+                    lo_b = ankle_y - 18.0
+                    band_ys = [float(p.y) for p in mpts if lo_b <= float(p.y) <= ankle_y + 2.0]
+                    if band_ys:
+                        cand_min_ys.append(min(band_ys))
+                else:
+                    cand_min_ys.append(min(float(p.y) for p in mpts))
+            except Exception:
+                pass
+        if cand_min_ys:
+            raw_floor = min(cand_min_ys)
+            if ankle_y is not None:
+                foot_floor_y = max(ankle_y - 18.0, min(ankle_y, raw_floor))
+            else:
+                foot_floor_y = raw_floor
 
     if foot_floor_y is None:
-        foot_floor_y = max(0.0, (foot_y - 2.3)) if foot_y is not None else 0.0
+        ref_vals = [v for v in (foot_j_y, toes_j_y) if v is not None]
+        if ref_vals:
+            foot_floor_y = min(ref_vals) - 1.5
+        elif ankle_y is not None:
+            foot_floor_y = ankle_y - 6.0
+        else:
+            foot_floor_y = 0.0
 
-    base_y = foot_floor_y if foot_floor_y is not None else (foot_y if foot_y is not None else 0.0)
+    base_y = foot_floor_y
     if head_y is None:
         head_y = (geo_max_y - 18.0) if geo_max_y is not None else 142.0
     char_h = max(60.0, (head_y - base_y) * 1.15)

@@ -1,6 +1,7 @@
 """Lower-body intimate, nipple anti-clip, micro-tweaker, and proximity trigger controller."""
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional, Tuple
 
 import maya.cmds as cmds
@@ -139,6 +140,11 @@ def _scene_fps() -> float:
     return 24.0
 
 
+def _smooth01(t: float) -> float:
+    x = max(0.0, min(1.0, float(t)))
+    return x * x * (3.0 - 2.0 * x)
+
+
 def build_intimate_and_nipple_driver(
     bone_name_to_node: Dict[str, str],
     root_group: str,
@@ -170,7 +176,8 @@ def build_intimate_and_nipple_driver(
     vag_inner_br = _find_j("cf_J_Vagina_Inner_B_R")
     vag_root = _find_j("cf_J_Vagina_root")
     j_kokan = _find_j("cf_j_kokan", "cf_s_kokan", "cf_d_kokan")
-    j_ana = _find_j("cf_s_ana", "cf_j_ana")
+    j_ana_core = _find_j("cf_j_ana")
+    j_ana_skin = _find_j("cf_s_ana", "cf_j_ana")
     j_hips = _find_j("cf_j_hips", "cm_j_hips")
     j_nip_l = _find_j("cf_d_bnip01_L", "cf_j_bnip02root_L", "cf_s_bnip02_L", "cf_j_bnip02_L")
     j_nip_r = _find_j("cf_d_bnip01_R", "cf_j_bnip02root_R", "cf_s_bnip02_R", "cf_j_bnip02_R")
@@ -184,7 +191,7 @@ def build_intimate_and_nipple_driver(
     has_active_bs = _has_active_vagina_blendshape(part_id_to_bs)
     has_vag = has_vag_lr or has_inner or bool(vag_f) or bool(vag_b) or bool(j_kokan)
     has_nip = bool(j_nip_l or j_nip_r)
-    if not (has_vag or j_ana or has_nip):
+    if not (has_vag or j_ana_skin or has_nip):
         return None
 
     metrics = measure_character_metrics(bone_name_to_node)
@@ -203,7 +210,7 @@ def build_intimate_and_nipple_driver(
     pts = [(0, r_ic, 0), (r_ic * 0.85, 0, 0), (0, -r_ic, 0), (-r_ic * 0.85, 0, 0), (0, r_ic, 0)]
     ctrl_name = sanitize_maya_name(f"{prefix}_CTRL_Intimate")
     ctrl = cmds.curve(degree=1, point=pts, name=ctrl_name)
-    _set_color(ctrl, 20, line_width=2.0, on_top=True)
+    _set_color(ctrl, 20, line_width=2.0, on_top=False)
     ctrl = cmds.ls(cmds.parent(ctrl, off)[0], long=True)[0]
     cmds.setAttr(f"{ctrl}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{ctrl}.rotate", 0.0, 0.0, 0.0)
@@ -213,13 +220,27 @@ def build_intimate_and_nipple_driver(
     if char_name:
         tag_char_display_name(ctrl, char_name)
 
-    cmds.addAttr(ctrl, longName="VaginaOpen", niceName="私处整体开合", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ctrl, longName="Tongdao_Kaihe", niceName="内部通道扩张", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ctrl, longName="LabiaSpreadL", niceName="左侧单侧拨开", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ctrl, longName="LabiaSpreadR", niceName="右侧单侧拨开", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
-    cmds.addAttr(ctrl, longName="AnusOpen", niceName="后庭开合", attributeType="double", min=0.0, max=1.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="VaginaOpen", niceName="私处整体开合", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="Tongdao_Kaihe", niceName="内部通道扩张", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="LabiaSpreadL", niceName="左侧单侧拨开", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="LabiaSpreadR", niceName="右侧单侧拨开", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="AnusOpen", niceName="后庭开合", attributeType="double", min=0.0, max=10.0, defaultValue=0.0, keyable=True)
+    cmds.addAttr(ctrl, longName="AnusOpenMode", niceName="后庭开合模式", attributeType="enum", enumName="SphincterTwist:Normal", defaultValue=0, keyable=True)
     cmds.addAttr(ctrl, longName="NipplePush", niceName="乳头挺立内收", attributeType="double", min=-1.0, max=1.0, defaultValue=0.0, keyable=True)
     cmds.addAttr(ctrl, longName="ShowTweakers", niceName="显示私处微调控", attributeType="bool", defaultValue=False, keyable=True)
+
+    def _norm01(attr: str, tag: str) -> str:
+        md_n = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_{tag}_norm01MD"))
+        cmds.setAttr(f"{md_n}.operation", 2)
+        cmds.connectAttr(f"{ctrl}.{attr}", f"{md_n}.input1X", force=True)
+        cmds.setAttr(f"{md_n}.input2X", 10.0)
+        return f"{md_n}.outputX"
+
+    vag_open_01 = _norm01("VaginaOpen", "vagOpen")
+    tongdao_01 = _norm01("Tongdao_Kaihe", "tongdao")
+    labia_l_01 = _norm01("LabiaSpreadL", "labiaL")
+    labia_r_01 = _norm01("LabiaSpreadR", "labiaR")
+    anus_01 = _norm01("AnusOpen", "anusOpen")
 
     tweak_grp = cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IntimateTweakers_GRP"), parent=root_group)
     tweak_grp = f"{root_group}|{tweak_grp.split('|')[-1]}"
@@ -254,7 +275,7 @@ def build_intimate_and_nipple_driver(
             jpos = cmds.xform(jnt, q=True, ws=True, translation=True)
             cmds.xform(tw_off, ws=True, translation=jpos)
             tw_ctrl = cmds.circle(name=sanitize_maya_name(f"{prefix}_{tag}_TWK"), normal=(0, 0, 1), radius=0.45 * hs, ch=False)[0]
-            _set_color(tw_ctrl, 20, line_width=1.4, on_top=True)
+            _set_color(tw_ctrl, 20, line_width=1.4, on_top=False)
             tw_ctrl = cmds.ls(cmds.parent(tw_ctrl, tw_off)[0], long=True)[0]
             cmds.setAttr(f"{tw_ctrl}.translate", 0.0, 0.0, 0.0)
             cmds.connectAttr(f"{tw_ctrl}.translate", f"{pma}.input3D[2]", force=True)
@@ -284,7 +305,7 @@ def build_intimate_and_nipple_driver(
         jpos = cmds.xform(jnt, q=True, ws=True, translation=True)
         cmds.xform(tw_off, ws=True, translation=jpos)
         tw_ctrl = cmds.circle(name=sanitize_maya_name(f"{prefix}_{tag}_TWK"), normal=(0, 0, 1), radius=0.45 * hs, ch=False)[0]
-        _set_color(tw_ctrl, 20, line_width=1.4, on_top=True)
+        _set_color(tw_ctrl, 20, line_width=1.4, on_top=False)
         tw_ctrl = cmds.ls(cmds.parent(tw_ctrl, tw_off)[0], long=True)[0]
         cmds.setAttr(f"{tw_ctrl}.translate", 0.0, 0.0, 0.0)
         cmds.connectAttr(f"{tw_ctrl}.translate", f"{pma}.input3D[1]", force=True)
@@ -338,7 +359,7 @@ def build_intimate_and_nipple_driver(
     cmds.setAttr(f"{anchor_loc}.visibility", 0)
 
     chufa_loc = cmds.spaceLocator(name=sanitize_maya_name(f"{prefix}_Tongdao_Chufa_LOC"))[0]
-    _set_color(chufa_loc, 9, line_width=2.0, on_top=True)
+    _set_color(chufa_loc, 9, line_width=2.0, on_top=False)
     cmds.xform(chufa_loc, ws=True, t=(0.0, pelvis_y - 4.0 * hs, 18.0 * hs))
     cmds.parent(chufa_loc, root_group)
     cmds.connectAttr(f"{ctrl}.Chufa_Xianshi", f"{chufa_loc}.visibility", force=True)
@@ -403,15 +424,15 @@ def build_intimate_and_nipple_driver(
     teardrop = [0.18, 0.78, 1.00, 0.82, 0.16]
     ev_roll = [1.5, 8.5, 11.5, 8.5, 1.5]
     side_eff_plugs: Dict[str, str] = {}
-    for side, j_list, spread_attr, sign_x in (
-        ("L", vag_l, "LabiaSpreadL", 1.0),
-        ("R", vag_r, "LabiaSpreadR", -1.0),
+    for side, j_list, spread_plug, sign_x in (
+        ("L", vag_l, labia_l_01, 1.0),
+        ("R", vag_r, labia_r_01, -1.0),
     ):
         if not any(j_list):
             continue
         pma_s = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_vagSum_{side}"))
-        cmds.connectAttr(f"{ctrl}.VaginaOpen", f"{pma_s}.input1D[0]", force=True)
-        cmds.connectAttr(f"{ctrl}.{spread_attr}", f"{pma_s}.input1D[1]", force=True)
+        cmds.connectAttr(vag_open_01, f"{pma_s}.input1D[0]", force=True)
+        cmds.connectAttr(spread_plug, f"{pma_s}.input1D[1]", force=True)
         cmds.connectAttr(auto_open_plug, f"{pma_s}.input1D[2]", force=True)
         if lip_pulse_plug:
             cmds.connectAttr(lip_pulse_plug, f"{pma_s}.input1D[3]", force=True)
@@ -434,7 +455,7 @@ def build_intimate_and_nipple_driver(
                 )
 
     pma_fb = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_vagFBSum"))
-    cmds.connectAttr(f"{ctrl}.VaginaOpen", f"{pma_fb}.input1D[0]", force=True)
+    cmds.connectAttr(vag_open_01, f"{pma_fb}.input1D[0]", force=True)
     cmds.connectAttr(auto_open_plug, f"{pma_fb}.input1D[1]", force=True)
     if lip_pulse_plug:
         cmds.connectAttr(lip_pulse_plug, f"{pma_fb}.input1D[2]", force=True)
@@ -455,8 +476,8 @@ def build_intimate_and_nipple_driver(
 
     # 1.5 Internal Vaginal Canal Dilation & Deep-Pocket Inner_* Spread (opens 473 inner vertices on 9,727-vert bodies!)
     pma_c = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_canalSum"))
-    cmds.connectAttr(f"{ctrl}.VaginaOpen", f"{pma_c}.input1D[0]", force=True)
-    cmds.connectAttr(f"{ctrl}.Tongdao_Kaihe", f"{pma_c}.input1D[1]", force=True)
+    cmds.connectAttr(vag_open_01, f"{pma_c}.input1D[0]", force=True)
+    cmds.connectAttr(tongdao_01, f"{pma_c}.input1D[1]", force=True)
     cmds.connectAttr(auto_open_plug, f"{pma_c}.input1D[2]", force=True)
     if lip_pulse_plug:
         cmds.connectAttr(lip_pulse_plug, f"{pma_c}.input1D[3]", force=True)
@@ -519,17 +540,30 @@ def build_intimate_and_nipple_driver(
                         except Exception:
                             pass
 
-    # 2. Anus smooth dilation
-    if j_ana:
-        rest_s = cmds.getAttr(f"{j_ana}.scale")[0]
-        md_a = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_anaScaleMD"))
-        for ax, mult in (("X", 0.85), ("Y", 0.85), ("Z", 0.45)):
-            cmds.connectAttr(f"{ctrl}.AnusOpen", f"{md_a}.input1{ax}", force=True)
-            cmds.setAttr(f"{md_a}.input2{ax}", mult)
-        pma_a = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_anaScalePMA"))
-        cmds.setAttr(f"{pma_a}.input3D[0]", rest_s[0], rest_s[1], rest_s[2], type="double3")
-        cmds.connectAttr(f"{md_a}.output", f"{pma_a}.input3D[1]", force=True)
-        cmds.connectAttr(f"{pma_a}.output3D", f"{j_ana}.scale", force=True)
+    # 2. Refined rear surface rig (trigger + real-FPS BreathPulse + 4 pre-skin BS + 4 soft rim tweakers)
+    from .anus_canal_geom import build_anus_surface_rig, ensure_anus_ctrl_attrs
+    ensure_anus_ctrl_attrs(ctrl, hs)
+    if j_ana_skin:
+        anus_surf = build_anus_surface_rig(
+            root_group=root_group,
+            part_id_to_bs=part_id_to_bs,
+            bone_name_to_node=bone_name_to_node,
+            geo_group=root_group,
+            prefix=prefix,
+            ctrl=ctrl,
+            hs=hs,
+        )
+        anus_bs_ok = bool(anus_surf.get("bs_ok"))
+        if not anus_bs_ok:
+            rest_s = cmds.getAttr(f"{j_ana_skin}.scale")[0]
+            md_a = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_anaScaleMD"))
+            for ax, mult in (("X", 0.45), ("Y", 0.30), ("Z", 0.35)):
+                cmds.connectAttr(anus_01, f"{md_a}.input1{ax}", force=True)
+                cmds.setAttr(f"{md_a}.input2{ax}", mult)
+            pma_a = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_anaScalePMA"))
+            cmds.setAttr(f"{pma_a}.input3D[0]", rest_s[0], rest_s[1], rest_s[2], type="double3")
+            cmds.connectAttr(f"{md_a}.output", f"{pma_a}.input3D[1]", force=True)
+            cmds.connectAttr(f"{pma_a}.output3D", f"{j_ana_skin}.scale", force=True)
 
     # 3. Nipple Auto-Flatten
     auto_flat_plug = None
@@ -631,3 +665,11 @@ def snap_intimate_trigger_to_target(intimate_ctrl: str, target_node: str) -> boo
         if cmds.attributeQuery(a, node=intimate_ctrl, exists=True):
             cmds.setAttr(f"{intimate_ctrl}.{a}", 1)
     return True
+
+
+from .anus_canal_builder import (  # noqa: E402,F401
+    rebuild_anus_canal_for_character,
+    select_anus_trigger,
+    set_anus_animation_preset,
+    snap_anus_trigger_to_target,
+)
