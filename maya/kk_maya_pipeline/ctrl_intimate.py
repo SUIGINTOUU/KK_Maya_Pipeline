@@ -145,216 +145,6 @@ def _smooth01(t: float) -> float:
     return x * x * (3.0 - 2.0 * x)
 
 
-def _find_body_mesh_and_bs(
-    root_group: str,
-    part_id_to_bs: Optional[Dict[str, Tuple[str, Dict[str, str]]]],
-) -> Tuple[Optional[str], Optional[str]]:
-    """Locate bare `o_body` mesh transform and its pre-skin blendShape (if any)."""
-    cands: List[Tuple[int, str, str]] = []
-    if root_group and cmds.objExists(root_group):
-        for tr in cmds.listRelatives(root_group, allDescendents=True, type="transform", fullPath=True) or []:
-            short = tr.split("|")[-1].lower()
-            if "o_body" not in short or "dankon" in short or "dan_f" in short:
-                continue
-            shps = [
-                s for s in (cmds.listRelatives(tr, shapes=True, type="mesh", fullPath=True) or [])
-                if not cmds.getAttr(f"{s}.intermediateObject")
-            ]
-            if shps:
-                cands.append((cmds.polyEvaluate(shps[0], vertex=True) or 0, tr, shps[0]))
-    if not cands:
-        return (None, None)
-    cands.sort(key=lambda it: -it[0])
-    _, body_tr, body_shp = cands[0]
-
-    # Prefer pre-skin blendShape upstream of skinCluster (never post-skin ShotSculpt_BS)
-    skins = [n for n in (cmds.listHistory(body_shp, pruneDagObjects=True) or []) if cmds.nodeType(n) == "skinCluster"]
-    hist = cmds.listHistory(skins[0], pruneDagObjects=True) if skins else (cmds.listHistory(body_shp, pruneDagObjects=True) or [])
-    bs_nodes = [n for n in (hist or []) if cmds.nodeType(n) == "blendShape" and "shotsculpt" not in n.lower()]
-    if bs_nodes:
-        return (body_tr, bs_nodes[0])
-    if part_id_to_bs:
-        for _, (bs_node, _) in part_id_to_bs.items():
-            if bs_node and cmds.objExists(bs_node) and "shotsculpt" not in bs_node.lower():
-                geos = cmds.blendShape(bs_node, q=True, geometry=True) or []
-                for g in geos:
-                    g_full = (cmds.ls(g, long=True) or [g])[0]
-                    if g_full == body_shp or g_full == body_tr:
-                        return (body_tr, bs_node)
-    return (body_tr, None)
-
-
-def _get_clean_shape_orig_points(body_tr: str):
-    """Read undeformed object-space vertices from the upstream intermediate ShapeOrig."""
-    import maya.api.OpenMaya as om2
-    shps = cmds.listRelatives(body_tr, shapes=True, type="mesh", fullPath=True) or []
-    inter = [s for s in shps if cmds.getAttr(f"{s}.intermediateObject")]
-    active = [s for s in shps if not cmds.getAttr(f"{s}.intermediateObject")]
-    if not active:
-        return None
-    sel_a = om2.MSelectionList()
-    sel_a.add(active[0])
-    fn_act = om2.MFnMesh(sel_a.getDagPath(0))
-    expected = fn_act.numVertices
-    if inter:
-        def _rank(shp: str) -> Tuple[int, int, str]:
-            has_out = bool(
-                cmds.listConnections(f"{shp}.outMesh", s=False, d=True)
-                or cmds.listConnections(f"{shp}.worldMesh", s=False, d=True)
-            )
-            return (0 if has_out else 1, 0 if "orig" in shp.split("|")[-1].lower() else 1, shp)
-
-        for shp in sorted(inter, key=_rank):
-            try:
-                sel_o = om2.MSelectionList()
-                sel_o.add(shp)
-                pts = om2.MFnMesh(sel_o.getDagPath(0)).getPoints(om2.MSpace.kObject)
-                if len(pts) == expected:
-                    return pts
-            except Exception:
-                continue
-    return fn_act.getPoints(om2.MSpace.kObject)
-
-
-def _inject_sparse_bs_target(
-    bs_node: str,
-    target_name: str,
-    deltas_obj: List[Tuple[int, float, float, float]],
-) -> Optional[str]:
-    """Create or overwrite a sparse pre-skin blendShape target without duplicating meshes."""
-    if not deltas_obj:
-        return None
-    aliases = cmds.aliasAttr(bs_node, q=True) or []
-    w_idx: Optional[int] = None
-    for k in range(0, len(aliases), 2):
-        if aliases[k] == target_name and "[" in aliases[k + 1] and "]" in aliases[k + 1]:
-            try:
-                w_idx = int(aliases[k + 1].split("[")[-1].split("]")[0])
-            except Exception:
-                pass
-    if w_idx is None:
-        existing = cmds.getAttr(f"{bs_node}.weight", multiIndices=True) or []
-        w_idx = (max(existing) + 1) if existing else 0
-        cmds.setAttr(f"{bs_node}.weight[{w_idx}]", 0.0)
-        cmds.aliasAttr(target_name, f"{bs_node}.w[{w_idx}]")
-    else:
-        for src in cmds.listConnections(f"{bs_node}.{target_name}", s=True, d=False, plugs=True) or []:
-            try:
-                cmds.disconnectAttr(src, f"{bs_node}.{target_name}")
-            except Exception:
-                pass
-        cmds.setAttr(f"{bs_node}.{target_name}", 0.0)
-
-    item = f"{bs_node}.inputTarget[0].inputTargetGroup[{w_idx}].inputTargetItem[6000]"
-    pts_payload = [(dx, dy, dz, 1.0) for _, dx, dy, dz in deltas_obj]
-    comp_payload = [f"vtx[{vid}]" for vid, _, _, _ in deltas_obj]
-    cmds.setAttr(f"{item}.inputPointsTarget", len(pts_payload), *pts_payload, type="pointArray")
-    cmds.setAttr(f"{item}.inputComponentsTarget", len(comp_payload), *comp_payload, type="componentList")
-    return f"{bs_node}.{target_name}"
-
-
-def _build_anus_preshin_blendshapes(
-    root_group: str,
-    part_id_to_bs: Optional[Dict[str, Tuple[str, Dict[str, str]]]],
-    prefix: str,
-    ctrl: str,
-    anus_norm_plug: str,
-    j_ana_pos: str,
-    vag_b: Optional[str],
-    hs: float,
-) -> bool:
-    """Build clean ShapeOrig pre-skin dual-mode anus BlendShapes (`Sphincter` & `Normal`)."""
-    try:
-        import maya.api.OpenMaya as om2
-        body_tr, bs_node = _find_body_mesh_and_bs(root_group, part_id_to_bs)
-        if not body_tr:
-            return False
-        pts_obj = _get_clean_shape_orig_points(body_tr)
-        if pts_obj is None or len(pts_obj) == 0:
-            return False
-        m_ws = om2.MMatrix(cmds.xform(body_tr, q=True, ws=True, matrix=True))
-        m_inv = m_ws.inverse()
-        ap = cmds.xform(j_ana_pos, q=True, ws=True, translation=True)
-        ax, ay, az = float(ap[0]), float(ap[1]), float(ap[2])
-
-        r_lat = 0.95 * hs
-        r_back = 0.95 * hs
-        max_fwd = 0.85 * hs
-        if vag_b and cmds.objExists(vag_b):
-            vz_b = float(cmds.xform(vag_b, q=True, ws=True, translation=True)[2])
-            max_fwd = max(0.38 * hs, min(0.85 * hs, 0.58 * max(0.0, vz_b - az)))
-
-        deltas_norm: List[Tuple[int, float, float, float]] = []
-        deltas_sph: List[Tuple[int, float, float, float]] = []
-        for vid, p_o in enumerate(pts_obj):
-            p_w = p_o * m_ws
-            dx, dy, dz = p_w.x - ax, p_w.y - ay, p_w.z - az
-            if abs(dy) >= 1.10 * hs:
-                continue
-            r_z = max_fwd if dz > 0.0 else r_back
-            u = math.sqrt((dx / max(1e-5, r_lat)) ** 2 + (dz / max(1e-5, r_z)) ** 2)
-            if u >= 1.0:
-                continue
-            y_off = abs(dy - 0.15 * hs)
-            y_fall = 1.0 if y_off <= 0.55 * hs else (1.0 - _smooth01((y_off - 0.55 * hs) / (0.55 * hs)))
-            if y_fall <= 1e-4:
-                continue
-            r_xz = math.sqrt(dx * dx + dz * dz)
-            if r_xz > 1e-4:
-                ux, uz = dx / r_xz, dz / r_xz
-                pole_damp = min(1.0, r_xz / max(1e-4, 0.18 * hs))
-            else:
-                ux, uz, pole_damp = 0.0, 0.0, 0.0
-            rad_env = (1.0 if u <= 0.12 else (1.0 - _smooth01((u - 0.12) / 0.88))) * y_fall * pole_damp
-            rad_n = 0.42 * hs * rad_env
-            dnx = ux * rad_n
-            dnz = uz * rad_n
-            dny = 0.10 * hs * (1.0 - _smooth01(u / 0.65)) * y_fall
-            if dnx * dnx + dny * dny + dnz * dnz > 1e-10:
-                v_obj = om2.MVector(dnx, dny, dnz) * m_inv
-                deltas_norm.append((vid, float(v_obj.x), float(v_obj.y), float(v_obj.z)))
-
-            # BG3-style rotational iris sphincter + gentle 6-lobe radial relief
-            theta = math.atan2(dz, dx)
-            lobe = 1.0 + 0.15 * math.cos(6.0 * theta)
-            rad_s = 0.42 * hs * rad_env * lobe
-            tw = math.radians(32.0) * math.sin(math.pi * u) * (1.0 - 0.35 * u) * y_fall
-            px = dx + ux * rad_s
-            pz = dz + uz * rad_s
-            cs, sn = math.cos(tw), math.sin(tw)
-            dsx = (px * cs - pz * sn) - dx
-            dsz = (px * sn + pz * cs) - dz
-            dsy = 0.13 * hs * (1.0 - _smooth01(u / 0.65)) * y_fall
-            if dsx * dsx + dsy * dsy + dsz * dsz > 1e-10:
-                v_obj_s = om2.MVector(dsx, dsy, dsz) * m_inv
-                deltas_sph.append((vid, float(v_obj_s.x), float(v_obj_s.y), float(v_obj_s.z)))
-
-        if len(deltas_norm) < 8 or len(deltas_sph) < 8:
-            return False
-        if not bs_node:
-            bs_node = cmds.blendShape(body_tr, frontOfChain=True, name=sanitize_maya_name(f"{prefix}_AnusOpen_BS"))[0]
-        p_norm = _inject_sparse_bs_target(bs_node, "AnusOpen_Normal", deltas_norm)
-        p_sph = _inject_sparse_bs_target(bs_node, "AnusOpen_Sphincter", deltas_sph)
-        if not p_norm or not p_sph:
-            return False
-
-        for mode_val, tag, tgt_plug in ((0.0, "Sph", p_sph), (1.0, "Norm", p_norm)):
-            cnd = cmds.createNode("condition", name=sanitize_maya_name(f"{prefix}_anusMode{tag}Cond"))
-            cmds.setAttr(f"{cnd}.operation", 0)
-            cmds.setAttr(f"{cnd}.secondTerm", mode_val)
-            cmds.setAttr(f"{cnd}.colorIfTrueR", 1.0)
-            cmds.setAttr(f"{cnd}.colorIfFalseR", 0.0)
-            cmds.connectAttr(f"{ctrl}.AnusOpenMode", f"{cnd}.firstTerm", force=True)
-            md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_anusMode{tag}MD"))
-            cmds.connectAttr(f"{cnd}.outColorR", f"{md}.input1X", force=True)
-            cmds.connectAttr(anus_norm_plug, f"{md}.input2X", force=True)
-            cmds.connectAttr(f"{md}.outputX", tgt_plug, force=True)
-        return True
-    except Exception as exc:
-        print(f"[KK_Maya] Anus pre-skin BlendShape skipped (fallback to bone): {exc}")
-        return False
-
-
 def build_intimate_and_nipple_driver(
     bone_name_to_node: Dict[str, str],
     root_group: str,
@@ -420,7 +210,7 @@ def build_intimate_and_nipple_driver(
     pts = [(0, r_ic, 0), (r_ic * 0.85, 0, 0), (0, -r_ic, 0), (-r_ic * 0.85, 0, 0), (0, r_ic, 0)]
     ctrl_name = sanitize_maya_name(f"{prefix}_CTRL_Intimate")
     ctrl = cmds.curve(degree=1, point=pts, name=ctrl_name)
-    _set_color(ctrl, 20, line_width=2.0, on_top=True)
+    _set_color(ctrl, 20, line_width=2.0, on_top=False)
     ctrl = cmds.ls(cmds.parent(ctrl, off)[0], long=True)[0]
     cmds.setAttr(f"{ctrl}.translate", 0.0, 0.0, 0.0)
     cmds.setAttr(f"{ctrl}.rotate", 0.0, 0.0, 0.0)
@@ -485,7 +275,7 @@ def build_intimate_and_nipple_driver(
             jpos = cmds.xform(jnt, q=True, ws=True, translation=True)
             cmds.xform(tw_off, ws=True, translation=jpos)
             tw_ctrl = cmds.circle(name=sanitize_maya_name(f"{prefix}_{tag}_TWK"), normal=(0, 0, 1), radius=0.45 * hs, ch=False)[0]
-            _set_color(tw_ctrl, 20, line_width=1.4, on_top=True)
+            _set_color(tw_ctrl, 20, line_width=1.4, on_top=False)
             tw_ctrl = cmds.ls(cmds.parent(tw_ctrl, tw_off)[0], long=True)[0]
             cmds.setAttr(f"{tw_ctrl}.translate", 0.0, 0.0, 0.0)
             cmds.connectAttr(f"{tw_ctrl}.translate", f"{pma}.input3D[2]", force=True)
@@ -515,7 +305,7 @@ def build_intimate_and_nipple_driver(
         jpos = cmds.xform(jnt, q=True, ws=True, translation=True)
         cmds.xform(tw_off, ws=True, translation=jpos)
         tw_ctrl = cmds.circle(name=sanitize_maya_name(f"{prefix}_{tag}_TWK"), normal=(0, 0, 1), radius=0.45 * hs, ch=False)[0]
-        _set_color(tw_ctrl, 20, line_width=1.4, on_top=True)
+        _set_color(tw_ctrl, 20, line_width=1.4, on_top=False)
         tw_ctrl = cmds.ls(cmds.parent(tw_ctrl, tw_off)[0], long=True)[0]
         cmds.setAttr(f"{tw_ctrl}.translate", 0.0, 0.0, 0.0)
         cmds.connectAttr(f"{tw_ctrl}.translate", f"{pma}.input3D[1]", force=True)
@@ -569,7 +359,7 @@ def build_intimate_and_nipple_driver(
     cmds.setAttr(f"{anchor_loc}.visibility", 0)
 
     chufa_loc = cmds.spaceLocator(name=sanitize_maya_name(f"{prefix}_Tongdao_Chufa_LOC"))[0]
-    _set_color(chufa_loc, 9, line_width=2.0, on_top=True)
+    _set_color(chufa_loc, 9, line_width=2.0, on_top=False)
     cmds.xform(chufa_loc, ws=True, t=(0.0, pelvis_y - 4.0 * hs, 18.0 * hs))
     cmds.parent(chufa_loc, root_group)
     cmds.connectAttr(f"{ctrl}.Chufa_Xianshi", f"{chufa_loc}.visibility", force=True)
@@ -750,12 +540,20 @@ def build_intimate_and_nipple_driver(
                         except Exception:
                             pass
 
-    # 2. Anus dual-mode pre-skin ShapeOrig BlendShape (zero cf_j_ana/cf_s_ana scaling when BS succeeds,
-    #    because cf_s_ana inherits scale from cf_j_ana and pulls butt cheeks out past 1.4cm!)
+    # 2. Refined rear surface rig (trigger + real-FPS BreathPulse + 4 pre-skin BS + 4 soft rim tweakers)
+    from .anus_canal_geom import build_anus_surface_rig, ensure_anus_ctrl_attrs
+    ensure_anus_ctrl_attrs(ctrl, hs)
     if j_ana_skin:
-        anus_bs_ok = _build_anus_preshin_blendshapes(
-            root_group, part_id_to_bs, prefix, ctrl, anus_01, j_ana_skin, vag_b, hs
+        anus_surf = build_anus_surface_rig(
+            root_group=root_group,
+            part_id_to_bs=part_id_to_bs,
+            bone_name_to_node=bone_name_to_node,
+            geo_group=root_group,
+            prefix=prefix,
+            ctrl=ctrl,
+            hs=hs,
         )
+        anus_bs_ok = bool(anus_surf.get("bs_ok"))
         if not anus_bs_ok:
             rest_s = cmds.getAttr(f"{j_ana_skin}.scale")[0]
             md_a = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_anaScaleMD"))
@@ -867,3 +665,11 @@ def snap_intimate_trigger_to_target(intimate_ctrl: str, target_node: str) -> boo
         if cmds.attributeQuery(a, node=intimate_ctrl, exists=True):
             cmds.setAttr(f"{intimate_ctrl}.{a}", 1)
     return True
+
+
+from .anus_canal_builder import (  # noqa: E402,F401
+    rebuild_anus_canal_for_character,
+    select_anus_trigger,
+    set_anus_animation_preset,
+    snap_anus_trigger_to_target,
+)

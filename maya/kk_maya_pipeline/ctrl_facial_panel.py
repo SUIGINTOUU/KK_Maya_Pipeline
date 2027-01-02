@@ -653,12 +653,87 @@ def cleanup_facial_panel(prefix: str) -> int:
     return removed
 
 
+def _compute_panel_side_offset(
+    head_pos: List[float],
+    parent_group: Optional[str],
+    face_meshes: Optional[List[str]],
+    board_w: float,
+    sc_v: float,
+) -> Tuple[float, float, float]:
+    """Adaptively push FP_Board_OFF outward past head/hair/headwear width without catching T-pose arms."""
+    half_w = 0.5 * float(board_w) * float(sc_v)
+    root_norm = cmds.ls(parent_group, long=True)[0] if (parent_group and cmds.objExists(parent_group)) else ""
+    shapes: List[str] = []
+    seen_s = set()
+
+    def _add_shapes_under(node: str) -> None:
+        if not node or not cmds.objExists(node):
+            return
+        if cmds.nodeType(node) == "mesh":
+            cands = cmds.ls(node, long=True) or []
+        else:
+            cands = list(cmds.listRelatives(node, shapes=True, type="mesh", fullPath=True) or [])
+            cands.extend(cmds.listRelatives(node, allDescendents=True, type="mesh", fullPath=True) or [])
+        for s in cands:
+            if s not in seen_s:
+                seen_s.add(s)
+                shapes.append(s)
+
+    if root_norm:
+        _add_shapes_under(root_norm)
+    for fm in face_meshes or []:
+        _add_shapes_under(fm)
+
+    def _is_vis_up_to_root(tr: str) -> bool:
+        cur = tr
+        while cur and cmds.objExists(cur):
+            try:
+                if not cmds.getAttr(f"{cur}.visibility"):
+                    return False
+            except Exception:
+                pass
+            if root_norm and cur == root_norm:
+                break
+            pars = cmds.listRelatives(cur, parent=True, fullPath=True) or []
+            cur = pars[0] if pars else ""
+        return True
+
+    skip_toks = ("o_body", "body_a", "canal", "dankon", "anus")
+    head_toks = ("hair", "kami", "head", "face", "hat", "mimi", "ear", "horn", "ribbon", "veil", "twin", "ahoge")
+    hx, hy = float(head_pos[0]), float(head_pos[1])
+    max_x = 0.0
+    for shp in shapes:
+        try:
+            if cmds.getAttr(f"{shp}.intermediateObject"):
+                continue
+        except Exception:
+            continue
+        pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
+        if not pars:
+            continue
+        tr = pars[0]
+        short_low = tr.split("|")[-1].split(":")[-1].lower()
+        if any(t in short_low for t in skip_toks) or not _is_vis_up_to_root(tr):
+            continue
+        try:
+            bb = cmds.exactWorldBoundingBox(shp)
+        except Exception:
+            continue
+        if bb[4] > hy + 2.5 or (any(t in short_low for t in head_toks) and bb[4] >= hy - 12.0):
+            mesh_half_x = min(28.0, max(float(bb[3]) - hx, hx - float(bb[0])))
+            if mesh_half_x > max_x:
+                max_x = mesh_half_x
+
+    x_off = round(max(20.0 + half_w, min(26.0 + half_w, max_x + half_w + 1.2)), 2)
+    return (x_off, 2.0, 0.0)
+
+
 def build_facial_panel(
     prefix: str,
     head_joint: Optional[str],
     face_meshes: Optional[List[str]],
     main_ctrl: Optional[str] = None,
-    side_offset: Tuple[float, float, float] = (22.0, 2.0, 0.0),
+    side_offset: Optional[Tuple[float, float, float]] = None,
     panel_scale: float = 1.6,
     enable_eye_aim: bool = True,
     parent_group: Optional[str] = None,
@@ -677,8 +752,11 @@ def build_facial_panel(
         sys_root = cmds.ls(sys_root, long=True)[0]
     _tag_node(sys_root, pref)
 
+    board_w, board_h = 12.6, 12.2
+    sc_v = max(0.25, float(panel_scale))
     head_pos = cmds.xform(head_joint, q=True, ws=True, t=True) if (head_joint and cmds.objExists(head_joint)) else [0.0, 140.0, 0.0]
-    dock_pos = (float(head_pos[0]) + float(side_offset[0]), float(head_pos[1]) + float(side_offset[1]), float(head_pos[2]) + float(side_offset[2]))
+    eff_offset = side_offset if side_offset is not None else _compute_panel_side_offset(head_pos, parent_group, face_meshes, board_w, sc_v)
+    dock_pos = (float(head_pos[0]) + float(eff_offset[0]), float(head_pos[1]) + float(eff_offset[1]), float(head_pos[2]) + float(eff_offset[2]))
     panel_off = cmds.group(empty=True, name=f"{pref}_FP_Board_OFF", parent=sys_root)
     cmds.xform(panel_off, ws=True, t=dock_pos)
     static_ref = cmds.group(empty=True, name=f"{pref}_FP_SideDock_REF", parent=sys_root)
@@ -689,10 +767,8 @@ def build_facial_panel(
         cmds.setAttr(f"{pc_d}.interpType", 2); _tag_node(pc_d, pref)
     _tag_node(panel_off, pref); _tag_node(static_ref, pref)
 
-    board_w, board_h = 12.6, 12.2
     board_ctrl = cmds.ls(cmds.parent(_rect_curve(f"{pref}_FP_Panel_CTRL", board_w, board_h, 17), panel_off)[0], long=True)[0]
     cmds.setAttr(f"{board_ctrl}.translate", 0.0, 0.0, 0.0); cmds.setAttr(f"{board_ctrl}.rotate", 0.0, 0.0, 0.0)
-    sc_v = max(0.25, float(panel_scale))
     cmds.setAttr(f"{board_ctrl}.scale", sc_v, sc_v, sc_v)
     _lock_attrs(board_ctrl, ("v",))
     cmds.addAttr(board_ctrl, longName="FollowHead", niceName="跟随头部/停靠侧边", attributeType="bool", defaultValue=True, keyable=True)

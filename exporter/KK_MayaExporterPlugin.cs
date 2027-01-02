@@ -17,8 +17,8 @@ using UnityEngine.SceneManagement;
 
 [assembly: AssemblyTitle("KK_MayaExporter")]
 [assembly: AssemblyProduct("KK_MayaExporter")]
-[assembly: AssemblyVersion("5.1.1.3")]
-[assembly: AssemblyFileVersion("5.1.1.3")]
+[assembly: AssemblyVersion("5.1.1.5")]
+[assembly: AssemblyFileVersion("5.1.1.5")]
 
 namespace KK_MayaExporter
 {
@@ -27,7 +27,7 @@ namespace KK_MayaExporter
     {
         public const string GUID = "com.local.kk.mayaexporter";
         public const string PluginName = "KK_MayaExporter";
-        public const string Version = "5.1.1.3";
+        public const string Version = "5.1.1.5";
 
         private ConfigEntry<int> _bridgePort;
         private TcpListener _bridgeListener;
@@ -1025,7 +1025,7 @@ namespace KK_MayaExporter
 
         private void ManualExportAnimeClip()
         {
-            string err = StartBridgeAnimeClipExport(_selectedCharaIdx, -1, -1, -1, 30, 120, 0f, 1f, 0f, -1, -999f, -999f, null, "ui_anim");
+            string err = StartBridgeAnimeClipExport(_selectedCharaIdx, -1, -1, -1, 30, 600, 0f, 1f, 0f, -1, -999f, -999f, null, "ui_anim");
             SetStatus(string.IsNullOrEmpty(err) ? "已触发当前动作片段导出 (30fps) -> _PoseLibrary" : ("导出动作失败: " + err));
         }
 
@@ -1337,24 +1337,63 @@ namespace KK_MayaExporter
 
         private void ApplyTPoseKeepBodyShape(ChaControl cha, CharacterSnapshot snap)
         {
+            ApplyTPoseKeepBodyShape(cha, snap, null);
+        }
+
+        private void ApplyTPoseKeepBodyShape(ChaControl cha, CharacterSnapshot snap, FallbackLedger ledger)
+        {
             if (cha.animBody != null) cha.animBody.enabled = false;
             if (cha.neckLookCtrl != null) cha.neckLookCtrl.enabled = false;
             if (cha.eyeLookCtrl != null) cha.eyeLookCtrl.enabled = false;
             if (cha.expression != null) cha.expression.enabled = false;
             DisableDynamicBones(cha, snap);
 
-            // Build bind-pose world rotation map from body & head SkinnedMeshRenderers
+            // Build bind-pose world rotation map STRICTLY from official body/face renderers.
+            // NEVER merge clothes/gloves/shoes/accessory Mod SMRs into bindMap (dirty Mod bindposes
+            // e.g. +90 deg glove/bracelet rigs would twist core forearm/hand T-Pose bones!).
             Dictionary<Transform, Matrix4x4> bindMap = new Dictionary<Transform, Matrix4x4>();
             List<SkinnedMeshRenderer> refSmrs = new List<SkinnedMeshRenderer>();
-            if (cha.rendBody is SkinnedMeshRenderer) refSmrs.Add((SkinnedMeshRenderer)cha.rendBody);
-            if (cha.rendFace is SkinnedMeshRenderer) refSmrs.Add((SkinnedMeshRenderer)cha.rendFace);
+            if (cha.rendBody is SkinnedMeshRenderer)
+            {
+                refSmrs.Add((SkinnedMeshRenderer)cha.rendBody);
+            }
+            else if (cha.objBody != null)
+            {
+                SkinnedMeshRenderer[] bSmrs = cha.objBody.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                for (int i = 0; i < bSmrs.Length; i++)
+                {
+                    SkinnedMeshRenderer smr = bSmrs[i];
+                    if (smr == null) continue;
+                    string sn = smr.name;
+                    if (string.Equals(sn, "o_body_a", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "o_body_cf", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "o_body_cm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!refSmrs.Contains(smr)) refSmrs.Add(smr);
+                    }
+                }
+            }
+            if (cha.rendFace is SkinnedMeshRenderer)
+            {
+                refSmrs.Add((SkinnedMeshRenderer)cha.rendFace);
+            }
+            else if (cha.objHead != null)
+            {
+                SkinnedMeshRenderer[] hSmrs = cha.objHead.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                for (int i = 0; i < hSmrs.Length; i++)
+                {
+                    SkinnedMeshRenderer smr = hSmrs[i];
+                    if (smr == null) continue;
+                    string sn = smr.name;
+                    if (string.Equals(sn, "cf_O_face", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(sn, "cm_O_face", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!refSmrs.Contains(smr)) refSmrs.Add(smr);
+                    }
+                }
+            }
 
             Transform rootTr = cha.objTop != null ? cha.objTop.transform : cha.transform;
-            SkinnedMeshRenderer[] allSmrs = rootTr.GetComponentsInChildren<SkinnedMeshRenderer>(true);
-            for (int i = 0; i < allSmrs.Length; i++)
-            {
-                if (allSmrs[i] != null && !refSmrs.Contains(allSmrs[i])) refSmrs.Add(allSmrs[i]);
-            }
 
             for (int i = 0; i < refSmrs.Count; i++)
             {
@@ -1375,6 +1414,7 @@ namespace KK_MayaExporter
             Quaternion charRot = rootTr.rotation;
             Transform bodyBoneRoot = cha.objBodyBone != null ? cha.objBodyBone.transform : rootTr;
             Transform hipsTr = null;
+            HashSet<string> warnedSanity = new HashSet<string>(StringComparer.Ordinal);
 
             // Walk top-down so parent rotations are updated before children
             Queue<Transform> q = new Queue<Transform>();
@@ -1402,7 +1442,22 @@ namespace KK_MayaExporter
                     {
                         Matrix4x4 inv = bindMap[t].inverse;
                         Quaternion bindRot = ExtractRotation(inv);
-                        t.rotation = charRot * bindRot;
+                        float devDeg = Quaternion.Angle(Quaternion.identity, bindRot);
+                        if (devDeg > 45f)
+                        {
+                            if (warnedSanity.Add(n))
+                            {
+                                string msg = string.Format(CultureInfo.InvariantCulture, "Body bindpose on {0} deviates {1:F2} deg from identity; fallback to identity T-Pose.", n, devDeg);
+                                Log.LogWarning("[KK_MayaExporter] " + msg);
+                                if (ledger != null)
+                                    ledger.Add("EXP_SKEL_BINDPOSE_SANITY", "warn", n, msg, "fallback_identity_local_rotation", true, "{\"angleDeg\":" + devDeg.ToString("F2", CultureInfo.InvariantCulture) + "}");
+                            }
+                            t.rotation = charRot;
+                        }
+                        else
+                        {
+                            t.rotation = charRot * bindRot;
+                        }
                     }
                 }
                 else if (IsAnimationJointName(n))
@@ -1411,6 +1466,24 @@ namespace KK_MayaExporter
                     {
                         Matrix4x4 inv = bindMap[t].inverse;
                         Quaternion bindRot = ExtractRotation(inv);
+                        // Exclude finger joints (e.g. cf_j_thumb01_L legitimately ~92.7 deg in official o_body_a).
+                        if (!IsFingerJointName(n))
+                        {
+                            float devDeg = Quaternion.Angle(Quaternion.identity, bindRot);
+                            if (devDeg > 45f)
+                            {
+                                if (warnedSanity.Add(n))
+                                {
+                                    string msg = string.Format(CultureInfo.InvariantCulture, "Body bindpose on {0} deviates {1:F2} deg from identity; fallback to identity T-Pose.", n, devDeg);
+                                    Log.LogWarning("[KK_MayaExporter] " + msg);
+                                    if (ledger != null)
+                                        ledger.Add("EXP_SKEL_BINDPOSE_SANITY", "warn", n, msg, "fallback_identity_local_rotation", true, "{\"angleDeg\":" + devDeg.ToString("F2", CultureInfo.InvariantCulture) + "}");
+                                }
+                                t.localRotation = Quaternion.identity;
+                                for (int c0 = 0; c0 < t.childCount; c0++) q.Enqueue(t.GetChild(c0));
+                                continue;
+                            }
+                        }
                         t.rotation = charRot * bindRot;
                     }
                     else
@@ -1808,7 +1881,7 @@ namespace KK_MayaExporter
                 yield return null;
                 try
                 {
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                     restRots = CaptureJointLocalRotations(cha, false);
                     restHipsPos = CaptureHipsLocalPos(cha);
                 }
@@ -1873,7 +1946,7 @@ namespace KK_MayaExporter
                     try
                     {
                         RefreshBodyShapeAndPushup(cha, snap);
-                        if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                        if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                         DisableDynamicBones(cha, snap);
                     }
                     catch (Exception ex) { exportError = ex; }
@@ -2085,7 +2158,7 @@ namespace KK_MayaExporter
                 try
                 {
                     RefreshBodyShapeAndPushup(cha, snap);
-                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                    if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                     DisableDynamicBones(cha, snap);
                 }
                 catch (Exception ex) { exportError = ex; }
@@ -2149,7 +2222,7 @@ namespace KK_MayaExporter
                             try
                             {
                                 RefreshBodyShapeAndPushup(cha, snap);
-                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                                 DisableDynamicBones(cha, snap);
                             }
                             catch (Exception ex) { exportError = ex; }
@@ -2198,7 +2271,7 @@ namespace KK_MayaExporter
                             try
                             {
                                 RefreshBodyShapeAndPushup(cha, snap);
-                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
+                                if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap, ledger);
                                 DisableDynamicBones(cha, snap);
                             }
                             catch (Exception ex) { exportError = ex; }
@@ -6356,7 +6429,7 @@ namespace KK_MayaExporter
             SetBridgeState(false, "", "starting", "anime_clip", "", reqId);
             StartCoroutine(ExportAnimeClipRoutine(
                 _cachedChara, group, category, no,
-                fps > 0 ? fps : 30, maxFrames > 0 ? maxFrames : 120,
+                fps > 0 ? fps : 30, maxFrames > 0 ? maxFrames : 600,
                 startNorm, endNorm, speedOverride, patternOverride, param1Override, param2Override,
                 doneSignal, reqId
             ));
@@ -6379,6 +6452,10 @@ namespace KK_MayaExporter
             string outFile = "";
             int stateHash = 0;
             float clipLen = 1.5f;
+            float stateSpeed = 1f;
+            float animBodySpeed = 1f;
+            float effectiveDuration = 1.5f;
+            List<KeyValuePair<Behaviour, bool>> disabledStudioKins = new List<KeyValuePair<Behaviour, bool>>();
 
             // Read live Studio animation control parameters (and restore after sampling)
             float metaSpeed = 1f;
@@ -6443,6 +6520,42 @@ namespace KK_MayaExporter
             try
             {
                 snap = CaptureSnapshot(cha);
+
+                // Temporarily disable Studio FullBodyBipedIK / FKCtrl BEFORE T-Pose capture
+                // so LateUpdate does not pull restRots or sampled frames back to IK targets.
+                HashSet<Behaviour> seenKin = new HashSet<Behaviour>();
+                Behaviour[] allBeh = cha.GetComponentsInChildren<Behaviour>(true);
+                if (allBeh != null)
+                {
+                    for (int bi = 0; bi < allBeh.Length; bi++)
+                    {
+                        Behaviour b = allBeh[bi];
+                        if (b == null || seenKin.Contains(b)) continue;
+                        string tn = b.GetType().Name;
+                        if (tn == "FullBodyBipedIK" || tn == "FKCtrl" || tn == "IKExecutionOrder")
+                        {
+                            seenKin.Add(b);
+                            disabledStudioKins.Add(new KeyValuePair<Behaviour, bool>(b, b.enabled));
+                            if (b.enabled) b.enabled = false;
+                        }
+                    }
+                }
+                if (ociChar != null)
+                {
+                    Type ocTk = ociChar.GetType();
+                    string[] kinMembers = new string[] { "finalIK", "fkCtrl" };
+                    for (int km = 0; km < kinMembers.Length; km++)
+                    {
+                        Behaviour kb = GetMemberValue(ocTk, ociChar, kinMembers[km]) as Behaviour;
+                        if (kb != null && !seenKin.Contains(kb))
+                        {
+                            seenKin.Add(kb);
+                            disabledStudioKins.Add(new KeyValuePair<Behaviour, bool>(kb, kb.enabled));
+                            if (kb.enabled) kb.enabled = false;
+                        }
+                    }
+                }
+
                 if (_autoTPose.Value) ApplyTPoseKeepBodyShape(cha, snap);
             }
             catch (Exception ex) { err = ex; }
@@ -6474,12 +6587,16 @@ namespace KK_MayaExporter
                             PropertyInfo p2p = ocT.GetProperty("animeOptionParam2", BindingFlags.Public | BindingFlags.Instance);
                             if (p2p != null && p2p.CanWrite) { p2p.SetValue(ociChar, param2Override, null); metaOpt2 = param2Override; }
                         }
-                        if (speedOverride > 0.05f) metaSpeed = speedOverride;
                         if (group >= 0 && category >= 0 && no >= 0)
                         {
                             MethodInfo la = ocT.GetMethod("LoadAnime", BindingFlags.Public | BindingFlags.Instance);
                             if (la != null) la.Invoke(ociChar, new object[] { group, category, no, sNorm });
                         }
+                    }
+                    for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+                    {
+                        Behaviour kb = disabledStudioKins[ki].Key;
+                        if (kb != null && kb.enabled) kb.enabled = false;
                     }
                 }
                 catch (Exception ex) { err = ex; }
@@ -6494,14 +6611,25 @@ namespace KK_MayaExporter
                     {
                         AnimatorStateInfo st = cha.animBody.GetCurrentAnimatorStateInfo(0);
                         stateHash = st.fullPathHash;
+                        float stSpd = Mathf.Abs(st.speed * st.speedMultiplier);
+                        if (stSpd > 0.01f && stSpd < 100f) stateSpeed = stSpd;
+                        float abSpd = Mathf.Abs(cha.animBody.speed);
+                        if (abSpd > 0.01f && abSpd < 100f) animBodySpeed = abSpd;
                         AnimatorClipInfo[] clips = cha.animBody.GetCurrentAnimatorClipInfo(0);
                         if (clips != null && clips.Length > 0 && clips[0].clip != null && clips[0].clip.length > 0.1f)
-                            clipLen = Mathf.Clamp(clips[0].clip.length, 0.2f, 12.0f);
+                            clipLen = Mathf.Clamp(clips[0].clip.length, 0.2f, 30.0f);
                     }
                 }
                 catch { }
 
-                float segLen = clipLen * Mathf.Max(0.05f, eNorm - sNorm);
+                // Use the game's true playback speed (not UI speedOverride) to avoid double-scaling in Maya.
+                float effAnimeSpd = hasOciAnimeState
+                    ? ((origSpeed > 0.01f) ? origSpeed : 1f)
+                    : ((animBodySpeed > 0.01f) ? animBodySpeed : 1f);
+                metaSpeed = effAnimeSpd;
+                float totalRate = Mathf.Clamp(stateSpeed * effAnimeSpd, 0.05f, 20.0f);
+                effectiveDuration = Mathf.Clamp(clipLen / totalRate, 0.1f, 30.0f);
+                float segLen = effectiveDuration * Mathf.Max(0.05f, eNorm - sNorm);
                 int frameCount = Mathf.Clamp(Mathf.RoundToInt(segLen * fps), 6, maxFrames);
                 float restY = Mathf.Abs(restHipsPos.y) > 0.05f ? restHipsPos.y : 0.72f;
                 for (int fi = 0; err == null && fi < frameCount; fi++)
@@ -6519,6 +6647,11 @@ namespace KK_MayaExporter
                         {
                             cha.animBody.Play(stateHash, 0, normT);
                             cha.animBody.Update(0f);
+                        }
+                        for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+                        {
+                            Behaviour kb = disabledStudioKins[ki].Key;
+                            if (kb != null && kb.enabled) kb.enabled = false;
                         }
                     }
                     catch (Exception ex) { err = ex; break; }
@@ -6554,11 +6687,11 @@ namespace KK_MayaExporter
                     outFile = Path.Combine(animDir, stamp + "_" + SanitizeFileName(clipName) + ".json");
                     string metaJson = string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{\"group\":{0},\"category\":{1},\"no\":{2},\"groupName\":\"{3}\",\"categoryName\":\"{4}\",\"speed\":{5:F3},\"pattern\":{6},\"isLoop\":{7},\"optionParam1\":{8:F3},\"optionParam2\":{9:F3},\"optionVisible\":{10},\"startNorm\":{11:F3},\"endNorm\":{12:F3},\"clipLengthSec\":{13:F3}}}",
+                        "{{\"group\":{0},\"category\":{1},\"no\":{2},\"groupName\":\"{3}\",\"categoryName\":\"{4}\",\"speed\":{5:F3},\"stateSpeed\":{6:F3},\"pattern\":{7},\"isLoop\":{8},\"optionParam1\":{9:F3},\"optionParam2\":{10:F3},\"optionVisible\":{11},\"startNorm\":{12:F3},\"endNorm\":{13:F3},\"clipLengthSec\":{14:F3},\"effectiveDurationSec\":{15:F3}}}",
                         effGroup, effCat, effNo, EscapeJson(groupName), EscapeJson(catName),
-                        metaSpeed, metaPattern, metaForceLoop ? "true" : "false",
+                        metaSpeed, stateSpeed, metaPattern, metaForceLoop ? "true" : "false",
                         metaOpt1, metaOpt2, metaOptVis ? "true" : "false",
-                        sNorm, eNorm, clipLen
+                        sNorm, eNorm, clipLen, effectiveDuration
                     );
                     string json = string.Format(
                         CultureInfo.InvariantCulture,
@@ -6569,6 +6702,17 @@ namespace KK_MayaExporter
                     SetBridgeExtendedResult(animDir, outFile, frameJsons.Count, metaJson, "", reqId);
                 }
                 catch (Exception ex) { err = ex; }
+            }
+
+            // Always restore temporarily disabled Studio IK/FK components before restoring snapshot
+            for (int ki = 0; ki < disabledStudioKins.Count; ki++)
+            {
+                try
+                {
+                    if (disabledStudioKins[ki].Key != null)
+                        disabledStudioKins[ki].Key.enabled = disabledStudioKins[ki].Value;
+                }
+                catch { }
             }
 
             if (hasOciAnimeState && ociChar != null)
@@ -6873,7 +7017,7 @@ namespace KK_MayaExporter
                         int cat = ParseQueryInt(query, "category", -1);
                         int no = ParseQueryInt(query, "no", -1);
                         int fps = ParseQueryInt(query, "fps", 30);
-                        int maxF = ParseQueryInt(query, "maxFrames", 120);
+                        int maxF = ParseQueryInt(query, "maxFrames", 600);
                         float sNorm = ParseQueryFloat(query, "startNorm", 0f);
                         float eNorm = ParseQueryFloat(query, "endNorm", 1f);
                         float spd = ParseQueryFloat(query, "speed", 0f);
@@ -6887,7 +7031,7 @@ namespace KK_MayaExporter
                             string startErr = RunOnMainThreadSync(delegate() { return StartBridgeAnimeClipExport(idx, grp, cat, no, fps, maxF, sNorm, eNorm, spd, pat, p1, p2, doneSignal, reqId); }, 10000);
                             if (!string.IsNullOrEmpty(startErr))
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
-                            else if (!doneSignal.WaitOne(180000))
+                            else if (!doneSignal.WaitOne(300000))
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"anime export timeout\"}";
                             else
                             {
@@ -6940,12 +7084,12 @@ namespace KK_MayaExporter
                         BridgeWaitHandle doneSignal = new BridgeWaitHandle();
                         try
                         {
-                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, slotsParam, doneSignal, reqId); }, 10000);
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgeCharacterExport(idx, slotsParam, doneSignal, reqId); }, 30000);
                             if (!string.IsNullOrEmpty(startErr))
                             {
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
                             }
-                            else if (!doneSignal.WaitOne(120000))
+                            else if (!doneSignal.WaitOne(600000))
                             {
                                 SetBridgeState(false, "", "timeout", "", "character export timeout", reqId);
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"character export timeout\"}";
@@ -6982,12 +7126,12 @@ namespace KK_MayaExporter
                         BridgeWaitHandle doneSignal = new BridgeWaitHandle();
                         try
                         {
-                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal, reqId, includeInactive); }, 10000);
+                            string startErr = RunOnMainThreadSync(delegate() { return StartBridgePropExport(id, doneSignal, reqId, includeInactive); }, 30000);
                             if (!string.IsNullOrEmpty(startErr))
                             {
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"" + EscapeJson(startErr) + "\"}";
                             }
-                            else if (!doneSignal.WaitOne(120000))
+                            else if (!doneSignal.WaitOne(600000))
                             {
                                 SetBridgeState(false, "", "timeout", "", "prop export timeout", reqId);
                                 respJson = "{\"ok\":false,\"requestId\":\"" + EscapeJson(reqId) + "\",\"error\":\"prop export timeout\"}";
@@ -7148,7 +7292,8 @@ namespace KK_MayaExporter
         {
             T result = default(T);
             Exception captured = null;
-            using (ManualResetEvent mre = new ManualResetEvent(false))
+            BridgeWaitHandle wait = new BridgeWaitHandle();
+            try
             {
                 lock (_bridgeLock)
                 {
@@ -7156,11 +7301,15 @@ namespace KK_MayaExporter
                     {
                         try { result = fn(); }
                         catch (Exception ex) { captured = ex; }
-                        finally { mre.Set(); }
+                        finally { wait.Signal(); }
                     });
                 }
-                if (!mre.WaitOne(timeoutMs))
+                if (!wait.WaitOne(timeoutMs))
                     throw new TimeoutException("MainThread timeout");
+            }
+            finally
+            {
+                wait.CloseSafe();
             }
             if (captured != null) throw captured;
             return result;

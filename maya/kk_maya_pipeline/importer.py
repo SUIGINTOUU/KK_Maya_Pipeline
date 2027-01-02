@@ -846,6 +846,28 @@ def _finalize_part_deformers(
                 pass
 
 
+def disable_unsafe_deformer_evaluator(log_cb=None) -> bool:
+    """Disable Maya's `deformer` parallel evaluator for the current session only (prevents Maya 2027.3 livelock).
+
+    Never modifies userPrefs.mel and keeps Parallel skeleton evaluation enabled.
+    """
+    try:
+        registered = cmds.evaluator(q=True) or []
+        if "deformer" not in registered:
+            return False
+        if bool(cmds.evaluator(name="deformer", q=True, enable=True)):
+            cmds.evaluator(name="deformer", enable=False)
+            msg = "[KK_Maya] 已自动关闭当前会话的 deformer 并行变形评估器，以防 Maya 2027.3 死循环卡死（不影响骨架并行求值与全局偏好）。"
+            if callable(log_cb):
+                log_cb(msg)
+            else:
+                print(msg)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def import_character(
     manifest_path: str,
     options: Optional[ImportOptions] = None,
@@ -1786,6 +1808,7 @@ def import_character(
         log(f"导入全部完成！骨骼: {res.bone_count}，网格: {res.mesh_count}，绑定: {res.rig_type}，台账: {len(dedup_ledger)} 条，根节点: {root_grp}")
         return res
     finally:
+        disable_unsafe_deformer_evaluator(log_cb=log)
         if _prev_em_mode and _prev_em_mode != "off":
             try:
                 cmds.evaluationManager(mode=_prev_em_mode)

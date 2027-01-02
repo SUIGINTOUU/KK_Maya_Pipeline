@@ -655,10 +655,21 @@ def publish_character_asset(prefix: str, out_path: str) -> str:
         short = tr.split("|")[-1]
         if any(k in short for k in ("_SLD_", "_JOY_", "CTRL_Face", "Meimao", "Meixin", "Yanpi", "XiaYanpi", "Bizi", "Lianjia", "Zuiba", "Zuijiao", "Xiaba", "Shetou")):
             face_ctrls.append(tr)
-        elif any(k in short for k in ("_FK_", "_Acc_s", "CTRL_Bust", "CTRL_Butt", "CTRL_Physics", "CTRL_Outfit", "CTRL_Intimate")):
+        elif any(k in short for k in ("_FK_", "_Acc_s", "CTRL_Bust", "CTRL_Butt", "CTRL_Physics", "CTRL_Outfit", "CTRL_Intimate", "Anus_TWK", "Anus_Chufa")):
             sec_ctrls.append(tr)
         else:
             body_ctrls.append(tr)
+
+    for shp in cmds.listRelatives(root_grp, allDescendents=True, type="locator", fullPath=True) or []:
+        if cmds.getAttr(f"{shp}.template"):
+            continue
+        pars = cmds.listRelatives(shp, parent=True, fullPath=True) or []
+        if not pars:
+            continue
+        tr = pars[0]
+        short = tr.split("|")[-1]
+        if "Anus_Chufa" in short:
+            sec_ctrls.append(tr)
 
     b_s = cmds.sets(list(dict.fromkeys(body_ctrls)), name=body_set)
     f_s = cmds.sets(list(dict.fromkeys(face_ctrls)), name=face_set)

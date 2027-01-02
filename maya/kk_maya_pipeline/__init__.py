@@ -1,4 +1,4 @@
-"""KK -> Maya 2025/2027 Pipeline Package (v5.2.0).
+"""KK -> Maya 2025/2027 Pipeline Package (v5.2.1).
 
 Provides:
 - Binary .kmesh reader & Unity->Maya coordinate conversion
@@ -11,6 +11,11 @@ Provides:
 """
 
 def show_ui():
+    try:
+        from .importer import disable_unsafe_deformer_evaluator
+        disable_unsafe_deformer_evaluator()
+    except Exception:
+        pass
     from .ui import show_ui as _show_ui
     return _show_ui()
 
@@ -26,4 +31,4 @@ def import_prop(*args, **kwargs):
 
 
 __all__ = ["show_ui", "import_character", "import_prop"]
-__version__ = "5.2.0"
+__version__ = "5.2.1"

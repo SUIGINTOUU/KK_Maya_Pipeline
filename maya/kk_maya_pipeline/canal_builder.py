@@ -116,6 +116,7 @@ def _cleanup_previous_canal(prefix: str) -> None:
             f"Sum_{i:02d}", f"DB_{i:02d}", f"SR_{i:02d}", f"AutoMD_{i:02d}",
             f"Clp_{i:02d}", f"ScMD_{i:02d}", f"ScPMA_{i:02d}",
             f"PulseAdd_{i:02d}", f"PulseSin_{i:02d}", f"PulseOut_{i:02d}", f"PulseGain_{i:02d}",
+            f"EntDepth_{i:02d}",
         ])
     for sfx in suffixes:
         node = f"{prefix}_Canal_{sfx}"
@@ -596,9 +597,9 @@ def _measure_canal_frame(
         pf = _ws_pos(vag_f)
         pb = _ws_pos(vag_b)
         cx = 0.5 * (sum(p[0] for p in pl) / len(pl) + sum(p[0] for p in pr) / len(pr))
-        cz = 0.35 * pf[2] + 0.65 * pb[2]
+        cz = 0.40 * pf[2] + 0.60 * pb[2]
         cy_bone = 0.5 * (sum(p[1] for p in pl) / len(pl) + sum(p[1] for p in pr) / len(pr))
-        rz_ent = _clamp(0.24 * abs(pf[2] - pb[2]), 0.85 * hs, 1.80 * hs)
+        rz_ent = _clamp(0.26 * abs(pf[2] - pb[2]), 0.95 * hs, 1.80 * hs)
         half_x = 0.5 * (max(p[0] for p in pl) - min(p[0] for p in pr))
         rx_ent = _clamp(0.56 * half_x, 0.55 * hs, 1.25 * hs)
     elif j_kokan and j_ana and not standalone_demo:
@@ -627,7 +628,7 @@ def _measure_canal_frame(
 
     cy = cy_bone
     canal_len = 12.2 * hs
-    tilt_back_deg = 15.0 if standalone_demo else 14.0
+    tilt_back_deg = -1.0
 
     body_pts = None if standalone_demo else _sample_body_mesh_world_pts(geo_group)
     if archetype == "blendshape" and bs_info is not None:
@@ -655,21 +656,15 @@ def _measure_canal_frame(
             cy = _clamp(slit_ceil_y - off_y, slit_min_y + 0.55 * hs, slit_ceil_y + 0.15 * hs)
 
     if body_pts is not None and len(body_pts) > 0:
-        y_mid = cy + 0.50 * canal_len
-        mid_m = (np.abs(body_pts[:, 0] - cx) < 3.5 * hs) & (np.abs(body_pts[:, 1] - y_mid) < 2.0 * hs)
-        if np.any(mid_m):
-            z_mid = 0.5 * (float(body_pts[mid_m, 2].min()) + float(body_pts[mid_m, 2].max()))
-            tilt_back_deg = _clamp(math.degrees(math.atan2(cz - z_mid, y_mid - cy)), 10.0, 22.0)
-
         y_top = cy + 0.92 * canal_len
         top_m = (np.abs(body_pts[:, 0] - cx) < 3.5 * hs) & (np.abs(body_pts[:, 1] - y_top) < 2.0 * hs)
         if np.any(top_m):
             z_min_w = float(body_pts[top_m, 2].min())
             z_max_w = float(body_pts[top_m, 2].max())
             z_top = cz - (y_top - cy) * math.tan(math.radians(tilt_back_deg))
-            if (z_top - z_min_w) < 2.5 * hs or (z_max_w - z_top) < 2.5 * hs:
+            if (z_top - z_min_w) < 2.2 * hs or (z_max_w - z_top) < 2.2 * hs:
                 z_top_mid = 0.5 * (z_min_w + z_max_w)
-                tilt_back_deg = _clamp(math.degrees(math.atan2(cz - z_top_mid, y_top - cy)), 10.0, 22.0)
+                tilt_back_deg = _clamp(math.degrees(math.atan2(cz - z_top_mid, y_top - cy)), -2.5, 1.5)
                 z_top = cz - (y_top - cy) * math.tan(math.radians(tilt_back_deg))
                 if (z_top - z_min_w) < 2.2 * hs or (z_max_w - z_top) < 2.2 * hs:
                     canal_len = max(8.5 * hs, canal_len * 0.80)
@@ -725,34 +720,34 @@ def _build_canal_mesh_world(
     n_v: int = 32,
 ) -> str:
     """Create inward-facing organic segmented canal mesh directly in world space with inheritsTransform=0."""
-    rx_collar = rx_ent * 1.02
+    rx_collar = rx_ent * 1.00
     rz_collar = rz_ent * 0.98
-    rx_base = max(0.88 * hs, 1.15 * rx_ent)
-    rz_base = max(0.92 * hs, 0.85 * rz_ent)
+    rx_base = max(0.88 * hs, 1.05 * rx_ent)
+    rz_base = max(0.95 * hs, 0.78 * rz_ent)
 
-    prof_t = np.array([0.00, 0.14, 0.45, 0.78, 0.84], dtype=np.float64)
-    prof_sx = np.array([rx_collar, rx_base * 0.84, rx_base * 0.98, rx_base * 1.14, rx_base * 1.05], dtype=np.float64)
-    prof_sz = np.array([rz_collar, rz_base * 0.84, rz_base * 0.98, rz_base * 1.14, rz_base * 1.05], dtype=np.float64)
+    prof_t = np.array([0.00, 0.16, 0.50, 0.82, 0.86], dtype=np.float64)
+    prof_sx = np.array([rx_collar, rx_base * 0.96, rx_base * 1.00, rx_base * 1.04, rx_base * 1.00], dtype=np.float64)
+    prof_sz = np.array([rz_collar, rz_base * 1.00, rz_base * 0.98, rz_base * 1.00, rz_base * 0.96], dtype=np.float64)
 
     pts = om2.MPointArray()
     for r in range(n_v):
         t = r / float(n_v)
         rx = float(np.interp(t, prof_t, prof_sx))
         rz = float(np.interp(t, prof_t, prof_sz))
-        if t > 0.84:
-            cap_u = (t - 0.84) / 0.16
+        if t > 0.86:
+            cap_u = (t - 0.86) / 0.14
             cap_s = math.sqrt(max(0.02, 1.0 - cap_u * cap_u))
             rx *= cap_s
             rz *= cap_s
 
         rugae_env = _smoothstep(0.05, 0.15, t) * (1.0 - _smoothstep(0.82, 0.92, t))
-        z_curve = -0.38 * hs * math.sin(math.pi * t)
+        z_curve = 0.0
         ly = t * canal_len
 
         for c in range(n_u):
             theta = 2.0 * math.pi * c / float(n_u)
             t_w = t + 0.022 * math.sin(2.0 * theta + 0.6) + 0.014 * math.cos(5.0 * theta - 0.8)
-            fold = 1.0 + 0.045 * rugae_env * (
+            fold = 1.0 + 0.032 * rugae_env * (
                 0.65 * math.sin(2.0 * math.pi * 7.5 * t_w + 0.4 * math.cos(3.0 * theta))
                 + 0.35 * math.cos(4.0 * theta + 0.3)
             )
@@ -761,7 +756,7 @@ def _build_canal_mesh_world(
             ly_eff = ly + (1.0 - float(_smoothstep(0.0, 0.16, t))) * (-lz * math.sin(math.radians(tilt_back_deg)))
             pts.append(om2.MPoint(lx, ly_eff, lz) * m_grp)
 
-    pts.append(om2.MPoint(0.0, canal_len, -0.38 * hs * math.sin(math.pi)) * m_grp)
+    pts.append(om2.MPoint(0.0, canal_len, 0.0) * m_grp)
     apex_vid = n_v * n_u
 
     poly_counts = om2.MIntArray()
@@ -1205,7 +1200,7 @@ def build_auto_internal_canal(
 
     v_cnt = n_v * n_u + 1
     weights_flat = [0.0] * (v_cnt * num_inf)
-    rim_blend_rings = {0: 0.85, 1: 0.60, 2: 0.32, 3: 0.12}
+    rim_blend_rings = {0: 0.68, 1: 0.42, 2: 0.18, 3: 0.06}
 
     for r in range(n_v):
         t = r / float(n_v)
@@ -1321,7 +1316,8 @@ def build_auto_internal_canal(
     ent_attr = "Entrance_Open" if cmds.attributeQuery("Entrance_Open", node=ctrl, exists=True) else "VaginaOpen"
     auto_attr = "Auto_Dilate" if cmds.attributeQuery("Auto_Dilate", node=ctrl, exists=True) else "Zidong_Kaihe"
     rad_attr = "Trigger_Radius" if cmds.attributeQuery("Trigger_Radius", node=ctrl, exists=True) else "Chufa_BanJing"
-    ring_gains = (0.62, 0.90, 1.12, 1.12, 1.10, 0.75) if rim_info else (0.95, 1.05, 1.10, 1.10, 1.10, 0.75)
+    ring_gains = (0.60, 0.78, 0.88, 0.90, 0.85, 0.60) if rim_info else (0.85, 0.92, 0.95, 0.95, 0.90, 0.65)
+    ent_depth_fall = (0.35, 0.45, 0.35, 0.25, 0.18, 0.10) if rim_info else (0.75, 0.65, 0.50, 0.35, 0.22, 0.12)
 
     auto_md0_plug: Optional[str] = None
     for i, (j, pos_g) in enumerate(zip(jnts, pos_grps)):
@@ -1348,11 +1344,12 @@ def build_auto_internal_canal(
         if open_n:
             cmds.connectAttr(open_n, f"{pma}.input1D[{idx_in}]", force=True)
             idx_in += 1
-        include_ent = (i == 1) if rim_info else (i <= 1)
-        if include_ent:
-            ent_n = _norm_ctrl_attr(prefix, ctrl, ent_attr)
-            if ent_n:
-                cmds.connectAttr(ent_n, f"{pma}.input1D[{idx_in}]", force=True)
+        ent_n = _norm_ctrl_attr(prefix, ctrl, ent_attr)
+        if ent_n and ent_depth_fall[i] > 0.0:
+            md_ed = cmds.createNode("multiplyDivide", name=f"{prefix}_Canal_EntDepth_{i:02d}")
+            cmds.connectAttr(ent_n, f"{md_ed}.input1X", force=True)
+            cmds.setAttr(f"{md_ed}.input2X", ent_depth_fall[i])
+            cmds.connectAttr(f"{md_ed}.outputX", f"{pma}.input1D[{idx_in}]", force=True)
 
         clp = cmds.createNode("clamp", name=f"{prefix}_Canal_Clp_{i:02d}")
         cmds.setAttr(f"{clp}.minR", 0.0)

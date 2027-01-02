@@ -204,20 +204,26 @@ def wire_eye_size_sliders(prefix: str, ctrl: str, pos_l: Tuple[float, float, flo
     sl_r = create_ctrlbox_1d_slider(sanitize_maya_name(f"{prefix}_SLD_EyeSize_R"), "ESZ_R", pos_r, ctrl, 13, 2.2, bipolar=True)
 
     for side, sinfo in (("L", sl_l), ("R", sl_r)):
-        hdl, half = sinfo["handle"], sinfo["half"]
-        rv_cl = create_remap_driver(f"{hdl}.translateY", -half, half, 0.78, 1.0 + 0.22 * gap_info[f"ratio_{side}"], f"{prefix}_eszCl_{side}")
-        rv_fr = create_remap_driver(f"{hdl}.translateY", -half, half, 0.78, 1.30, f"{prefix}_eszFr_{side}")
-        sc_plug = _gate_anticlip(ctrl, f"{prefix}_eszGate_{side}", rv_cl, rv_fr)
+        # Two-piece mapping centered strictly at 0 -> 1.000: 1.0 + pos*up_gain - neg*0.22
+        up_gain = _gate_anticlip(ctrl, f"{prefix}_eszUpGate_{side}", 0.22 * gap_info[f"ratio_{side}"], 0.30)
+        md_d = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_eszDelta_{side}"))
+        cmds.connectAttr(sinfo["pos_plug"], f"{md_d}.input1X", force=True); cmds.connectAttr(up_gain, f"{md_d}.input2X", force=True)
+        cmds.connectAttr(sinfo["neg_plug"], f"{md_d}.input1Y", force=True); cmds.setAttr(f"{md_d}.input2Y", -0.22)
+        pma_sc = cmds.createNode("plusMinusAverage", name=sanitize_maya_name(f"{prefix}_eszSc_{side}"))
+        cmds.setAttr(f"{pma_sc}.input1D[0]", 1.0); cmds.connectAttr(f"{md_d}.outputX", f"{pma_sc}.input1D[1]", force=True); cmds.connectAttr(f"{md_d}.outputY", f"{pma_sc}.input1D[2]", force=True)
+        sc_plug = f"{pma_sc}.output1D"
 
+        # Scale ONLY ONE eye bone per side (prefer eye orbit root, fallback to iris bone) on X/Y to prevent squared scaling & Z recession.
         for bname in (f"cf_J_Eye_rz_{side}", f"cm_J_Eye_rz_{side}", f"cf_J_hitomi_tx_{side}", f"cm_J_hitomi_tx_{side}"):
             jnt = bmap.get(bname)
-            if not jnt or not cmds.objExists(jnt) or any(cmds.getAttr(f"{jnt}.{a}", lock=True) for a in ("sx", "sy", "sz")) or any(cmds.listConnections(f"{jnt}.{a}", s=True, d=False) for a in ("scale", "sx", "sy", "sz")):
+            if not jnt or not cmds.objExists(jnt) or any(cmds.getAttr(f"{jnt}.{a}", lock=True) for a in ("sx", "sy")) or any(cmds.listConnections(f"{jnt}.{a}", s=True, d=False) for a in ("scale", "sx", "sy")):
                 continue
             rest_s = cmds.getAttr(f"{jnt}.scale")[0]
             md = cmds.createNode("multiplyDivide", name=sanitize_maya_name(f"{prefix}_esz_{bname}"))
-            for ax, rv in zip(("X", "Y", "Z"), rest_s):
+            for ax, ch, rv in (("X", "scaleX", rest_s[0]), ("Y", "scaleY", rest_s[1])):
                 cmds.connectAttr(sc_plug, f"{md}.input1{ax}", force=True); cmds.setAttr(f"{md}.input2{ax}", float(rv))
-            cmds.connectAttr(f"{md}.output", f"{jnt}.scale", force=True)
+                cmds.connectAttr(f"{md}.output{ax}", f"{jnt}.{ch}", force=True)
+            break
 
         for _, (bs_node, name_map) in part_id_to_bs.items():
             for raw_n, alias in name_map.items():

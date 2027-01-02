@@ -458,7 +458,8 @@ def _build_spine_ik_rig(
     oc_mid = cmds.orientConstraint(ik_sp_hip, ik_sp_chest, ik_mid_off, name=sanitize_maya_name(f"{prefix}_ikSpMidOrC"), maintainOffset=True)[0]
     cmds.setAttr(f"{oc_mid}.interpType", 2)
 
-    # 3. Degree-2 3-CV spline curve (C(0.5) == p_mid exactly) driven by worldMatrix -> controlPoints
+    # 3. Degree-2 3-CV spline curve (C(0.5) == p_mid exactly) driven by skinCluster
+    # (Avoids direct controlPoints[] writes which crash Maya Parallel EM in NurbsEngine.dll)
     p1_ctrl = (
         2.0 * p_mid[0] - 0.5 * (p0[0] + p2[0]),
         2.0 * p_mid[1] - 0.5 * (p0[1] + p2[1]),
@@ -473,9 +474,6 @@ def _build_spine_ik_rig(
     spline_crv = cmds.ls(cmds.parent(spline_crv, mech_grp)[0], long=True)[0]
     cmds.setAttr(f"{spline_crv}.inheritsTransform", 0)
     cmds.setAttr(f"{spline_crv}.visibility", 0)
-    spline_shp = cmds.listRelatives(spline_crv, shapes=True, type="nurbsCurve", fullPath=True)[0]
-    if cmds.attributeQuery("alwaysDrawOnTop", node=spline_shp, exists=True):
-        cmds.setAttr(f"{spline_shp}.alwaysDrawOnTop", 0)
 
     cv_locs: List[str] = []
     for idx_cv, (par_ctrl, cv_pos, cv_tag) in enumerate((
@@ -483,13 +481,38 @@ def _build_spine_ik_rig(
         (ik_sp_mid, p1_ctrl, "cv1"),
         (ik_sp_chest, p2, "cv2"),
     )):
-        loc = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_ikSpine_{cv_tag}_LOC"), parent=par_ctrl), long=True)[0]
-        cmds.xform(loc, ws=True, translation=cv_pos)
-        cmds.setAttr(f"{loc}.visibility", 0)
-        dm = cmds.createNode("decomposeMatrix", name=sanitize_maya_name(f"{prefix}_ikSpine_{cv_tag}_DM"))
-        cmds.connectAttr(f"{loc}.worldMatrix[0]", f"{dm}.inputMatrix", force=True)
-        cmds.connectAttr(f"{dm}.outputTranslate", f"{spline_shp}.controlPoints[{idx_cv}]", force=True)
-        cv_locs.append(loc)
+        cmds.select(clear=True)
+        jnt = cmds.ls(
+            cmds.joint(name=sanitize_maya_name(f"{prefix}_ikSpine_{cv_tag}_JNT"), position=cv_pos),
+            long=True,
+        )[0]
+        jnt = cmds.ls(cmds.parent(jnt, par_ctrl)[0], long=True)[0]
+        cmds.setAttr(f"{jnt}.drawStyle", 2)
+        cmds.setAttr(f"{jnt}.radius", 0.2)
+        cmds.setAttr(f"{jnt}.visibility", 0)
+        cv_locs.append(jnt)
+
+    sc_spline = cmds.skinCluster(
+        cv_locs,
+        spline_crv,
+        toSelectedBones=True,
+        maximumInfluences=1,
+        dropoffRate=4.0,
+        normalizeWeights=1,
+        name=sanitize_maya_name(f"{prefix}_ikSpineCrv_SC"),
+    )[0]
+    for idx_cv, drv_jnt in enumerate(cv_locs):
+        cmds.skinPercent(sc_spline, f"{spline_crv}.cv[{idx_cv}]", transformValue=[(drv_jnt, 1.0)])
+
+    deformed_shapes = [
+        s for s in (cmds.listRelatives(spline_crv, shapes=True, type="nurbsCurve", fullPath=True) or [])
+        if not cmds.getAttr(f"{s}.intermediateObject")
+    ]
+    spline_shp = deformed_shapes[0] if deformed_shapes else cmds.listRelatives(
+        spline_crv, shapes=True, type="nurbsCurve", fullPath=True
+    )[0]
+    if cmds.attributeQuery("alwaysDrawOnTop", node=spline_shp, exists=True):
+        cmds.setAttr(f"{spline_shp}.alwaysDrawOnTop", 0)
 
     # 4. Helper IK spine chain inside RigMech_GRP oriented on Koikatsu +Y forward / +Z up axes
     ik_sp_chain_grp = cmds.ls(cmds.group(empty=True, name=sanitize_maya_name(f"{prefix}_IKSpineChain_M_GRP"), parent=mech_grp), long=True)[0]
@@ -847,7 +870,7 @@ def _local_limb_radius(
         rads = [
             ((p[1] - pos[1]) ** 2 + (p[2] - pos[2]) ** 2) ** 0.5
             for p in pts
-            if abs(p[0] - pos[0]) < 2.5 and abs(p[1] - pos[1]) < 9.0 and abs(p[2] - pos[2]) < 9.0
+            if abs(p[0] - pos[0]) < 2.5 and abs(p[1] - pos[1]) < 7.5 and abs(p[2] - pos[2]) < 7.5
         ]
     else:
         rads = [
@@ -1077,7 +1100,7 @@ def build_adv_style_rig(
         if not cmds.attributeQuery("AutoClavicle", node=main_ctrl, exists=True):
             cmds.addAttr(main_ctrl, longName="AutoClavicle", niceName="抬臂自动带肩", attributeType="double", min=0.0, max=1.0, defaultValue=0.35, keyable=True)
         for side, col, sign_x in (("L", COL_LEFT, 1.0), ("R", COL_RIGHT, -1.0)):
-            _build_arm_rig(prefix, side, col, sign_x, bone_name_to_node, ctrl_chest, main_ctrl, main_inner_ctrl, body_ctrls_grp, mech_grp, clothed_pts, hs=hs)
+            _build_arm_rig(prefix, side, col, sign_x, bone_name_to_node, ctrl_chest, main_ctrl, main_inner_ctrl, body_ctrls_grp, mech_grp, geo_pts, hs=hs)
 
         # 4. Legs (Dual IK/FK + Pole Vector + Reverse Foot Roll + HeelHeightOffset)
         foot_floor_y = float(metrics.get("foot_floor_y", 0.0))
@@ -1248,9 +1271,14 @@ def _build_arm_rig(
     from .rig_sizing import clamp_ctrl_radius
     p_fore = _wpos(j_fore)
     p_hand = _wpos(j_hand)
-    r_shd = clamp_ctrl_radius("shoulder", _local_limb_radius(geo_pts, p_arm, 8.5 * hs, axis="x", margin=2.2 * hs, max_r=12.5 * hs), hs)
-    r_elb = clamp_ctrl_radius("elbow", _local_limb_radius(geo_pts, p_fore, 7.0 * hs, axis="x", margin=2.0 * hs, max_r=10.5 * hs), hs)
-    r_wrs = clamp_ctrl_radius("wrist", _local_limb_radius(geo_pts, p_hand, 6.0 * hs, axis="x", margin=1.8 * hs, max_r=9.0 * hs), hs)
+    p_shd_sample = (
+        p_arm[0] * 0.72 + p_fore[0] * 0.28,
+        p_arm[1] * 0.72 + p_fore[1] * 0.28,
+        p_arm[2] * 0.72 + p_fore[2] * 0.28,
+    )
+    r_shd = clamp_ctrl_radius("shoulder", _local_limb_radius(geo_pts, p_shd_sample, 5.8 * hs, axis="x", margin=1.8 * hs, max_r=8.2 * hs), hs)
+    r_elb = clamp_ctrl_radius("elbow", _local_limb_radius(geo_pts, p_fore, 5.0 * hs, axis="x", margin=1.6 * hs, max_r=7.2 * hs), hs)
+    r_wrs = clamp_ctrl_radius("wrist", _local_limb_radius(geo_pts, p_hand, 4.4 * hs, axis="x", margin=1.4 * hs, max_r=6.2 * hs), hs)
 
     shd_rot = _mirror_rot_x180(_wrot(j_arm)) if side == "R" else _wrot(j_arm)
     elb_rot = _mirror_rot_x180(_wrot(j_fore)) if side == "R" else _wrot(j_fore)
@@ -1812,7 +1840,7 @@ def _build_eye_aim_rig(prefix: str, bmap: Dict[str, str], ctrl_head: str, main_c
     ipd = max(3.5, min(11.0, abs(cl[0] - cr[0])))
     piv_l = info_l["sphere_center"] if info_l else (cl[0], cl[1], cl[2] - max(2.2, min(4.2, ipd * 0.50)))
     piv_r = info_r["sphere_center"] if info_r else (cr[0], cr[1], cr[2] - max(2.2, min(4.2, ipd * 0.50)))
-    aim_z = max(cl[2], cr[2]) + max(35.0, ipd * 7.2)
+    aim_z = max(cl[2], cr[2]) + max(24.0, ipd * 4.2)
     mid = ((cl[0] + cr[0]) * 0.5, (cl[1] + cr[1]) * 0.5, aim_z)
 
     aim_crv = _make_box(sanitize_maya_name(f"{prefix}_CTRL_EyeAim"), ipd * 2.1, max(3.5, ipd * 0.72), 0.5, COL_CENTER)

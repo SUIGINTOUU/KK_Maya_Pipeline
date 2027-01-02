@@ -99,7 +99,7 @@ def export_anime_clip(
     category: int = -1,
     no: int = -1,
     fps: int = 30,
-    max_frames: int = 120,
+    max_frames: int = 600,
     start_norm: float = 0.0,
     end_norm: float = 1.0,
     speed: float = 0.0,
@@ -107,7 +107,7 @@ def export_anime_clip(
     param1: float = -999.0,
     param2: float = -999.0,
     port: int = 17890,
-    timeout: float = 180.0,
+    timeout: float = 300.0,
 ) -> Dict[str, Any]:
     params: Dict[str, Any] = {
         "index": int(index),
@@ -131,7 +131,7 @@ def export_anime_clip(
     return _request_json(f"/export/anime_clip?{qs}", method="POST", port=port, timeout=timeout)
 
 
-def pull_character(index: int = 0, port: int = 17890, timeout: float = 120.0, slots: str = "all") -> Dict[str, Any]:
+def pull_character(index: int = 0, port: int = 17890, timeout: float = 600.0, slots: str = "all") -> Dict[str, Any]:
     """Trigger immediate character export from running game and return exportDir."""
     qs = urllib.parse.urlencode({"index": int(index), "slots": str(slots)})
     return _request_json(f"/pull/character?{qs}", method="POST", port=port, timeout=timeout)
@@ -140,7 +140,7 @@ def pull_character(index: int = 0, port: int = 17890, timeout: float = 120.0, sl
 def pull_prop(
     prop_id: int = 0,
     port: int = 17890,
-    timeout: float = 120.0,
+    timeout: float = 600.0,
     include_inactive: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Trigger immediate prop export from running game and return exportDir."""

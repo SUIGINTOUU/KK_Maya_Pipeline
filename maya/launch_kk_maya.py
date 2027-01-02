@@ -1,4 +1,4 @@
-"""Direct launcher script for Maya Script Editor (v5.2.0).
+"""Direct launcher script for Maya Script Editor (v5.2.1).
 
 Run in Maya Script Editor (Python tab):
     exec(open(r"E:/work/工程/KK_Maya_Pipeline/maya/launch_kk_maya.py", encoding="utf-8").read())
@@ -25,6 +25,7 @@ import kk_maya_pipeline.live_bridge
 import kk_maya_pipeline.pose_library
 import kk_maya_pipeline.auto_skin
 import kk_maya_pipeline.canal_builder
+import kk_maya_pipeline.anus_canal_geom
 import kk_maya_pipeline.anus_canal_builder
 import kk_maya_pipeline.ctrl_outfit
 import kk_maya_pipeline.ctrl_intimate
@@ -58,6 +59,7 @@ for _mod in (
     kk_maya_pipeline.pose_library,
     kk_maya_pipeline.auto_skin,
     kk_maya_pipeline.canal_builder,
+    kk_maya_pipeline.anus_canal_geom,
     kk_maya_pipeline.anus_canal_builder,
     kk_maya_pipeline.ctrl_outfit,
     kk_maya_pipeline.ctrl_intimate,
@@ -81,4 +83,8 @@ for _mod in (
 ):
     importlib.reload(_mod)
 
+try:
+    kk_maya_pipeline.importer.disable_unsafe_deformer_evaluator()
+except Exception:
+    pass
 kk_maya_pipeline.show_ui()

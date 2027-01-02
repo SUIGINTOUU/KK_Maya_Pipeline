@@ -406,6 +406,56 @@ def list_library_entries(
     return entries, warnings
 
 
+def delete_user_library_entry(entry: dict, user_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Safely delete a user-added pose/anim/hand entry from `user_dir`. Built-in presets are protected."""
+    if not isinstance(entry, dict):
+        raise ValueError("无效的库条目。")
+    if entry.get("source") != "user":
+        raise ValueError("内置预设受保护，仅允许删除外部扩展库条目。")
+    raw_fp = str(entry.get("file") or "").strip()
+    if not raw_fp:
+        raise ValueError("条目缺少文件路径。")
+    root_real = os.path.realpath(user_dir or get_user_library_dir())
+    builtin_real = os.path.realpath(get_builtin_presets_dir())
+    fp_real = os.path.realpath(raw_fp)
+    if not os.path.isfile(fp_real):
+        raise FileNotFoundError(f"文件不存在: {fp_real}")
+    def _is_under_dir(path_val: str, root_val: str) -> bool:
+        try:
+            return os.path.commonpath([root_val, path_val]) == root_val
+        except ValueError:
+            return False
+
+    if not _is_under_dir(fp_real, root_real):
+        raise ValueError(f"拒绝删除扩展库目录之外的文件: {fp_real}")
+    if _is_under_dir(fp_real, builtin_real):
+        raise ValueError("内置预设目录受保护，禁止删除。")
+
+    preset_idx = entry.get("preset_index")
+    if preset_idx is not None:
+        with open(fp_real, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        presets = list(data.get("presets") or []) if isinstance(data, dict) else []
+        idx = int(preset_idx)
+        target_name = str(entry.get("name") or "")
+        if idx < 0 or idx >= len(presets):
+            raise IndexError(f"手势索引越界: {idx}")
+        if target_name and isinstance(presets[idx], dict) and str(presets[idx].get("name", "")) != target_name:
+            # Fallback match by name if list shifted externally
+            hit = next((i for i, p in enumerate(presets) if isinstance(p, dict) and str(p.get("name", "")) == target_name), -1)
+            if hit < 0:
+                raise ValueError(f"手势条目已变化，未找到: {target_name}")
+            idx = hit
+        presets.pop(idx)
+        if presets:
+            data["presets"] = presets
+            with open(fp_real, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            return {"deleted": True, "mode": "preset_item", "file": fp_real, "remaining": len(presets)}
+    os.remove(fp_real)
+    return {"deleted": True, "mode": "file", "file": fp_real, "remaining": 0}
+
+
 def load_pose_entry(entry: dict) -> dict:
     data = entry.get("data")
     if data is None and entry.get("file"):
@@ -580,6 +630,16 @@ def detect_character_rig(prefix: str) -> dict:
             snode = _find_char_node(prefix, f"FKIK{s}")
             if snode:
                 sw[s] = snode
+        spine_switch = _find_char_node(prefix, "FKIKSpine_M") or ""
+        if spine_switch:
+            sw["Spine_M"] = spine_switch
+        ik_spine_ctrls = [
+            n for n in (
+                _find_char_node(prefix, "IKSpineHip_M"),
+                _find_char_node(prefix, "IKSpineMid_M"),
+                _find_char_node(prefix, "IKSpineChest_M"),
+            ) if n
+        ]
         ik_ctrls = {}
         pole_ctrls = {}
         for s in ("Arm_L", "Arm_R", "Leg_L", "Leg_R"):
@@ -599,6 +659,8 @@ def detect_character_rig(prefix: str) -> dict:
         mode = "skeleton"
         ctrls = dict(joints)
         sw = {}
+        spine_switch = ""
+        ik_spine_ctrls = []
         ik_ctrls = {}
         pole_ctrls = {}
         global_ctrls = {}
@@ -609,6 +671,8 @@ def detect_character_rig(prefix: str) -> dict:
         "joints": joints,
         "ctrls": ctrls,
         "switches": sw,
+        "spine_switch": spine_switch,
+        "ik_spine_ctrls": ik_spine_ctrls,
         "ik_ctrls": ik_ctrls,
         "pole_ctrls": pole_ctrls,
         "global_ctrls": global_ctrls,
@@ -631,13 +695,50 @@ def _scope_allows(ck: str, scope: str) -> bool:
     return True
 
 
-def _key_unlocked_attrs(node: str, attrs: Tuple[str, ...], anim_layer: Optional[str] = None) -> int:
-    if not node or not cmds.objExists(node):
+def _cache_obj_exists(node: str, frame_cache: Optional[dict]) -> bool:
+    if not node:
+        return False
+    if frame_cache is None:
+        return bool(cmds.objExists(node))
+    tbl = frame_cache["obj_exists"]
+    val = tbl.get(node)
+    if val is None:
+        val = bool(cmds.objExists(node))
+        tbl[node] = val
+    return val
+
+
+def _cache_rot_locked(node: str, frame_cache: Optional[dict]) -> bool:
+    if frame_cache is None:
+        return any(cmds.getAttr(f"{node}.{a}", lock=True) for a in ("rx", "ry", "rz"))
+    tbl = frame_cache["rot_locked"]
+    val = tbl.get(node)
+    if val is None:
+        val = any(cmds.getAttr(f"{node}.{a}", lock=True) for a in ("rx", "ry", "rz"))
+        tbl[node] = val
+    return val
+
+
+def _key_unlocked_attrs(
+    node: str,
+    attrs: Tuple[str, ...],
+    anim_layer: Optional[str] = None,
+    frame_cache: Optional[dict] = None,
+) -> int:
+    if not _cache_obj_exists(node, frame_cache):
         return 0
-    valid = [a for a in attrs if cmds.attributeQuery(a, node=node, exists=True) and not cmds.getAttr(f"{node}.{a}", lock=True)]
+    if frame_cache is not None:
+        u_tbl = frame_cache["unlocked_attrs"]
+        u_key = (node, attrs)
+        valid = u_tbl.get(u_key)
+        if valid is None:
+            valid = [a for a in attrs if cmds.attributeQuery(a, node=node, exists=True) and not cmds.getAttr(f"{node}.{a}", lock=True)]
+            u_tbl[u_key] = valid
+    else:
+        valid = [a for a in attrs if cmds.attributeQuery(a, node=node, exists=True) and not cmds.getAttr(f"{node}.{a}", lock=True)]
     if not valid:
         return 0
-    if anim_layer and cmds.objExists(anim_layer):
+    if anim_layer and _cache_obj_exists(anim_layer, frame_cache):
         cmds.setKeyframe(node, attribute=valid, animLayer=anim_layer)
     else:
         cmds.setKeyframe(node, attribute=valid)
@@ -753,33 +854,57 @@ def _get_orient_constraint_offset_mat(jnt: str) -> "om2.MMatrix":
     return eu.asMatrix()
 
 
-def _get_ctrl_to_joint_rot_offset(ctrl: str, jnt: Optional[str]) -> "om2.MMatrix":
+def _get_ctrl_to_joint_rot_offset(
+    ctrl: str,
+    jnt: Optional[str],
+    frame_cache: Optional[dict] = None,
+) -> "om2.MMatrix":
     """Compute M_j_in_ctrl such that R_j_ws = M_j_in_ctrl * R_ctrl_ws (handles _Drv 180-flip + OC offset)."""
     if om2 is None:
         return None
+    if frame_cache is not None:
+        c_tbl = frame_cache["ctrl_joint_off"]
+        c_key = (ctrl, jnt or "")
+        cached = c_tbl.get(c_key)
+        if cached is not None:
+            return cached
     m_drv_in_ctrl = om2.MMatrix()
-    if ctrl and cmds.objExists(ctrl):
+    if ctrl and _cache_obj_exists(ctrl, frame_cache):
         for ch in cmds.listRelatives(ctrl, children=True, type="transform", fullPath=True) or []:
             if ch.split("|")[-1].split(":")[-1].endswith("_Drv"):
                 m_drv_in_ctrl = _orthonormal_rot_mat16(om2.MMatrix(cmds.getAttr(f"{ch}.matrix")))
                 break
     m_oc_off = _get_orient_constraint_offset_mat(jnt) if jnt else om2.MMatrix()
-    return m_oc_off * m_drv_in_ctrl
+    res = m_oc_off * m_drv_in_ctrl
+    if frame_cache is not None:
+        frame_cache["ctrl_joint_off"][(ctrl, jnt or "")] = res
+    return res
 
 
 def _solve_local_euler_from_target_ws(
     ctrl: str,
     m_c_target_ws: "om2.MMatrix",
     prev_euler: Optional[Tuple[float, float, float]] = None,
+    frame_cache: Optional[dict] = None,
 ) -> Tuple[float, float, float]:
     """Solve local (rx, ry, rz) for ctrl given target world rotation, respecting live parent & rotateOrder."""
-    pars = cmds.listRelatives(ctrl, parent=True, fullPath=True) or []
-    if pars:
-        m_par_ws = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True)))
+    if frame_cache is not None:
+        m_tbl = frame_cache["ctrl_meta"]
+        meta = m_tbl.get(ctrl)
+        if meta is None:
+            pars = cmds.listRelatives(ctrl, parent=True, fullPath=True) or []
+            meta = (pars[0] if pars else None, int(cmds.getAttr(f"{ctrl}.rotateOrder")))
+            m_tbl[ctrl] = meta
+        par_node, ro = meta
+    else:
+        pars = cmds.listRelatives(ctrl, parent=True, fullPath=True) or []
+        par_node = pars[0] if pars else None
+        ro = int(cmds.getAttr(f"{ctrl}.rotateOrder"))
+    if par_node:
+        m_par_ws = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(par_node, q=True, ws=True, matrix=True)))
         m_local = _orthonormal_rot_mat16(m_c_target_ws) * m_par_ws.inverse()
     else:
         m_local = _orthonormal_rot_mat16(m_c_target_ws)
-    ro = int(cmds.getAttr(f"{ctrl}.rotateOrder"))
     eu_tgt = om2.MTransformationMatrix(m_local).rotation(asQuaternion=False).reorder(ro)
     if prev_euler is None:
         cur_r = cmds.getAttr(f"{ctrl}.rotate")[0]
@@ -794,6 +919,7 @@ def _compute_fk_target_rot_ws(
     jnt: str,
     qd: Tuple[float, float, float, float],
     bind_mat16_cache: Dict[str, List[float]],
+    frame_cache: Optional[dict] = None,
 ) -> "om2.MMatrix":
     """Compute target world rotation R_j_target_ws = R_delta * R_rest_local * R_pj_live (Global-invariant)."""
     def _bp_rot(n: str) -> "om2.MMatrix":
@@ -802,16 +928,23 @@ def _compute_fk_target_rot_ws(
             bind_mat16_cache[n] = m if m is not None else list(cmds.xform(n, q=True, ws=True, matrix=True))
         return _orthonormal_rot_mat16(om2.MMatrix(bind_mat16_cache[n]))
 
-    pars = cmds.listRelatives(jnt, parent=True, fullPath=True) or []
-    pj = pars[0] if (pars and cmds.nodeType(pars[0]) == "joint") else None
-    r_j_bp = _bp_rot(jnt)
-    if pj:
-        r_pj_bp = _bp_rot(pj)
-        r_rest_local = r_j_bp * r_pj_bp.inverse()
-        r_pj_live = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(pj, q=True, ws=True, matrix=True)))
+    if frame_cache is not None:
+        jr_tbl = frame_cache["joint_rest"]
+        j_info = jr_tbl.get(jnt)
+        if j_info is None:
+            pars = cmds.listRelatives(jnt, parent=True, fullPath=True) or []
+            pj = pars[0] if (pars and cmds.nodeType(pars[0]) == "joint") else None
+            r_j_bp = _bp_rot(jnt)
+            r_rest_local = (r_j_bp * _bp_rot(pj).inverse()) if pj else r_j_bp
+            j_info = (pj, r_rest_local)
+            jr_tbl[jnt] = j_info
+        pj, r_rest_local = j_info
     else:
-        r_rest_local = r_j_bp
-        r_pj_live = om2.MMatrix()
+        pars = cmds.listRelatives(jnt, parent=True, fullPath=True) or []
+        pj = pars[0] if (pars and cmds.nodeType(pars[0]) == "joint") else None
+        r_j_bp = _bp_rot(jnt)
+        r_rest_local = (r_j_bp * _bp_rot(pj).inverse()) if pj else r_j_bp
+    r_pj_live = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(pj, q=True, ws=True, matrix=True))) if pj else om2.MMatrix()
     r_delta = om2.MMatrix(_mat3_to_mat16_row(quat_to_mat3(qd)))
     return r_delta * r_rest_local * r_pj_live
 
@@ -1448,18 +1581,19 @@ def _apply_fk_ctrl_from_target_ws(
     bind_mat16_cache: Dict[str, List[float]],
     warns: List[str],
     prev_euler_cache: Optional[Dict[str, Tuple[float, float, float]]] = None,
+    frame_cache: Optional[dict] = None,
 ) -> int:
     """Solve and set local rotate for one FK controller from its target joint world rotation."""
     try:
         prev_e = prev_euler_cache.get(c) if prev_euler_cache is not None else None
-        if j and cmds.objExists(j) and om2 is not None:
-            r_j_tgt = _compute_fk_target_rot_ws(prefix, j, qd, bind_mat16_cache)
+        if j and _cache_obj_exists(j, frame_cache) and om2 is not None:
+            r_j_tgt = _compute_fk_target_rot_ws(prefix, j, qd, bind_mat16_cache, frame_cache=frame_cache)
             if rig_mode == "skeleton":
                 m_c_tgt = r_j_tgt
             else:
-                m_j_in_c = _get_ctrl_to_joint_rot_offset(c, j)
+                m_j_in_c = _get_ctrl_to_joint_rot_offset(c, j, frame_cache=frame_cache)
                 m_c_tgt = m_j_in_c.inverse() * r_j_tgt
-            euler = _solve_local_euler_from_target_ws(c, m_c_tgt, prev_euler=prev_e)
+            euler = _solve_local_euler_from_target_ws(c, m_c_tgt, prev_euler=prev_e, frame_cache=frame_cache)
         else:
             euler = _mat3_to_euler_for_node(quat_to_mat3(qd), c)
         cmds.setAttr(f"{c}.rotate", euler[0], euler[1], euler[2], type="double3")
@@ -1488,6 +1622,7 @@ def _apply_pose_frame_state_aware(
     hips_v_off_in_off: Optional[Tuple[float, float, float]] = None,
     ik_rest_offsets: Optional[Dict[str, Any]] = None,
     prev_euler_cache: Optional[Dict[str, Tuple[float, float, float]]] = None,
+    frame_cache: Optional[dict] = None,
 ) -> Tuple[int, int]:
     """Apply one pose/anim frame in strict parent-to-child order with lever-arm & IK-accurate solving."""
     joints, ctrls, rig_mode = rig["joints"], rig["ctrls"], rig["mode"]
@@ -1501,32 +1636,52 @@ def _apply_pose_frame_state_aware(
         if not _scope_allows(ck, eff_scope) or ck in ik_fk_keys:
             return
         c = ctrls.get(ck)
-        if not c or not cmds.objExists(c):
+        if not c or not _cache_obj_exists(c, frame_cache):
             return
-        if any(cmds.getAttr(f"{c}.{a}", lock=True) for a in ("rx", "ry", "rz")):
+        if _cache_rot_locked(c, frame_cache):
             return
         qd = quat_slerp(ident_q, eff_deltas.get(ck, ident_q), weight)
-        applied += _apply_fk_ctrl_from_target_ws(prefix, ck, c, joints.get(ck), qd, rig_mode, bind_mat16_cache, warns, prev_euler_cache=prev_euler_cache)
+        applied += _apply_fk_ctrl_from_target_ws(
+            prefix, ck, c, joints.get(ck), qd, rig_mode, bind_mat16_cache, warns,
+            prev_euler_cache=prev_euler_cache, frame_cache=frame_cache,
+        )
         keyed_ctrls.append(c)
 
     # 1. Hips (rotation FIRST, then lever-arm-compensated character-local translation) -> Spine -> Neck -> Head
     _do_fk("hips")
     if eff_scope in ("full", "lower") and "hips" in ctrls and "hips" in joints:
         hips_c, hips_j = ctrls["hips"], joints["hips"]
-        hy = abs(_bind_pose_world_pos(prefix, hips_j)[1]) or 72.0
+        main_c = rig.get("main_ctrl") or ""
+        if frame_cache is not None:
+            hips_meta = frame_cache.get("hips_meta")
+            if hips_meta is None or hips_meta[0] != hips_c or hips_meta[1] != hips_j:
+                rp_cached = _bind_pose_world_pos(prefix, hips_j)
+                pars_h = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
+                hips_meta = (
+                    hips_c,
+                    hips_j,
+                    rp_cached,
+                    pars_h[0] if pars_h else None,
+                    bool(main_c and _cache_obj_exists(main_c, frame_cache)),
+                )
+                frame_cache["hips_meta"] = hips_meta
+            _, _, rp_hips, hips_par, has_main_c = hips_meta
+        else:
+            rp_hips = _bind_pose_world_pos(prefix, hips_j)
+            pars_h = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
+            hips_par = pars_h[0] if pars_h else None
+            has_main_c = bool(main_c and cmds.objExists(main_c))
+        hy = abs(rp_hips[1]) or 72.0
         dx = (-hips_delta_norm[0] if mirror else hips_delta_norm[0]) * hy * weight
         dy, dz = hips_delta_norm[1] * hy * weight, hips_delta_norm[2] * hy * weight
         try:
             if rig_mode == "skeleton":
-                rp = _bind_pose_world_pos(prefix, hips_j)
-                cmds.xform(hips_j, ws=True, translation=(rp[0] + dx, rp[1] + dy, rp[2] + dz))
+                cmds.xform(hips_j, ws=True, translation=(rp_hips[0] + dx, rp_hips[1] + dy, rp_hips[2] + dz))
             else:
                 d_in_off = (dx, dy, dz)
-                main_c = rig.get("main_ctrl") or ""
-                pars = cmds.listRelatives(hips_c, parent=True, fullPath=True) or []
-                if om2 is not None and main_c and cmds.objExists(main_c) and pars:
+                if om2 is not None and has_main_c and hips_par:
                     r_main = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(main_c, q=True, ws=True, matrix=True)))
-                    r_off = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(pars[0], q=True, ws=True, matrix=True)))
+                    r_off = _orthonormal_rot_mat16(om2.MMatrix(cmds.xform(hips_par, q=True, ws=True, matrix=True)))
                     dv = om2.MVector(dx, dy, dz) * (r_main * r_off.inverse())
                     d_in_off = (float(dv.x), float(dv.y), float(dv.z))
                 if om2 is not None and hips_v_off_in_off is not None:
@@ -1540,35 +1695,45 @@ def _apply_pose_frame_state_aware(
                     lx, ly, lz = d_in_off
                 cmds.setAttr(f"{hips_c}.translate", lx, ly, lz, type="double3")
             if set_keyframe:
-                keyed += _key_unlocked_attrs(hips_c, ("tx", "ty", "tz"), anim_layer=anim_layer)
+                keyed += _key_unlocked_attrs(hips_c, ("tx", "ty", "tz"), anim_layer=anim_layer, frame_cache=frame_cache)
         except Exception as exc:
             warns.append(f"{hips_c}.translate: {exc}")
 
     for ck in ("waist01", "waist02", "spine01", "spine02", "spine03", "neck", "head"):
         _do_fk(ck)
 
-    # 2. Arms: 2-pass Scapula + Shoulder convergence (cancels AutoClavicle + Global drift), then Elbow/Wrist
+    # 2. Arms: Scapula + Shoulder convergence (cancels AutoClavicle + Global drift, early-exit < 1e-4 deg)
     for sd in ("L", "R"):
         shd_k, arm_k = f"shoulder_{sd}", f"arm00_{sd}"
         if arm_k not in ik_fk_keys and _scope_allows(arm_k, eff_scope):
             c_shd, j_shd = ctrls.get(shd_k), joints.get(shd_k)
             c_arm, j_arm = ctrls.get(arm_k), joints.get(arm_k)
-            if om2 is not None and c_shd and j_shd and c_arm and j_arm and cmds.objExists(c_shd) and cmds.objExists(c_arm):
+            if om2 is not None and c_shd and j_shd and c_arm and j_arm and _cache_obj_exists(c_shd, frame_cache) and _cache_obj_exists(c_arm, frame_cache):
                 qd_shd = quat_slerp(ident_q, eff_deltas.get(shd_k, ident_q), weight)
                 qd_arm = quat_slerp(ident_q, eff_deltas.get(arm_k, ident_q), weight)
-                r_clav_tgt = _compute_fk_target_rot_ws(prefix, j_shd, qd_shd, bind_mat16_cache)
-                m_clav_off = _get_ctrl_to_joint_rot_offset(c_shd, j_shd)
-                m_arm_off = _get_ctrl_to_joint_rot_offset(c_arm, j_arm)
+                r_clav_tgt = _compute_fk_target_rot_ws(prefix, j_shd, qd_shd, bind_mat16_cache, frame_cache=frame_cache)
+                m_clav_off = _get_ctrl_to_joint_rot_offset(c_shd, j_shd, frame_cache=frame_cache)
+                m_arm_off = _get_ctrl_to_joint_rot_offset(c_arm, j_arm, frame_cache=frame_cache)
+                m_clav_c_tgt = m_clav_off.inverse() * r_clav_tgt
+                shd_locked = _cache_rot_locked(c_shd, frame_cache)
+                arm_locked = _cache_rot_locked(c_arm, frame_cache)
                 e_c = prev_euler_cache.get(c_shd) if prev_euler_cache is not None else None
                 e_a = prev_euler_cache.get(c_arm) if prev_euler_cache is not None else None
+                prev_ec: Optional[Tuple[float, float, float]] = None
+                prev_ea: Optional[Tuple[float, float, float]] = None
                 for _ in range(5):
-                    if not any(cmds.getAttr(f"{c_shd}.{a}", lock=True) for a in ("rx", "ry", "rz")):
-                        e_c = _solve_local_euler_from_target_ws(c_shd, m_clav_off.inverse() * r_clav_tgt, prev_euler=e_c)
+                    if not shd_locked:
+                        e_c = _solve_local_euler_from_target_ws(c_shd, m_clav_c_tgt, prev_euler=e_c, frame_cache=frame_cache)
                         cmds.setAttr(f"{c_shd}.rotate", e_c[0], e_c[1], e_c[2], type="double3")
-                    r_arm_tgt = _compute_fk_target_rot_ws(prefix, j_arm, qd_arm, bind_mat16_cache)
-                    if not any(cmds.getAttr(f"{c_arm}.{a}", lock=True) for a in ("rx", "ry", "rz")):
-                        e_a = _solve_local_euler_from_target_ws(c_arm, m_arm_off.inverse() * r_arm_tgt, prev_euler=e_a)
+                    r_arm_tgt = _compute_fk_target_rot_ws(prefix, j_arm, qd_arm, bind_mat16_cache, frame_cache=frame_cache)
+                    if not arm_locked:
+                        e_a = _solve_local_euler_from_target_ws(c_arm, m_arm_off.inverse() * r_arm_tgt, prev_euler=e_a, frame_cache=frame_cache)
                         cmds.setAttr(f"{c_arm}.rotate", e_a[0], e_a[1], e_a[2], type="double3")
+                    shd_ok = shd_locked or (prev_ec is not None and e_c is not None and max(abs(e_c[i] - prev_ec[i]) for i in range(3)) < 1e-4)
+                    arm_ok = arm_locked or (prev_ea is not None and e_a is not None and max(abs(e_a[i] - prev_ea[i]) for i in range(3)) < 1e-4)
+                    if shd_ok and arm_ok:
+                        break
+                    prev_ec, prev_ea = e_c, e_a
                 if prev_euler_cache is not None:
                     if e_c is not None:
                         prev_euler_cache[c_shd] = e_c
@@ -1593,7 +1758,7 @@ def _apply_pose_frame_state_aware(
     if set_keyframe:
         for c in keyed_ctrls:
             try:
-                keyed += _key_unlocked_attrs(c, ("rx", "ry", "rz"), anim_layer=anim_layer)
+                keyed += _key_unlocked_attrs(c, ("rx", "ry", "rz"), anim_layer=anim_layer, frame_cache=frame_cache)
             except Exception as exc:
                 warns.append(f"{c}.key: {exc}")
 
@@ -1607,6 +1772,37 @@ def _apply_pose_frame_state_aware(
         keyed += k_ik
 
     return applied, keyed
+
+
+def _ensure_spine_fk_for_pose(
+    rig: dict,
+    eff_scope: str,
+    key_time: Optional[float] = None,
+    warns: Optional[List[str]] = None,
+) -> bool:
+    """Switch FKIKSpine_M.IKFKBlend back to FK (0.0) if > 0.5, optionally keying key_time."""
+    if eff_scope not in ("full", "upper"):
+        return False
+    sp_sw = rig.get("spine_switch") or (rig.get("switches") or {}).get("Spine_M")
+    if not sp_sw or not cmds.objExists(sp_sw) or not cmds.attributeQuery("IKFKBlend", node=sp_sw, exists=True):
+        return False
+    if cmds.getAttr(f"{sp_sw}.IKFKBlend", lock=True):
+        if warns is not None:
+            warns.append(f"{sp_sw}.IKFKBlend 已锁定，无法自动切回 FK")
+        return False
+    switched = False
+    try:
+        cur_v = float(cmds.getAttr(f"{sp_sw}.IKFKBlend"))
+        if cur_v > 0.5:
+            cmds.setAttr(f"{sp_sw}.IKFKBlend", 0.0)
+            switched = True
+            print(f"[KK Pose] 检测到脊柱处于 IK 模式 ({sp_sw}.IKFKBlend={cur_v:.2f})，已自动切回 FK (0.0) 以保证姿态/动作精确对齐。")
+        if key_time is not None:
+            cmds.setKeyframe(sp_sw, attribute="IKFKBlend", time=(key_time, key_time), value=0.0)
+    except Exception as exc:
+        if warns is not None:
+            warns.append(f"{sp_sw}.IKFKBlend: {exc}")
+    return switched
 
 
 def apply_pose_entry(
@@ -1694,6 +1890,13 @@ def apply_pose_entry(
     bind_mat16_cache: Dict[str, List[float]] = {}
     prev_euler_cache: Dict[str, Tuple[float, float, float]] = {}
 
+    _did_suspend_refresh = False
+    try:
+        if not bool(cmds.refresh(q=True, suspend=True)):
+            cmds.refresh(suspend=True)
+            _did_suspend_refresh = True
+    except Exception:
+        _did_suspend_refresh = False
     _prev_em_mode: Optional[str] = None
     try:
         _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
@@ -1701,8 +1904,10 @@ def apply_pose_entry(
             cmds.evaluationManager(mode="off")
     except Exception:
         _prev_em_mode = None
+    spine_switched = False
     cmds.undoInfo(openChunk=True, chunkName="KK_ApplyPose")
     try:
+        spine_switched = _ensure_spine_fk_for_pose(rig, eff_scope, key_time=None, warns=warns)
         if reset_before_apply:
             _reset_character_to_tpose_unlocked(
                 prefix, rig, eff_scope, set_keyframe=False, mute_override_layers=True
@@ -1757,12 +1962,18 @@ def apply_pose_entry(
                 cmds.evaluationManager(mode=_prev_em_mode)
             except Exception:
                 pass
+        if _did_suspend_refresh:
+            try:
+                cmds.refresh(suspend=False)
+            except Exception:
+                pass
     if stats_out is not None:
         stats_out["applied"] = applied
         stats_out["keyed"] = keyed
         stats_out["anim_layer"] = anim_layer or ""
         stats_out["limb_modes"] = limb_modes
         stats_out["global_spaces"] = global_spaces
+        stats_out["spine_switched_to_fk"] = spine_switched
         stats_out["warnings"] = warns
     return applied
 
@@ -1801,6 +2012,12 @@ def _collect_reset_targets(rig: dict, eff_scope: str) -> List[Tuple[str, Tuple[s
         if pole_c and cmds.objExists(pole_c) and pole_c not in seen_nodes:
             seen_nodes.add(pole_c)
             targets.append((pole_c, ("tx", "ty", "tz")))
+
+    if eff_scope in ("full", "upper"):
+        for sp_ik in (rig.get("ik_spine_ctrls") or []):
+            if sp_ik and cmds.objExists(sp_ik) and sp_ik not in seen_nodes:
+                seen_nodes.add(sp_ik)
+                targets.append((sp_ik, ("tx", "ty", "tz", "rx", "ry", "rz")))
 
     prefix = rig.get("prefix", "")
     sides = []
@@ -2405,11 +2622,18 @@ def apply_animation_clip(
     anime_meta = (data or {}).get("animeMeta")
     if isinstance(anime_meta, dict) and len(frames) >= 2:
         try:
+            eff_dur = float(anime_meta.get("effectiveDurationSec") or 0.0)
             clip_len = float(anime_meta.get("clipLengthSec") or 0.0)
             s_norm = float(anime_meta["startNorm"]) if anime_meta.get("startNorm") is not None else 0.0
             e_norm = float(anime_meta["endNorm"]) if anime_meta.get("endNorm") is not None else 1.0
-            if clip_len > 0.0:
-                seg_sec = clip_len * max(0.05, e_norm - s_norm)
+            base_dur = eff_dur
+            if base_dur <= 0.0 and clip_len > 0.0:
+                meta_spd = float(anime_meta.get("speed") or 1.0)
+                state_spd = float(anime_meta.get("stateSpeed") or 1.0)
+                rate = max(0.05, min(20.0, abs(meta_spd * state_spd))) if (meta_spd > 0.01 and state_spd > 0.01) else 1.0
+                base_dur = clip_len / rate
+            if base_dur > 0.0:
+                seg_sec = base_dur * max(0.05, e_norm - s_norm)
                 if seg_sec > 1e-3:
                     # Exporter samples inclusively from sNorm..eNorm across (N - 1) intervals with no per-frame t field.
                     src_fps = float(len(frames) - 1) / seg_sec
@@ -2476,6 +2700,13 @@ def apply_animation_clip(
     keys_after = 0
     euler_filtered = 0
 
+    _did_suspend_refresh = False
+    try:
+        if not bool(cmds.refresh(q=True, suspend=True)):
+            cmds.refresh(suspend=True)
+            _did_suspend_refresh = True
+    except Exception:
+        _did_suspend_refresh = False
     _prev_em_mode: Optional[str] = None
     try:
         _prev_em_mode = (cmds.evaluationManager(q=True, mode=True) or ["off"])[0]
@@ -2483,8 +2714,10 @@ def apply_animation_clip(
             cmds.evaluationManager(mode="off")
     except Exception:
         _prev_em_mode = None
+    spine_switched = False
     cmds.undoInfo(openChunk=True, chunkName="KK_ApplyAnimClip")
     try:
+        spine_switched = _ensure_spine_fk_for_pose(rig, scope, key_time=t0, warns=warns)
         if reset_before_apply:
             _reset_character_to_tpose_unlocked(
                 prefix, rig, scope, set_keyframe=False, mute_override_layers=True
@@ -2527,6 +2760,20 @@ def apply_animation_clip(
             if limb in (rig.get("pole_ctrls") or {}):
                 cycle_targets.append(rig["pole_ctrls"][limb])
 
+        frame_cache: Dict[str, Any] = {
+            "obj_exists": {},
+            "rot_locked": {},
+            "unlocked_attrs": {},
+            "ctrl_joint_off": {},
+            "ctrl_meta": {},
+            "joint_rest": {},
+        }
+        face_expr_attrs = (
+            [(src_k, dst_a) for src_k, dst_a in expr_map if cmds.attributeQuery(dst_a, node=face_ctrl, exists=True)]
+            if face_ctrl else []
+        )
+        anim_name = (data or {}).get("name", "Anim")
+
         for ft, fr in sampled_frames:
             cmds.currentTime(ft, edit=True)
             end_frame = ft
@@ -2535,7 +2782,7 @@ def apply_animation_clip(
                 "kind": "pose",
                 "data": {
                     "kind": "pose",
-                    "name": (data or {}).get("name", "Anim"),
+                    "name": anim_name,
                     "deltaRot": fr.get("deltaRot") or {},
                     "hipsDeltaNorm": fr.get("hipsDeltaNorm") or [0.0, 0.0, 0.0],
                     "expression": fr.get("expression") or {},
@@ -2548,17 +2795,18 @@ def apply_animation_clip(
             _a_fr, k_fr = _apply_pose_frame_state_aware(
                 prefix, rig, eff_deltas, norm_p["hips_delta_norm"], scope, weight, mirror,
                 ik_fk_keys, active_ik_limbs, bind_mat16_cache, True, anim_layer, warns,
-                hips_v_off_in_off=hips_v_off, ik_rest_offsets=ik_rest_offsets, prev_euler_cache=prev_euler_cache,
+                hips_v_off_in_off=hips_v_off, ik_rest_offsets=ik_rest_offsets,
+                prev_euler_cache=prev_euler_cache, frame_cache=frame_cache,
             )
             total_keyed += k_fr
 
-            if face_ctrl and norm_p["expression"]:
+            if face_expr_attrs and norm_p["expression"]:
                 ex = norm_p["expression"]
-                for src_k, dst_a in expr_map:
-                    if src_k in ex and cmds.attributeQuery(dst_a, node=face_ctrl, exists=True):
+                for src_k, dst_a in face_expr_attrs:
+                    if src_k in ex:
                         try:
                             cmds.setAttr(f"{face_ctrl}.{dst_a}", ex[src_k])
-                            total_keyed += _key_unlocked_attrs(face_ctrl, (dst_a,), anim_layer=anim_layer)
+                            total_keyed += _key_unlocked_attrs(face_ctrl, (dst_a,), anim_layer=anim_layer, frame_cache=frame_cache)
                         except Exception as exc:
                             warns.append(f"{face_ctrl}.{dst_a}@{ft:g}: {exc}")
 
@@ -2608,6 +2856,32 @@ def apply_animation_clip(
                 cmds.evaluationManager(mode=_prev_em_mode)
             except Exception:
                 pass
+        if _did_suspend_refresh:
+            try:
+                cmds.refresh(suspend=False)
+            except Exception:
+                pass
+
+    playback_speed = None
+    try:
+        playback_speed = float(cmds.playbackOptions(q=True, playbackSpeed=True))
+        if abs(playback_speed - 1.0) > 0.01:
+            warns.append(
+                "Maya 播放速度当前非「实时」模式 (playbackSpeed=%.2f)，Alt+V 视觉速度可能偏慢，请在右下角时间滑块设置改为「实时」"
+                % playback_speed
+            )
+    except Exception:
+        playback_speed = None
+    try:
+        dur_txt = ("%.2fs" % seg_sec) if seg_sec > 0.0 else ("%d帧" % len(frames))
+        print(
+            "[KK Pose] 动画帧率换算: 源 %s (%.2ffps) -> Maya %.2ffps 共 %d 帧 (%.1f -> %.1f)"
+            % (dur_txt, src_fps, maya_fps, applied_frames, t0, end_frame)
+        )
+        if playback_speed is not None and abs(playback_speed - 1.0) > 0.01:
+            print("[KK Pose][提示] " + warns[-1])
+    except Exception:
+        pass
 
     if stats_out is not None:
         stats_out["frames"] = applied_frames
@@ -2622,10 +2896,13 @@ def apply_animation_clip(
         stats_out["effective_fps"] = round(src_fps, 3)
         if seg_sec > 0.0:
             stats_out["clip_duration_sec"] = round(seg_sec, 3)
+        if playback_speed is not None:
+            stats_out["maya_playback_speed"] = round(playback_speed, 3)
         stats_out["skipped_dup_frame"] = bool(skip_dup_frame)
         stats_out["anim_layer"] = anim_layer or ""
         stats_out["limb_modes"] = limb_modes
         stats_out["global_spaces"] = global_spaces
+        stats_out["spine_switched_to_fk"] = spine_switched
         stats_out["thinned_keys"] = thinned_keys
         stats_out["euler_filtered"] = euler_filtered
         stats_out["simplified"] = bool(simplify_keys or thin_tolerance > 0.0)

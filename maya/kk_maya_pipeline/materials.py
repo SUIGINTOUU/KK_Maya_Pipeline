@@ -213,7 +213,7 @@ EYE_OVERLAY_SORT_CONTRACT: Dict[str, Dict[str, object]] = {
     "sirome": {"sort_order": 10, "alpha_mode": "opaque", "filter_type": 3, "filter_size": 1.0, "casts_shadows": True, "receive_shadows": False, "outline_exclude": True},
     "hitomi": {"sort_order": 20, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
     "kage": {"sort_order": 30, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.35, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
-    "noseline": {"sort_order": 35, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
+    "noseline": {"sort_order": 35, "alpha_mode": "blend", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
     "eyeline": {"sort_order": 40, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
     "eyelash": {"sort_order": 50, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
     "mayuge": {"sort_order": 60, "alpha_mode": "cutout_soft", "filter_type": 1, "filter_size": 0.25, "casts_shadows": False, "receive_shadows": False, "outline_exclude": True},
@@ -442,6 +442,26 @@ def _set_file_filter(fnode: Optional[str], filter_type: int, filter_size: float)
         cmds.setAttr(f"{fnode}.filter", float(filter_size))
 
 
+def _is_color_management_enabled() -> bool:
+    try:
+        return bool(cmds.colorManagementPrefs(q=True, cmEnabled=True))
+    except Exception:
+        return True
+
+
+def _srgb_to_linear_channel(v: float) -> float:
+    x = max(0.0, float(v))
+    return (x / 12.92) if x <= 0.04045 else (((x + 0.055) / 1.055) ** 2.4)
+
+
+def _to_working_rgb(rgb: List[float], cm_enabled: Optional[bool] = None) -> List[float]:
+    enabled = _is_color_management_enabled() if cm_enabled is None else bool(cm_enabled)
+    out = [max(0.0, float(rgb[i])) if i < len(rgb) else 1.0 for i in range(3)]
+    if enabled:
+        return [_srgb_to_linear_channel(c) for c in out]
+    return out
+
+
 def _build_hair_colormask_plug(
     cm_full: str,
     shd_name: str,
@@ -463,14 +483,19 @@ def _build_hair_colormask_plug(
     c2_rgb = list(col2[:3]) if sum(col2[:3]) > 0.03 else list(base_rgb)
     c3_rgb = list(col3[:3]) if sum(col3[:3]) > 0.03 else list(base_rgb)
 
+    cm_on = _is_color_management_enabled()
+    base_lin = _to_working_rgb(base_rgb, cm_on)
+    c2_lin = _to_working_rgb(c2_rgb, cm_on)
+    c3_lin = _to_working_rgb(c3_rgb, cm_on)
+
     bc_g = cmds.shadingNode("blendColors", asUtility=True, name=sanitize_maya_name(f"{shd_name}_hairCol2BC"))
-    cmds.setAttr(f"{bc_g}.color2", base_rgb[0], base_rgb[1], base_rgb[2], type="double3")
-    cmds.setAttr(f"{bc_g}.color1", c2_rgb[0], c2_rgb[1], c2_rgb[2], type="double3")
+    cmds.setAttr(f"{bc_g}.color2", base_lin[0], base_lin[1], base_lin[2], type="double3")
+    cmds.setAttr(f"{bc_g}.color1", c2_lin[0], c2_lin[1], c2_lin[2], type="double3")
     cmds.connectAttr(f"{cm_file}.outColorG", f"{bc_g}.blender", force=True)
 
     bc_b = cmds.shadingNode("blendColors", asUtility=True, name=sanitize_maya_name(f"{shd_name}_hairCol3BC"))
     cmds.connectAttr(f"{bc_g}.output", f"{bc_b}.color2", force=True)
-    cmds.setAttr(f"{bc_b}.color1", c3_rgb[0], c3_rgb[1], c3_rgb[2], type="double3")
+    cmds.setAttr(f"{bc_b}.color1", c3_lin[0], c3_lin[1], c3_lin[2], type="double3")
     cmds.connectAttr(f"{cm_file}.outColorB", f"{bc_b}.blender", force=True)
     return f"{bc_b}.output"
 
@@ -708,9 +733,10 @@ def _tint_plug(src_rgb_plug: str, col: List[float], name_hint: str) -> str:
     r, g, b = float(col[0]), float(col[1]), float(col[2])
     if abs(r - 1.0) <= 0.02 and abs(g - 1.0) <= 0.02 and abs(b - 1.0) <= 0.02:
         return src_rgb_plug
+    lr, lg, lb = _to_working_rgb([r, g, b])
     mul = cmds.shadingNode("multiplyDivide", asUtility=True, name=sanitize_maya_name(name_hint))
     cmds.connectAttr(src_rgb_plug, f"{mul}.input1", force=True)
-    cmds.setAttr(f"{mul}.input2", r, g, b, type="double3")
+    cmds.setAttr(f"{mul}.input2", lr, lg, lb, type="double3")
     return f"{mul}.output"
 
 
@@ -720,6 +746,37 @@ def _probe_image_alpha_stats(full_path: str, channel: str = "A") -> Tuple[float,
     return op_pct, zr_pct, sm_pct
 
 
+def _load_qimage_rgba8888(full_path: str):
+    """Load an image into non-premultiplied RGBA8888 via Qt (preserves true RGB where A==0).
+
+    Returns `(qimage, width, height, bytes_per_line, buf)` or `None` if Qt cannot decode it.
+    Maya's `om2.MImage.readFromFile` premultiplies RGB by Alpha, destroying `dom_zero_rgb_pct`.
+    """
+    qimg_cls = None
+    try:
+        from PySide6.QtGui import QImage as qimg_cls  # type: ignore
+    except Exception:
+        try:
+            from PySide2.QtGui import QImage as qimg_cls  # type: ignore
+        except Exception:
+            return None
+    qi = qimg_cls(full_path)
+    if qi.isNull():
+        return None
+    fmt = getattr(qimg_cls, "Format_RGBA8888", None)
+    if fmt is None:
+        fmt = getattr(qimg_cls.Format, "Format_RGBA8888")
+    qi_rgba = qi.convertToFormat(fmt)
+    if qi_rgba.isNull():
+        return None
+    w = int(qi_rgba.width())
+    h = int(qi_rgba.height())
+    stride = int(qi_rgba.bytesPerLine())
+    if w <= 0 or h <= 0 or stride < w * 4:
+        return None
+    return qi_rgba, w, h, stride, qi_rgba.constBits()
+
+
 def _probe_image_alpha_and_bg_checked(
     full_path: str,
     channel: str = "A",
@@ -727,16 +784,39 @@ def _probe_image_alpha_and_bg_checked(
 ) -> Tuple[bool, float, float, float, float, str]:
     """Probe PNG channel stats, returning `(ok, opaque_pct, zero_pct, semi_pct, dom_zero_rgb_pct, err)`."""
     try:
+        ch_off = {"R": 0, "G": 1, "B": 2, "A": 3}.get(channel.upper(), 3)
+        qt_data = _load_qimage_rgba8888(full_path)
+        if qt_data is not None:
+            _keep_alive, w, h, stride, buf = qt_data
+            step = max(1, (w * h) // max(1, int(max_samples)))
+            op = zr = sm = cnt = 0
+            zero_buckets: Counter = Counter()
+            for i in range(0, w * h, step):
+                y, x = divmod(i, w)
+                o = y * stride + x * 4
+                v = buf[o + ch_off]
+                if v >= 250:
+                    op += 1
+                elif v <= 5:
+                    zr += 1
+                    if ch_off == 3:
+                        zero_buckets[(buf[o] >> 3, buf[o + 1] >> 3, buf[o + 2] >> 3)] += 1
+                else:
+                    sm += 1
+                cnt += 1
+            d = float(max(1, cnt))
+            dom_pct = (100.0 * zero_buckets.most_common(1)[0][1] / float(zr)) if (zr > 0 and zero_buckets) else 0.0
+            return True, (100.0 * op / d), (100.0 * zr / d), (100.0 * sm / d), dom_pct, ""
+
         img = om2.MImage()
         img.readFromFile(full_path)
         w, h = img.getSize()
         if w <= 0 or h <= 0:
             return False, 100.0, 0.0, 0.0, 0.0, "empty_image_dimensions"
         buf = (ctypes.c_ubyte * (w * h * 4)).from_address(int(img.pixels()))
-        ch_off = {"R": 0, "G": 1, "B": 2, "A": 3}.get(channel.upper(), 3)
         step = max(1, (w * h) // max(1, int(max_samples)))
         op = zr = sm = cnt = 0
-        zero_buckets: Counter = Counter()
+        zero_buckets = Counter()
         for i in range(0, w * h, step):
             o = i * 4
             v = buf[o + ch_off]
@@ -1008,7 +1088,8 @@ def build_materials(
                 if albedo_plug:
                     cmds.connectAttr(albedo_plug, f"{shader}.{color_attr}", force=True)
                 else:
-                    cmds.setAttr(f"{shader}.{color_attr}", r, g, b, type="double3")
+                    sr_w, sg_w, sb_w = _to_working_rgb([r, g, b])
+                    cmds.setAttr(f"{shader}.{color_attr}", sr_w, sg_w, sb_w, type="double3")
 
                 is_transparent = bool(mat.get("transparent", False))
                 opacity_alpha_plug = None
@@ -1138,7 +1219,7 @@ def build_materials(
             if main_full and (not used_baked_tex) and ("kkuts" in shader_str or matcap_full or emissive_full):
                 mr, mg, mb, _ = _probe_image_rgba(main_full)
                 is_dark_maintex = (mr + mg + mb) < 36.0
-            matcap_active = bool(matcap_full and (matcap_flag > 0.5 or is_dark_maintex))
+            matcap_active = bool(matcap_full and ((matcap_flag > 0.5 and not is_skin) or is_dark_maintex))
             matcap_plug = None
             if matcap_active:
                 mc_file, _, _ = _create_matcap_uv_file_node(matcap_full, shd_name)
@@ -1307,7 +1388,14 @@ def build_materials(
                         _wire_hl_p2d(p2d2, "_overtex2", "hlD")
                         c2 = _tint_plug(f"{f2}.outColor", overcol2, f"{shd_name}_hlDownTint")
                         a2_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlDAlphaMD")
-                        cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
+                        oc2_a = max(0.0, min(1.0, float(overcol2[3]))) if len(overcol2) >= 4 else 1.0
+                        if oc2_a < 0.999:
+                            a2_sc = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlDAlphaScaleMD")
+                            cmds.connectAttr(f"{f2}.outAlpha", f"{a2_sc}.input1X", force=True)
+                            cmds.setAttr(f"{a2_sc}.input2X", oc2_a)
+                            cmds.connectAttr(f"{a2_sc}.outputX", f"{a2_md}.input1X", force=True)
+                        else:
+                            cmds.connectAttr(f"{f2}.outAlpha", f"{a2_md}.input1X", force=True)
                         cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a2_md}.input2X", force=True)
                         layers.append((c2, f"{a2_md}.outputX", 1, None))
                     if ot1_full:
@@ -1315,7 +1403,14 @@ def build_materials(
                         _wire_hl_p2d(p2d1, "_overtex1", "hlU")
                         c1 = _tint_plug(f"{f1}.outColor", overcol1, f"{shd_name}_hlUpTint")
                         a1_md = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlUAlphaMD")
-                        cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
+                        oc1_a = max(0.0, min(1.0, float(overcol1[3]))) if len(overcol1) >= 4 else 1.0
+                        if oc1_a < 0.999:
+                            a1_sc = cmds.shadingNode("multiplyDivide", asUtility=True, name=f"{shd_name}_hlUAlphaScaleMD")
+                            cmds.connectAttr(f"{f1}.outAlpha", f"{a1_sc}.input1X", force=True)
+                            cmds.setAttr(f"{a1_sc}.input2X", oc1_a)
+                            cmds.connectAttr(f"{a1_sc}.outputX", f"{a1_md}.input1X", force=True)
+                        else:
+                            cmds.connectAttr(f"{f1}.outAlpha", f"{a1_md}.input1X", force=True)
                         cmds.connectAttr(f"{eye_params}.EyeHighlightOpacity", f"{a1_md}.input2X", force=True)
                         layers.append((c1, f"{a1_md}.outputX", 1, None))
 
@@ -1339,7 +1434,8 @@ def build_materials(
             if albedo_plug:
                 cmds.connectAttr(albedo_plug, f"{shader}.{color_attr}", force=True)
             else:
-                cmds.setAttr(f"{shader}.{color_attr}", r, g, b, type="double3")
+                sr_w, sg_w, sb_w = _to_working_rgb([r, g, b])
+                cmds.setAttr(f"{shader}.{color_attr}", sr_w, sg_w, sb_w, type="double3")
 
             # --- Determine Transparency / Alpha Plug BEFORE Emission so Emission is 100% Alpha-Masked! ---
             is_transparent = bool(mat.get("transparent", False))
@@ -1421,8 +1517,13 @@ def build_materials(
                 elif main_meta_has is True and not _is_zero_byte_file(base_tex_full):
                     is_transparent = True
                     raw_plug = _file_alpha_plug(main_file, main_meta_ch)
-                    resolved_alpha_mode = explicit_alpha_mode
-                    opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                    if is_noseline:
+                        _set_file_filter(main_file, 1, 0.25)
+                        resolved_alpha_mode = "blend"
+                        opacity_alpha_plug = raw_plug
+                    else:
+                        resolved_alpha_mode = explicit_alpha_mode
+                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
                     _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
                 else:
                     ok_m, op_pct, _, sm_pct, _, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch)
@@ -1433,8 +1534,13 @@ def build_materials(
                     else:
                         is_transparent = True
                         raw_plug = _file_alpha_plug(main_file, main_meta_ch)
-                        resolved_alpha_mode = explicit_alpha_mode
-                        opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
+                        if is_noseline:
+                            _set_file_filter(main_file, 1, 0.25)
+                            resolved_alpha_mode = "blend"
+                            opacity_alpha_plug = raw_plug
+                        else:
+                            resolved_alpha_mode = explicit_alpha_mode
+                            opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref) if resolved_alpha_mode in ("cutout_soft", "mask") else raw_plug
                         _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
             elif is_transparent and main_file is not None:
                 if main_meta_has is False:
@@ -1470,19 +1576,26 @@ def build_materials(
                     ok_m, _, z_pct, _, dom_zrgb_pct, err_m = _probe_image_alpha_and_bg_checked(base_tex_full, channel=main_meta_ch, max_samples=16000)
                     if not ok_m:
                         _append_fallback_entry(ledger, idx, raw_name, shader_raw, "corrupt_texture", "opaque_basic", detail=err_m)
-                    elif z_pct >= 5.0:
+                    elif z_pct >= 0.5:
                         cutoff_raw = mat.get("cutoff")
                         kk_cutoff_raw = kk_props.get("_Cutoff")
                         has_cutoff = (
                             (cutoff_raw is not None and _safe_float(cutoff_raw) > 0.0)
                             or (kk_cutoff_raw is not None and _safe_float(kk_cutoff_raw) > 0.0)
                         )
-                        is_cutout_queue = (render_q >= 2451) and has_cutoff
+                        is_cutout_queue = (render_q >= 2451) and has_cutoff and (z_pct >= 5.0)
+                        is_alphatest_trim = (render_q >= 2450) and has_cutoff and (not is_face_skin) and (dom_zrgb_pct >= 65.0)
                         is_sparse_overlay = (z_pct > 90.0) and (dom_zrgb_pct >= 90.0)
-                        if is_eye_iris or is_cutout_queue or is_sparse_overlay:
+                        if (is_eye_iris and z_pct >= 5.0) or is_cutout_queue or is_alphatest_trim or is_sparse_overlay:
                             is_transparent = True
-                            opacity_alpha_plug = _file_alpha_plug(main_file, main_meta_ch)
-                            resolved_alpha_mode = "mask" if is_cutout_queue else "blend"
+                            raw_plug = _file_alpha_plug(main_file, main_meta_ch)
+                            if is_alphatest_trim and (not is_eye_iris) and (not is_cutout_queue) and (not is_sparse_overlay):
+                                _set_file_filter(main_file, 1, 0.35)
+                                opacity_alpha_plug = _build_soft_cutout_alpha_plug(raw_plug, shd_name, cutoff_ref)
+                                resolved_alpha_mode = "cutout_soft"
+                            else:
+                                opacity_alpha_plug = raw_plug
+                                resolved_alpha_mode = "mask" if is_cutout_queue else "blend"
                             _connect_opacity_plug(shader, opacity_alpha_plug, use_std)
             elif (is_noseline and main_file is None and (r + g + b) < 0.05) or (is_gageye and main_file is None):
                 # Untextured noseline or empty gageye card -> hide cleanly in VP2 and log

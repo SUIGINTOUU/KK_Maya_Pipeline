@@ -1593,6 +1593,17 @@ def wire_auto_fit_body(
     if not cmds.attributeQuery("BodyFitStrength", node=outfit_ctrl, exists=True):
         cmds.addAttr(outfit_ctrl, longName="BodyFitStrength", niceName="穿衣防穿模收缩强度", attributeType="double", min=0.0, max=2.0, defaultValue=1.0, keyable=True)
 
+    # Temporarily disable AutoFlattenNipple so snapshot captures pure undeformed BindPose skin & garments
+    saved_afn: Optional[bool] = None
+    if cmds.attributeQuery("AutoFlattenNipple", node=outfit_ctrl, exists=True):
+        try:
+            if not cmds.getAttr(f"{outfit_ctrl}.AutoFlattenNipple", lock=True) and not (cmds.listConnections(f"{outfit_ctrl}.AutoFlattenNipple", s=True, d=False) or []):
+                saved_afn = bool(cmds.getAttr(f"{outfit_ctrl}.AutoFlattenNipple"))
+                if saved_afn:
+                    cmds.setAttr(f"{outfit_ctrl}.AutoFlattenNipple", False)
+        except Exception:
+            saved_afn = None
+
     # Temporarily zero existing blendShape/deltaMush envelopes so we snapshot true bare rest geometry
     saved_envs: List[Tuple[str, float]] = []
     hist_all = cmds.listHistory(body_tr, pdo=True) or []
@@ -2055,6 +2066,11 @@ def wire_auto_fit_body(
             print(f"[KK_Maya] AutoFitBody pre-skin BlendShape built on {body_tr.split('|')[-1]}: {out['targets']}")
         return out
     finally:
+        if saved_afn is not None and cmds.objExists(outfit_ctrl):
+            try:
+                cmds.setAttr(f"{outfit_ctrl}.AutoFlattenNipple", saved_afn)
+            except Exception:
+                pass
         for h_node, orig_e in saved_envs:
             if cmds.objExists(h_node):
                 try:
@@ -2398,6 +2414,7 @@ def sanitize_skeleton_and_skin_weights(
     ledger: List[dict] = []
     dup_joints: List[str] = []
     neg_scale_nodes: List[str] = []
+    twisted_tpose_joints: List[str] = []
     repaired_meshes: List[str] = []
     zero_fixed_total = 0
     over_fixed_total = 0
@@ -2531,6 +2548,64 @@ def sanitize_skeleton_and_skin_weights(
                     detail={"missing_bone_ids": missing_bids[:10]},
                 ))
 
+    # 2c. Read-only T-Pose arm/hand axial twist sanity detector (catches Mod dirty bindpose exports)
+    import math as _math
+
+    def _find_j(*names: str) -> Optional[str]:
+        bmap_s = bone_name_to_node or {}
+        for nm in names:
+            hit = bmap_s.get(nm)
+            if hit and cmds.objExists(hit):
+                return hit
+        low_set = {nm.lower() for nm in names}
+        for j in joints:
+            if j.split("|")[-1].split(":")[-1].lower() in low_set:
+                return j
+        return None
+
+    def _quat_world(node: str):
+        m = om2.MMatrix(cmds.xform(node, q=True, ws=True, matrix=True))
+        return om2.MTransformationMatrix(m).rotation(asQuaternion=True).normal()
+
+    for _side in ("L", "R"):
+        _j_arm = _find_j(f"cf_j_arm00_{_side}", f"cm_j_arm00_{_side}")
+        if not _j_arm:
+            continue
+        try:
+            _q_arm = _quat_world(_j_arm)
+        except Exception:
+            continue
+        _ref_short = _j_arm.split("|")[-1].split(":")[-1]
+        for _j_cand in (
+            _find_j(f"cf_j_forearm01_{_side}", f"cm_j_forearm01_{_side}"),
+            _find_j(f"cf_j_hand_{_side}", f"cm_j_hand_{_side}"),
+        ):
+            if not _j_cand:
+                continue
+            try:
+                _q_c = _quat_world(_j_cand)
+                _dot = min(1.0, abs(_q_arm.x * _q_c.x + _q_arm.y * _q_c.y + _q_arm.z * _q_c.z + _q_arm.w * _q_c.w))
+                _ang_deg = _math.degrees(2.0 * _math.acos(_dot))
+                if _ang_deg > 45.0:
+                    _short_j = _j_cand.split("|")[-1].split(":")[-1]
+                    twisted_tpose_joints.append(_short_j)
+                    _msg = (
+                        f"检测到 {_short_j} 相对大臂静息拧转 {_ang_deg:.1f}°（>45°），"
+                        "疑似导出包 T-Pose 被 Mod 脏 bindpose 污染，请升级导出插件重导"
+                    )
+                    cmds.warning(f"[KK_Maya] {_msg}")
+                    ledger.append(make_rig_ledger_entry(
+                        "RIG_SAN_TWISTED_TPOSE_ARM",
+                        _short_j,
+                        _msg,
+                        "warn_only_preserve_bindpose",
+                        severity="warn",
+                        recoverable=True,
+                        detail={"side": _side, "angle_deg": round(_ang_deg, 2), "ref_joint": _ref_short},
+                    ))
+            except Exception:
+                pass
+
     # 3. Zero-weight, abnormal weight-sum & >max_influences repair on skinned meshes
     g_root = geo_group if (geo_group and cmds.objExists(geo_group)) else root_group
     meshes = cmds.listRelatives(g_root, allDescendents=True, type="transform", fullPath=True) or []
@@ -2630,5 +2705,6 @@ def sanitize_skeleton_and_skin_weights(
         "over4_verts_fixed": over_fixed_total,
         "negative_scale_nodes": neg_scale_nodes,
         "duplicate_joint_names": dup_joints,
+        "twisted_tpose_joints": twisted_tpose_joints,
         "fallback_ledger": ledger,
     }

@@ -298,6 +298,125 @@ def _sync_optix_imager(enable: bool) -> None:
                     pass
 
 
+def _save_render_outline_state(
+    enabled: Optional[bool] = None,
+    width: Optional[float] = None,
+    width_scale: Optional[float] = None,
+    color: Optional[Tuple[float, float, float]] = None,
+    silhouette_only: Optional[bool] = None,
+) -> None:
+    if not cmds.objExists("defaultArnoldRenderOptions"):
+        return
+    opts = "defaultArnoldRenderOptions"
+    if enabled is not None:
+        if not cmds.attributeQuery("kkRenderOutlineEnabled", node=opts, exists=True):
+            cmds.addAttr(opts, longName="kkRenderOutlineEnabled", attributeType="bool", defaultValue=bool(enabled))
+        _set_attr_safe(opts, "kkRenderOutlineEnabled", bool(enabled))
+    if width is not None:
+        if not cmds.attributeQuery("kkRenderOutlineWidth", node=opts, exists=True):
+            cmds.addAttr(opts, longName="kkRenderOutlineWidth", attributeType="double", min=0.1, max=8.0, defaultValue=float(width))
+        _set_attr_safe(opts, "kkRenderOutlineWidth", max(0.1, min(8.0, float(width))))
+    if width_scale is not None:
+        if not cmds.attributeQuery("kkRenderOutlineWidthScale", node=opts, exists=True):
+            cmds.addAttr(opts, longName="kkRenderOutlineWidthScale", attributeType="double", min=0.05, max=5.0, defaultValue=float(width_scale))
+        _set_attr_safe(opts, "kkRenderOutlineWidthScale", max(0.05, min(5.0, float(width_scale))))
+    if color is not None and len(color) >= 3:
+        if not cmds.attributeQuery("kkRenderOutlineColor", node=opts, exists=True):
+            cmds.addAttr(opts, longName="kkRenderOutlineColor", attributeType="double3")
+            cmds.addAttr(opts, longName="kkRenderOutlineColorR", attributeType="double", parent="kkRenderOutlineColor")
+            cmds.addAttr(opts, longName="kkRenderOutlineColorG", attributeType="double", parent="kkRenderOutlineColor")
+            cmds.addAttr(opts, longName="kkRenderOutlineColorB", attributeType="double", parent="kkRenderOutlineColor")
+        _set_attr_safe(opts, "kkRenderOutlineColor", (float(color[0]), float(color[1]), float(color[2])))
+    if silhouette_only is not None:
+        if not cmds.attributeQuery("kkRenderOutlineSilhouetteOnly", node=opts, exists=True):
+            cmds.addAttr(opts, longName="kkRenderOutlineSilhouetteOnly", attributeType="bool", defaultValue=bool(silhouette_only))
+        _set_attr_safe(opts, "kkRenderOutlineSilhouetteOnly", bool(silhouette_only))
+
+
+def get_render_outline_options() -> dict:
+    """Read persisted render-settings-only black outline options from `defaultArnoldRenderOptions`."""
+    opts = "defaultArnoldRenderOptions"
+    flt = "defaultArnoldFilter"
+    flt_name = str(cmds.getAttr(f"{flt}.aiTranslator") or "") if (cmds.objExists(flt) and cmds.attributeQuery("aiTranslator", node=flt, exists=True)) else ""
+    flt_w = float(cmds.getAttr(f"{flt}.width")) if (cmds.objExists(flt) and cmds.attributeQuery("width", node=flt, exists=True)) else 1.5
+
+    enabled = bool(cmds.getAttr(f"{opts}.kkRenderOutlineEnabled")) if (cmds.objExists(opts) and cmds.attributeQuery("kkRenderOutlineEnabled", node=opts, exists=True)) else (flt_name == "contour")
+    width = float(cmds.getAttr(f"{opts}.kkRenderOutlineWidth")) if (cmds.objExists(opts) and cmds.attributeQuery("kkRenderOutlineWidth", node=opts, exists=True)) else flt_w
+    wscale = float(cmds.getAttr(f"{opts}.kkRenderOutlineWidthScale")) if (cmds.objExists(opts) and cmds.attributeQuery("kkRenderOutlineWidthScale", node=opts, exists=True)) else 1.0
+    color = (0.02, 0.02, 0.03)
+    if cmds.objExists(opts) and cmds.attributeQuery("kkRenderOutlineColor", node=opts, exists=True):
+        try:
+            cvals = cmds.getAttr(f"{opts}.kkRenderOutlineColor")[0]
+            color = (float(cvals[0]), float(cvals[1]), float(cvals[2]))
+        except Exception:
+            pass
+    sil_only = bool(cmds.getAttr(f"{opts}.kkRenderOutlineSilhouetteOnly")) if (cmds.objExists(opts) and cmds.attributeQuery("kkRenderOutlineSilhouetteOnly", node=opts, exists=True)) else True
+    return {
+        "enabled": enabled,
+        "width": width,
+        "width_scale": wscale,
+        "color": color,
+        "silhouette_only": sil_only,
+        "filter": flt_name,
+        "filter_width": flt_w,
+    }
+
+
+def _apply_aitoon_outline_settings(
+    toon: str,
+    shd: str,
+    prof: dict,
+    is_skin: bool,
+    kk_profile: Optional[dict] = None,
+    outline_opts: Optional[dict] = None,
+) -> None:
+    """Configure Arnold render-time `aiToon` silhouette/edge lines (never touches meshes or VP2 shaders)."""
+    if outline_opts is not None and outline_opts.get("enabled") is not None:
+        if not bool(outline_opts["enabled"]):
+            _set_attr_safe(toon, "enableSilhouette", 0)
+            _set_attr_safe(toon, "edgeWidthScale", 0.0)
+            _set_attr_safe(toon, "silhouetteWidthScale", 0.0)
+            return
+        raw_col = outline_opts.get("color") or (0.02, 0.02, 0.03)
+        ec = (float(raw_col[0]), float(raw_col[1]), float(raw_col[2]))
+        wscale = max(0.05, float(outline_opts.get("width_scale", 1.0)))
+        sil_only = bool(outline_opts.get("silhouette_only", True))
+        sil_w = (max(0.55, prof["edge_scale"] * 1.8) if is_skin else max(0.50, prof["edge_scale"] * 1.25)) * wscale
+        _set_attr_safe(toon, "enableSilhouette", 1)
+        _set_attr_safe(toon, "silhouetteColor", ec)
+        _set_attr_safe(toon, "silhouetteWidthScale", sil_w)
+        if sil_only:
+            _set_attr_safe(toon, "edgeWidthScale", 0.0)
+        else:
+            _set_attr_safe(toon, "edgeColor", ec)
+            _set_attr_safe(toon, "edgeWidthScale", (0.22 if is_skin else prof["edge_scale"]) * wscale)
+        return
+
+    if kk_profile:
+        toon_cfg = kk_profile.get("toon") or {}
+        lw = float(toon_cfg.get("lineWidthG", 0.25))
+        lc = toon_cfg.get("lineColor") or [0.22, 0.16, 0.20]
+        ec = (float(lc[0]) * 0.6, float(lc[1]) * 0.6, float(lc[2]) * 0.6) if len(lc) >= 3 else prof["edge_color"]
+        if lw <= 0.001:
+            _set_attr_safe(toon, "enableSilhouette", 0)
+            _set_attr_safe(toon, "edgeWidthScale", 0.0)
+            _set_attr_safe(toon, "silhouetteWidthScale", 0.0)
+        else:
+            esc = max(0.18, min(0.85, lw * 1.3)) * (0.62 if is_skin else 1.0)
+            _set_attr_safe(toon, "enableSilhouette", 1)
+            _set_attr_safe(toon, "edgeColor", ec)
+            _set_attr_safe(toon, "silhouetteColor", ec)
+            _set_attr_safe(toon, "edgeWidthScale", esc)
+            _set_attr_safe(toon, "silhouetteWidthScale", esc)
+    else:
+        _set_attr_safe(toon, "enableSilhouette", 1)
+        ec = prof["edge_color"]
+        _set_attr_safe(toon, "edgeColor", ec)
+        _set_attr_safe(toon, "silhouetteColor", ec)
+        _set_attr_safe(toon, "edgeWidthScale", prof["edge_scale"])
+        _set_attr_safe(toon, "silhouetteWidthScale", prof["edge_scale"])
+
+
 def _query_free_vram_mb() -> Optional[int]:
     """Query free NVIDIA GPU VRAM in MiB via nvidia-smi (no window flash, short timeout)."""
     try:
@@ -344,11 +463,15 @@ def apply_rtx4060_arnold_settings(
     use_toon_contour: bool = True,
     preset: Optional[str] = None,
     allow_gpu_fallback: bool = True,
+    enable_outline: Optional[bool] = None,
+    outline_width: Optional[float] = None,
 ) -> dict:
     """Configure Arnold 7.5.4+ for RTX 4060 (8GB VRAM) / Ryzen 7 8845H.
 
     Backwards-compatible with `(width, height, use_toon_contour)` calls.
     Optional `preset`: `'toon_draft'`, `'toon_gpu'`, `'toon_final'`, or `'sss_gpu'`.
+    Optional `enable_outline`: `True` forces Arnold `contour` filter (disables OptiX);
+    `False` forces `gaussian` filter; `None` keeps preset default.
     Includes a live free-VRAM guard that falls back to CPU when free VRAM < 2500 MiB
     (prevents `ai.dll+0x1B04B6A` / `nvoptix.dll` allocation crash while games are open).
     """
@@ -360,9 +483,19 @@ def apply_rtx4060_arnold_settings(
         preset_key = "toon_final" if use_toon_contour else "sss_gpu"
     cfg = ARNOLD_PRESETS[preset_key]
 
+    eff_filter = str(cfg["filter"])
+    eff_filter_width = float(cfg["filter_width"])
+    eff_optix = bool(cfg["optix"])
+    if enable_outline is True:
+        eff_filter = "contour"
+        eff_filter_width = float(outline_width) if outline_width is not None else (eff_filter_width if cfg["filter"] == "contour" else 1.6)
+        eff_optix = False
+    elif enable_outline is False:
+        eff_filter = "gaussian"
+        eff_filter_width = 1.8
+
     free_vram_mb = _query_free_vram_mb() if cfg["device"] == 1 else None
     eff_device = int(cfg["device"])
-    eff_optix = bool(cfg["optix"])
     vram_fallback = False
     if eff_device == 1 and allow_gpu_fallback and free_vram_mb is not None and free_vram_mb < _MIN_GPU_VRAM_MB:
         eff_device = 0
@@ -426,9 +559,11 @@ def apply_rtx4060_arnold_settings(
     _set_attr_safe("defaultResolution", "height", h)
     _set_attr_safe("defaultResolution", "deviceAspectRatio", float(w) / float(max(1, h)))
 
-    _set_attr_safe("defaultArnoldFilter", "aiTranslator", cfg["filter"], attr_type="string")
-    _set_attr_safe("defaultArnoldFilter", "width", cfg["filter_width"])
+    _set_attr_safe("defaultArnoldFilter", "aiTranslator", eff_filter, attr_type="string")
+    _set_attr_safe("defaultArnoldFilter", "width", eff_filter_width)
     _sync_optix_imager(eff_optix)
+    eff_outline_on = (eff_filter == "contour")
+    _save_render_outline_state(enabled=eff_outline_on, width=eff_filter_width)
 
     return {
         "renderer": "arnold",
@@ -440,6 +575,9 @@ def apply_rtx4060_arnold_settings(
         "autotx": autotx_enabled,
         "autotx_dir": autotx_dir,
         "resolution": (w, h),
+        "outline_enabled": eff_outline_on,
+        "filter": eff_filter,
+        "filter_width": eff_filter_width,
     }
 
 
@@ -1089,7 +1227,12 @@ def _configure_kk_native_cel_ramp(rmp: str, shadow_rgb: Tuple[float, float, floa
         cmds.setAttr(f"{rmp}.colorEntryList[{idx}].color", cr, cg, cb, type="double3")
 
 
-def _get_or_create_aitoon(shd: str, rim_shape: str = "", kk_profile: Optional[dict] = None) -> Optional[str]:
+def _get_or_create_aitoon(
+    shd: str,
+    rim_shape: str = "",
+    kk_profile: Optional[dict] = None,
+    outline_opts: Optional[dict] = None,
+) -> Optional[str]:
     toon_name = f"{shd}_aiToon"
     profile_key = _classify_material_profile(shd)
     prof = MATERIAL_PROFILES[profile_key]
@@ -1145,29 +1288,7 @@ def _get_or_create_aitoon(shd: str, rim_shape: str = "", kk_profile: Optional[di
             pass
     _configure_spec_ramp(toon, shd, prof)
 
-    if kk_profile:
-        toon_cfg = kk_profile.get("toon") or {}
-        lw = float(toon_cfg.get("lineWidthG", 0.25))
-        lc = toon_cfg.get("lineColor") or [0.22, 0.16, 0.20]
-        ec = (float(lc[0]) * 0.6, float(lc[1]) * 0.6, float(lc[2]) * 0.6) if len(lc) >= 3 else prof["edge_color"]
-        if lw <= 0.001:
-            _set_attr_safe(toon, "enableSilhouette", 0)
-            _set_attr_safe(toon, "edgeWidthScale", 0.0)
-            _set_attr_safe(toon, "silhouetteWidthScale", 0.0)
-        else:
-            esc = max(0.18, min(0.85, lw * 1.3)) * (0.62 if is_skin else 1.0)
-            _set_attr_safe(toon, "enableSilhouette", 1)
-            _set_attr_safe(toon, "edgeColor", ec)
-            _set_attr_safe(toon, "silhouetteColor", ec)
-            _set_attr_safe(toon, "edgeWidthScale", esc)
-            _set_attr_safe(toon, "silhouetteWidthScale", esc)
-    else:
-        _set_attr_safe(toon, "enableSilhouette", 1)
-        ec = prof["edge_color"]
-        _set_attr_safe(toon, "edgeColor", ec)
-        _set_attr_safe(toon, "silhouetteColor", ec)
-        _set_attr_safe(toon, "edgeWidthScale", prof["edge_scale"])
-        _set_attr_safe(toon, "silhouetteWidthScale", prof["edge_scale"])
+    _apply_aitoon_outline_settings(toon, shd, prof, is_skin=is_skin, kk_profile=kk_profile, outline_opts=outline_opts)
     _set_attr_safe(toon, "rimLightWidth", prof["rim_width"])
     _set_attr_safe(toon, "rimLightColor", prof["rim_tint"])
     if rim_shape and cmds.objExists(rim_shape):
@@ -1559,7 +1680,13 @@ def _sync_bloom_imager(post_cfg: dict, enable: bool = True) -> None:
         pass
 
 
-def switch_character_render_style(style: str = "mihoyo", prefix: Optional[str] = None, kk_profile: Optional[dict] = None, rim_shape: str = "") -> int:
+def switch_character_render_style(
+    style: str = "mihoyo",
+    prefix: Optional[str] = None,
+    kk_profile: Optional[dict] = None,
+    rim_shape: str = "",
+    outline_opts: Optional[dict] = None,
+) -> int:
     """Switch character materials between 'vp2', 'mihoyo' (SG.aiSurfaceShader + opacity closure), and 'sss'."""
     ensure_arnold_loaded()
     clean_pref = _clean_prefix(prefix)
@@ -1582,7 +1709,7 @@ def switch_character_render_style(style: str = "mihoyo", prefix: Optional[str] =
         if style_l in ("mihoyo", "kk_native"):
             if _should_skip_aitoon(shd):
                 continue
-            toon = _get_or_create_aitoon(shd, rim_shape=rim_shape, kk_profile=kk_profile)
+            toon = _get_or_create_aitoon(shd, rim_shape=rim_shape, kk_profile=kk_profile, outline_opts=outline_opts)
             if not toon:
                 continue
             opacity_plug = _get_opacity_source_plug(shd)
@@ -1621,17 +1748,114 @@ def switch_character_render_style(style: str = "mihoyo", prefix: Optional[str] =
     return updated
 
 
+def set_render_outline_options(
+    enabled: bool = True,
+    prefix: Optional[str] = None,
+    color: Tuple[float, float, float] = (0.02, 0.02, 0.03),
+    width: float = 1.6,
+    width_scale: float = 1.0,
+    silhouette_only: bool = True,
+) -> dict:
+    """Toggle render-settings-only black body/edge outline via Arnold `contour` filter & `aiToon`.
+
+    Never creates geometry shells, never modifies skinned meshes, and never touches VP2 `standardSurface`.
+    """
+    if not ensure_arnold_loaded():
+        raise RuntimeError("Arnold (mtoa) plugin is not available in this Maya session.")
+
+    if not cmds.objExists("defaultArnoldRenderOptions"):
+        cmds.createNode("aiOptions", name="defaultArnoldRenderOptions", skipSelect=True)
+    if not cmds.objExists("defaultArnoldFilter"):
+        cmds.createNode("aiAOVFilter", name="defaultArnoldFilter", skipSelect=True)
+
+    eff_enabled = bool(enabled)
+    eff_width = max(0.1, min(8.0, float(width)))
+    eff_wscale = max(0.05, min(5.0, float(width_scale)))
+    eff_color = (float(color[0]), float(color[1]), float(color[2]))
+    eff_sil_only = bool(silhouette_only)
+    eff_filter = "contour" if eff_enabled else "gaussian"
+    eff_flt_width = eff_width if eff_enabled else 1.8
+
+    _set_attr_safe("defaultArnoldFilter", "aiTranslator", eff_filter, attr_type="string")
+    _set_attr_safe("defaultArnoldFilter", "width", eff_flt_width)
+    if eff_enabled:
+        _sync_optix_imager(False)
+        _set_attr_safe("defaultArnoldRenderOptions", "outputVarianceAOVs", 0)
+
+    _save_render_outline_state(
+        enabled=eff_enabled,
+        width=eff_width,
+        width_scale=eff_wscale,
+        color=eff_color,
+        silhouette_only=eff_sil_only,
+    )
+
+    outline_opts = {
+        "enabled": eff_enabled,
+        "width": eff_width,
+        "width_scale": eff_wscale,
+        "color": eff_color,
+        "silhouette_only": eff_sil_only,
+    }
+    clean_pref = _clean_prefix(prefix)
+    updated = 0
+    seen_toons: set = set()
+    for shd in _find_character_shaders(clean_pref):
+        toon = f"{shd}_aiToon"
+        if cmds.objExists(toon) and cmds.nodeType(toon) == "aiToon" and toon not in seen_toons:
+            seen_toons.add(toon)
+            prof_key = _classify_material_profile(shd)
+            prof = MATERIAL_PROFILES[prof_key]
+            _apply_aitoon_outline_settings(toon, shd, prof, is_skin=(prof_key == "skin"), kk_profile=None, outline_opts=outline_opts)
+            updated += 1
+    if clean_pref is None:
+        for nd in _collect_owned_nodes():
+            if cmds.objExists(nd) and cmds.nodeType(nd) == "aiToon" and nd not in seen_toons:
+                seen_toons.add(nd)
+                base_shd = nd[:-7] if nd.endswith("_aiToon") and cmds.objExists(nd[:-7]) else nd
+                prof_key = _classify_material_profile(base_shd)
+                prof = MATERIAL_PROFILES[prof_key]
+                _apply_aitoon_outline_settings(nd, base_shd, prof, is_skin=(prof_key == "skin"), kk_profile=None, outline_opts=outline_opts)
+                updated += 1
+
+    return {
+        "enabled": eff_enabled,
+        "filter": eff_filter,
+        "filter_width": eff_flt_width,
+        "width": eff_width,
+        "width_scale": eff_wscale,
+        "color": eff_color,
+        "silhouette_only": eff_sil_only,
+        "shaders_updated": updated,
+    }
+
+
 def apply_render_style_preset(
     style_key: str,
     prefix: Optional[str] = None,
     arnold_preset: Optional[str] = None,
     render_profile_path: Optional[str] = None,
+    enable_outline: Optional[bool] = None,
+    outline_color: Tuple[float, float, float] = (0.02, 0.02, 0.03),
+    outline_width: Optional[float] = None,
+    outline_width_scale: float = 1.0,
+    outline_silhouette_only: bool = True,
 ) -> dict:
     """Unified zero-residue render preset switcher ('kk_native' / 'mihoyo' / 'sss' / 'vp2')."""
     clean_pref = _clean_prefix(prefix)
     sk = (style_key or "kk_native").strip().lower()
     if sk not in RENDER_STYLE_PRESETS:
         sk = "kk_native"
+
+    outline_opts = None
+    if enable_outline is not None:
+        outline_opts = {
+            "enabled": bool(enable_outline),
+            "color": (float(outline_color[0]), float(outline_color[1]), float(outline_color[2])),
+            "width": float(outline_width) if outline_width is not None else 1.6,
+            "width_scale": max(0.05, float(outline_width_scale)),
+            "silhouette_only": bool(outline_silhouette_only),
+        }
 
     cleaned = cleanup_render_preset_nodes(prefix=clean_pref)
 
@@ -1646,23 +1870,65 @@ def apply_render_style_preset(
 
     if sk == "kk_native":
         profile, src_path = resolve_render_profile(clean_pref, render_profile_path)
-        cfg = apply_rtx4060_arnold_settings(use_toon_contour=True, preset=arnold_preset or "toon_final")
+        cfg = apply_rtx4060_arnold_settings(
+            use_toon_contour=True,
+            preset=arnold_preset or "toon_final",
+            enable_outline=enable_outline,
+            outline_width=outline_width,
+        )
+        if outline_opts is not None:
+            _save_render_outline_state(
+                enabled=outline_opts["enabled"],
+                width=cfg.get("filter_width"),
+                width_scale=outline_opts["width_scale"],
+                color=outline_opts["color"],
+                silhouette_only=outline_opts["silhouette_only"],
+            )
         rig_grp, rim_shp = create_kk_native_light_rig(profile, prefix=clean_pref or "KK_Native")
-        cnt = switch_character_render_style("kk_native", prefix=clean_pref, kk_profile=profile, rim_shape=rim_shp)
+        cnt = switch_character_render_style("kk_native", prefix=clean_pref, kk_profile=profile, rim_shape=rim_shp, outline_opts=outline_opts)
         _apply_face_self_shadow(clean_pref, bool((profile.get("toon") or {}).get("faceShadow", False)))
         _sync_bloom_imager(profile.get("post") or {}, enable=(cfg.get("preset") != "toon_draft"))
         return {"style": "kk_native", "rig": rig_grp, "shaders_updated": cnt, "cleaned": cleaned, "profile_source": src_path, "arnold": cfg}
 
     if sk == "mihoyo":
-        cfg = apply_rtx4060_arnold_settings(use_toon_contour=True, preset=arnold_preset or "toon_final")
+        cfg = apply_rtx4060_arnold_settings(
+            use_toon_contour=True,
+            preset=arnold_preset or "toon_final",
+            enable_outline=enable_outline,
+            outline_width=outline_width,
+        )
+        if outline_opts is not None:
+            _save_render_outline_state(
+                enabled=outline_opts["enabled"],
+                width=cfg.get("filter_width"),
+                width_scale=outline_opts["width_scale"],
+                color=outline_opts["color"],
+                silhouette_only=outline_opts["silhouette_only"],
+            )
         rig_grp = create_mihoyo_anime_light_rig(prefix=clean_pref or "KK_Mihoyo")
-        cnt = switch_character_render_style("mihoyo", prefix=clean_pref)
+        cnt = switch_character_render_style("mihoyo", prefix=clean_pref, outline_opts=outline_opts)
         return {"style": "mihoyo", "rig": rig_grp, "shaders_updated": cnt, "cleaned": cleaned, "profile_source": "", "arnold": cfg}
 
-    cfg = apply_rtx4060_arnold_settings(use_toon_contour=False, preset=arnold_preset or "sss_gpu")
+    cfg = apply_rtx4060_arnold_settings(
+        use_toon_contour=False,
+        preset=arnold_preset or "sss_gpu",
+        enable_outline=enable_outline,
+        outline_width=outline_width,
+    )
+    if outline_opts is not None:
+        _save_render_outline_state(
+            enabled=outline_opts["enabled"],
+            width=cfg.get("filter_width"),
+            width_scale=outline_opts["width_scale"],
+            color=outline_opts["color"],
+            silhouette_only=outline_opts["silhouette_only"],
+        )
     rig_grp = create_sss_studio_light_rig(prefix=clean_pref or "KK_SSS")
     cnt = switch_character_render_style("sss", prefix=clean_pref)
-    return {"style": "sss", "rig": rig_grp, "shaders_updated": cnt, "cleaned": cleaned, "profile_source": "", "arnold": cfg}
+    res_dict = {"style": "sss", "rig": rig_grp, "shaders_updated": cnt, "cleaned": cleaned, "profile_source": "", "arnold": cfg}
+    if enable_outline is True:
+        res_dict["outline_note"] = "SSS 模式使用 standardSurface/aiStandardSurface，Arnold contour 滤镜不会为其原生绘制黑描边；如需渲染期黑描边请切换至 kk_native 或 mihoyo（不改蒙皮与 VP2 材质）。"
+    return res_dict
 
 
 _VP2_SNAPSHOT_ATTRS = (

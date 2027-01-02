@@ -34,7 +34,10 @@ DEFAULT_EXPORT_DIR = r"F:\KK\KKGAME\Export_Maya"
 OPTION_VAR_EXPORT_DIR = "KK_Maya_ExportDir"
 WINDOW_OBJECT_NAME = "KKMayaPipelineWindow"
 SLIDER_RAIL_HEIGHT = 2.6
-_INTIMATE_SCALE10_ATTRS = frozenset({"VaginaOpen", "Tongdao_Kaihe", "LabiaSpreadL", "LabiaSpreadR", "AnusOpen"})
+_INTIMATE_SCALE10_ATTRS = frozenset({
+    "VaginaOpen", "Tongdao_Kaihe", "LabiaSpreadL", "LabiaSpreadR",
+    "AnusOpen", "AnusCanal_Dilate",
+})
 
 
 def list_scene_character_prefixes() -> List[Dict[str, object]]:
@@ -123,7 +126,7 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or _get_maya_main_window())
         self.setObjectName(WINDOW_OBJECT_NAME)
-        self.setWindowTitle("KK -> Maya ADV-Style 绑定与控制面板 v5.2.0")
+        self.setWindowTitle("KK -> Maya ADV-Style 绑定与控制面板 v5.2.1")
         self.resize(575, 810)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
@@ -377,6 +380,36 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         r_pre.addWidget(btn_apply_pre)
         arn_lay.addLayout(r_pre)
 
+        r_out = QtWidgets.QHBoxLayout()
+        r_out.addWidget(QtWidgets.QLabel("角色描边:"))
+        try:
+            from .render_arnold import get_render_outline_options
+            _out_opts = get_render_outline_options() or {}
+        except Exception:
+            _out_opts = {}
+        self.chk_render_outline = QtWidgets.QCheckBox("启用描边")
+        self.chk_render_outline.setToolTip("启用/关闭仅渲染设置生效的 Arnold 黑色角色描边（不改模型几何与 VP2 材质）")
+        self.chk_render_outline.setChecked(bool(_out_opts.get("enabled", False)))
+        self.chk_outline_silhouette = QtWidgets.QCheckBox("仅外轮廓")
+        self.chk_outline_silhouette.setToolTip("仅绘制角色外轮廓线（silhouette_only），减少面部与衣服内部杂线")
+        self.chk_outline_silhouette.setChecked(bool(_out_opts.get("silhouette_only", True)))
+        self.dsb_outline_width = QtWidgets.QDoubleSpinBox()
+        self.dsb_outline_width.setRange(0.1, 8.0)
+        self.dsb_outline_width.setSingleStep(0.1)
+        self.dsb_outline_width.setDecimals(2)
+        self.dsb_outline_width.setFixedWidth(68)
+        self.dsb_outline_width.setValue(float(_out_opts.get("width", 1.6)))
+        self.dsb_outline_width.setToolTip("调节 Arnold 描边线宽 (0.10 ~ 8.00，改动即时生效)")
+        self.chk_render_outline.toggled.connect(self._on_render_outline_changed)
+        self.chk_outline_silhouette.toggled.connect(self._on_render_outline_changed)
+        self.dsb_outline_width.valueChanged.connect(self._on_render_outline_changed)
+        r_out.addWidget(self.chk_render_outline)
+        r_out.addWidget(self.chk_outline_silhouette)
+        r_out.addWidget(QtWidgets.QLabel("线宽:"))
+        r_out.addWidget(self.dsb_outline_width)
+        r_out.addStretch(1)
+        arn_lay.addLayout(r_out)
+
         r_mat = QtWidgets.QHBoxLayout()
         r_mat.addWidget(QtWidgets.QLabel("目标材质:"))
         self.cmb_render_mat = QtWidgets.QComboBox()
@@ -449,7 +482,13 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
     # =========================================================================
     def _build_outfit_tab(self):
         tab = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(tab)
+        outer_lay = QtWidgets.QVBoxLayout(tab)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        inner_w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(inner_w)
 
         top_row = QtWidgets.QHBoxLayout()
         top_row.addWidget(QtWidgets.QLabel("场景控制器:"))
@@ -647,9 +686,114 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         self.sld_canal_glow.valueChanged.connect(lambda v: self._on_intimate_slider_changed("Canal_InnerGlow", v / 100.0))
         bp_grid.addWidget(self.sld_canal_glow, 2, 1)
         int_v.addLayout(bp_grid)
+
+        # Rear Anus independent driver & refinement controls (anus_canal_builder / ctrl_intimate)
+        anus_box = QtWidgets.QGroupBox("后庭独立驱动与精修 (Anus)")
+        anus_v = QtWidgets.QVBoxLayout(anus_box)
+
+        anus_grid = QtWidgets.QGridLayout()
+        anus_scale_specs = [
+            ("后庭通道扩张 (AnusCanal_Dilate)", "AnusCanal_Dilate", 0, 100, 10.0, "调节 CTRL_Intimate.AnusCanal_Dilate（后庭内部通道扩张，范围 0.0 ~ 10.0，支持 K 帧）"),
+            ("后庭外翻/紧缩 (AnusEversion)", "AnusEversion", -100, 100, 100.0, "调节 CTRL_Intimate.AnusEversion（正值外翻 / 负值紧缩，范围 -1.0 ~ 1.0，支持 K 帧）"),
+        ]
+        for r_i, (lbl, attr, rmin, rmax, scale_div, tip) in enumerate(anus_scale_specs):
+            anus_grid.addWidget(QtWidgets.QLabel(lbl), r_i, 0)
+            sld = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            sld.setRange(rmin, rmax)
+            sld.setValue(0)
+            sld.setToolTip(tip)
+            sld.valueChanged.connect(lambda val, a=attr, d=scale_div: self._on_intimate_slider_changed(a, val / d))
+            anus_grid.addWidget(sld, r_i, 1)
+            self._intimate_sliders[attr] = sld
+
+        anus_extra_sliders = [
+            ("后庭触发半径 (Anus_Chufa_BanJing)", "sld_anus_radius", "Anus_Chufa_BanJing", 5, 500, 65, 10.0, "调节后庭近距自动开合触发半径 (0.5 ~ 50.0，默认 6.5*hs)"),
+            ("后庭蠕动频率 (Anus_BreathPulse_Rate)", "sld_anus_bp_rate", "Anus_BreathPulse_Rate", 10, 400, 85, 100.0, "调节后庭独立呼吸蠕动频率 (0.10 ~ 4.00，默认 0.85)"),
+            ("后庭蠕动幅度 (Anus_BreathPulse_Amp)", "sld_anus_bp_amp", "Anus_BreathPulse_Amp", 0, 100, 40, 100.0, "调节后庭独立呼吸蠕动幅度 (0.00 ~ 1.00，默认 0.40)"),
+            ("后庭通道不透明度 (AnusCanal_Opacity)", "sld_anus_opacity", "AnusCanal_Opacity", 15, 100, 100, 100.0, "调节后庭通道网格不透明度 (0.15 ~ 1.00，默认 1.00)"),
+            ("后庭内壁柔光 (AnusCanal_InnerGlow)", "sld_anus_glow", "AnusCanal_InnerGlow", 0, 100, 72, 100.0, "调节后庭通道内壁柔光亮度 (0.00 ~ 1.00，默认 0.72)"),
+        ]
+        base_r = len(anus_scale_specs)
+        for off_r, (lbl, w_attr, attr, rmin, rmax, def_v, scale_div, tip) in enumerate(anus_extra_sliders):
+            anus_grid.addWidget(QtWidgets.QLabel(lbl), base_r + off_r, 0)
+            sld = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+            sld.setRange(rmin, rmax)
+            sld.setValue(def_v)
+            sld.setToolTip(tip)
+            sld.valueChanged.connect(lambda val, a=attr, d=scale_div: self._on_intimate_slider_changed(a, val / d))
+            anus_grid.addWidget(sld, base_r + off_r, 1)
+            setattr(self, w_attr, sld)
+        anus_v.addLayout(anus_grid)
+
+        anus_chk_grid = QtWidgets.QGridLayout()
+        self.chk_anus_auto = QtWidgets.QCheckBox("后庭自动开合 (Anus_Zidong_Kaihe)")
+        self.chk_anus_auto.setToolTip("开启/关闭后庭触发器近距自动开合 (CTRL_Intimate.Anus_Zidong_Kaihe，支持 K 帧)")
+        self.chk_anus_auto.toggled.connect(lambda v: self._on_intimate_slider_changed("Anus_Zidong_Kaihe", bool(v)))
+        self.chk_anus_vis = QtWidgets.QCheckBox("显示后庭触发器 (Anus_Chufa_Xianshi)")
+        self.chk_anus_vis.setToolTip("显示/隐藏后庭触发定位器 Anus_Chufa_LOC (CTRL_Intimate.Anus_Chufa_Xianshi)")
+        self.chk_anus_vis.toggled.connect(lambda v: self._on_intimate_slider_changed("Anus_Chufa_Xianshi", bool(v)))
+        self.chk_anus_bp_enable = QtWidgets.QCheckBox("后庭独立呼吸蠕动 (关则跟全局)")
+        self.chk_anus_bp_enable.setToolTip("开启后使用后庭独立频率与幅度；关闭时自动跟随全局 BreathPulse (Anus_BreathPulse_Enable)")
+        self.chk_anus_bp_enable.toggled.connect(lambda v: self._on_intimate_slider_changed("Anus_BreathPulse_Enable", bool(v)))
+        self.chk_anus_tweakers = QtWidgets.QCheckBox("显示后庭微调环 (ShowAnusTweakers)")
+        self.chk_anus_tweakers.setToolTip("显示/隐藏后庭表面微调控制环 (CTRL_Intimate.ShowAnusTweakers)")
+        self.chk_anus_tweakers.toggled.connect(lambda v: self._on_intimate_slider_changed("ShowAnusTweakers", bool(v)))
+        anus_chk_grid.addWidget(self.chk_anus_auto, 0, 0)
+        anus_chk_grid.addWidget(self.chk_anus_vis, 0, 1)
+        anus_chk_grid.addWidget(self.chk_anus_bp_enable, 1, 0)
+        anus_chk_grid.addWidget(self.chk_anus_tweakers, 1, 1)
+        anus_v.addLayout(anus_chk_grid)
+
+        anus_cut_row = QtWidgets.QHBoxLayout()
+        anus_cut_row.addWidget(QtWidgets.QLabel("后庭自动挖空 (AnusCutout_Mode):"))
+        self.cmb_anus_cutout = QtWidgets.QComboBox()
+        self.cmb_anus_cutout.setToolTip("控制后庭开口自动挖空模式，与前通道 Canal_Cutout_Mode 相互独立 (Off / AutoOpen / AlwaysOpen)")
+        self.cmb_anus_cutout.addItems(["0 - 关闭 (Off)", "1 - 自动挖空 (AutoOpen)", "2 - 强制挖空 (AlwaysOpen)"])
+        self.cmb_anus_cutout.setCurrentIndex(1)
+        self.cmb_anus_cutout.currentIndexChanged.connect(lambda idx: self._on_intimate_slider_changed("AnusCutout_Mode", int(idx)))
+        anus_cut_row.addWidget(self.cmb_anus_cutout, 1)
+        anus_v.addLayout(anus_cut_row)
+
+        anus_preset_row = QtWidgets.QHBoxLayout()
+        anus_preset_row.addWidget(QtWidgets.QLabel("动画预设:"))
+        self.cmb_anus_preset = QtWidgets.QComboBox()
+        self.cmb_anus_preset.setToolTip("选择后庭动画预设键 (off / idle_pulse / clench_pulse / wide_wave / auto_trigger)")
+        for _lbl, _key in (
+            ("关闭复位 (off)", "off"),
+            ("待机轻蠕动 (idle_pulse)", "idle_pulse"),
+            ("紧缩脉动 (clench_pulse)", "clench_pulse"),
+            ("大开波浪 (wide_wave)", "wide_wave"),
+            ("近距自动触发 (auto_trigger)", "auto_trigger"),
+        ):
+            self.cmb_anus_preset.addItem(_lbl, _key)
+        self.cmb_anus_preset.setCurrentIndex(1)
+        self.btn_apply_anus_preset = QtWidgets.QPushButton("应用后庭预设")
+        self.btn_apply_anus_preset.setToolTip("调用 set_anus_animation_preset 应用当前选中的后庭动画预设")
+        self.btn_apply_anus_preset.clicked.connect(self._on_apply_anus_preset)
+        anus_preset_row.addWidget(self.cmb_anus_preset, 1)
+        anus_preset_row.addWidget(self.btn_apply_anus_preset)
+        anus_v.addLayout(anus_preset_row)
+
+        anus_btn_row = QtWidgets.QHBoxLayout()
+        self.btn_sel_anus_chufa = QtWidgets.QPushButton("选中后庭触发器")
+        self.btn_sel_anus_chufa.setToolTip("选中当前角色的后庭触发定位器 Anus_Chufa_LOC (select_anus_trigger)")
+        self.btn_sel_anus_chufa.clicked.connect(self._on_select_anus_trigger)
+        self.btn_snap_anus_trig_tab2 = QtWidgets.QPushButton("后庭触发器吸附到选中物")
+        self.btn_snap_anus_trig_tab2.setToolTip("将 Anus_Chufa_LOC 吸附约束到视口选中物并开启自动开合与显示 (snap_anus_trigger_to_target)")
+        self.btn_snap_anus_trig_tab2.clicked.connect(self._on_snap_anus_trigger)
+        self.btn_rebuild_anus = QtWidgets.QPushButton("一键重建后庭")
+        self.btn_rebuild_anus.setToolTip("无损重建当前角色后庭表面与通道，保留前通道 Canal_Geo (rebuild_anus_canal_for_character)")
+        self.btn_rebuild_anus.clicked.connect(self._on_rebuild_anus_canal)
+        anus_btn_row.addWidget(self.btn_sel_anus_chufa)
+        anus_btn_row.addWidget(self.btn_snap_anus_trig_tab2)
+        anus_btn_row.addWidget(self.btn_rebuild_anus)
+        anus_v.addLayout(anus_btn_row)
+        int_v.addWidget(anus_box)
         lay.addWidget(int_box)
 
         lay.addStretch(1)
+        scroll.setWidget(inner_w)
+        outer_lay.addWidget(scroll)
         self.tabs.addTab(tab, "2. 服装与私处驱动")
 
     # =========================================================================
@@ -1017,6 +1161,9 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         btn_snap_spine.clicked.connect(self._on_snap_spine_fk_ik)
         btn_snap_trig = QtWidgets.QPushButton("私处触发器吸附到当前选中物")
         btn_snap_trig.clicked.connect(self._on_snap_intimate_trigger)
+        self.btn_snap_anus_trig = QtWidgets.QPushButton("后庭触发器吸附到当前选中物")
+        self.btn_snap_anus_trig.setToolTip("将当前角色后庭触发定位器 (Anus_Chufa_LOC) 吸附并约束到视口选中目标，并自动开启后庭自动开合与显示 (snap_anus_trigger_to_target)")
+        self.btn_snap_anus_trig.clicked.connect(self._on_snap_anus_trigger)
         btn_snap_ext = QtWidgets.QPushButton("IK/视线控吸附到外部目标 (先选控再选目标)")
         btn_snap_ext.clicked.connect(self._on_snap_external_target)
         btn_publish = QtWidgets.QPushButton("一键发布标准动画资产 (.ma)")
@@ -1024,8 +1171,9 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         ag.addWidget(btn_snap_fkik, 0, 0)
         ag.addWidget(btn_snap_spine, 0, 1)
         ag.addWidget(btn_snap_trig, 1, 0)
-        ag.addWidget(btn_snap_ext, 1, 1)
-        ag.addWidget(btn_publish, 2, 0, 1, 2)
+        ag.addWidget(self.btn_snap_anus_trig, 1, 1)
+        ag.addWidget(btn_snap_ext, 2, 0, 1, 2)
+        ag.addWidget(btn_publish, 3, 0, 1, 2)
         lay.addWidget(anim_box)
 
         lay.addStretch(1)
@@ -1324,6 +1472,32 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
                 self.cmb_canal_cutout.setCurrentIndex(int(cmds.getAttr(f"{ctrl}.Canal_Cutout_Mode")))
             if hasattr(self, "sld_canal_glow") and cmds.attributeQuery("Canal_InnerGlow", node=ctrl, exists=True):
                 self.sld_canal_glow.setValue(int(round(float(cmds.getAttr(f"{ctrl}.Canal_InnerGlow")) * 100.0)))
+            for w_name, attr_n, kind, mul in (
+                ("chk_anus_auto", "Anus_Zidong_Kaihe", "bool", 1.0),
+                ("chk_anus_vis", "Anus_Chufa_Xianshi", "bool", 1.0),
+                ("sld_anus_radius", "Anus_Chufa_BanJing", "sld", 10.0),
+                ("chk_anus_bp_enable", "Anus_BreathPulse_Enable", "bool", 1.0),
+                ("sld_anus_bp_rate", "Anus_BreathPulse_Rate", "sld", 100.0),
+                ("sld_anus_bp_amp", "Anus_BreathPulse_Amp", "sld", 100.0),
+                ("chk_anus_tweakers", "ShowAnusTweakers", "bool", 1.0),
+                ("cmb_anus_cutout", "AnusCutout_Mode", "cmb", 1.0),
+                ("sld_anus_opacity", "AnusCanal_Opacity", "sld", 100.0),
+                ("sld_anus_glow", "AnusCanal_InnerGlow", "sld", 100.0),
+            ):
+                if not hasattr(self, w_name):
+                    continue
+                w = getattr(self, w_name)
+                has_a = cmds.attributeQuery(attr_n, node=ctrl, exists=True)
+                w.setEnabled(has_a)
+                if not has_a:
+                    continue
+                val = cmds.getAttr(f"{ctrl}.{attr_n}")
+                if kind == "bool":
+                    w.setChecked(bool(val))
+                elif kind == "cmb":
+                    w.setCurrentIndex(int(val))
+                else:
+                    w.setValue(int(round(float(val) * mul)))
         finally:
             self._updating_ui = False
 
@@ -1334,6 +1508,47 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         hits = cmds.ls(cand, type="transform", long=True, recursive=True) or []
         if hits:
             cmds.select(hits[0], replace=True)
+
+    def _on_select_anus_trigger(self):
+        from .ctrl_intimate import select_anus_trigger
+        ictrl = self._combo_node(self.cmb_intimate_ctrl)
+        if not ictrl or not cmds.objExists(ictrl):
+            self._append_log("[后庭触发器] 未找到当前角色的 CTRL_Intimate。")
+            return
+        hit = select_anus_trigger(ictrl)
+        if hit:
+            self._append_log(f"[后庭触发器] 已选中 {hit}")
+        else:
+            self._append_log(f"[后庭触发器] 未找到 {ictrl} 对应的 Anus_Chufa_LOC。")
+
+    def _on_apply_anus_preset(self):
+        from .ctrl_intimate import set_anus_animation_preset
+        ictrl = self._combo_node(self.cmb_intimate_ctrl)
+        if not ictrl or not cmds.objExists(ictrl):
+            QtWidgets.QMessageBox.information(self, "提示", "请先选择有效的 CTRL_Intimate 控制器。")
+            return
+        preset = str(self.cmb_anus_preset.currentData() or "idle_pulse")
+        try:
+            res = set_anus_animation_preset(ictrl, preset=preset)
+            self._sync_intimate_ui_from_scene()
+            self._append_log(f"[后庭预设] 已应用 {res.get('preset', preset)} ({len(res.get('applied') or {})} 项属性)。")
+        except Exception as exc:
+            self._append_log(f"[后庭预设] 应用失败: {exc}")
+            QtWidgets.QMessageBox.warning(self, "后庭预设失败", str(exc))
+
+    def _on_rebuild_anus_canal(self):
+        from .ctrl_intimate import rebuild_anus_canal_for_character
+        ictrl = self._combo_node(self.cmb_intimate_ctrl)
+        if not ictrl or not cmds.objExists(ictrl):
+            QtWidgets.QMessageBox.information(self, "提示", "请先选择有效的 CTRL_Intimate 控制器。")
+            return
+        try:
+            res = rebuild_anus_canal_for_character(intimate_ctrl=ictrl)
+            self._sync_intimate_ui_from_scene()
+            self._append_log(f"[重建后庭] 已无损重建 {res.get('prefix', '')} 后庭表面与通道（前通道保留）。")
+        except Exception as exc:
+            self._append_log(f"[重建后庭] 失败: {exc}")
+            QtWidgets.QMessageBox.warning(self, "重建后庭失败", str(exc))
 
     def _on_intimate_slider_changed(self, attr: str, val: float):
         if self._updating_ui:
@@ -1347,9 +1562,14 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         if not ctrl or not cmds.objExists(ctrl):
             return
         for attr in list(self._intimate_sliders.keys()) + [
-            "AnusOpenMode", "Zidong_Kaihe", "Chufa_BanJing", "Chufa_Xianshi",
+            "AnusOpenMode", "AnusCanal_Visible",
+            "Zidong_Kaihe", "Chufa_BanJing", "Chufa_Xianshi",
             "BreathPulse_Enable", "BreathPulse_Rate", "BreathPulse_Amp",
             "Canal_Cutout_Mode", "Canal_InnerGlow",
+            "Anus_Zidong_Kaihe", "Anus_Chufa_BanJing", "Anus_Chufa_Xianshi",
+            "Anus_BreathPulse_Enable", "Anus_BreathPulse_Rate", "Anus_BreathPulse_Amp",
+            "ShowAnusTweakers", "AnusCutout_Mode",
+            "AnusCanal_Opacity", "AnusCanal_InnerGlow",
         ]:
             if cmds.attributeQuery(attr, node=ctrl, exists=True):
                 cmds.setKeyframe(ctrl, attribute=attr)
@@ -1994,14 +2214,48 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         except Exception as exc:
             self._append_log(f"[材质定位] 失败: {exc}")
 
+    def _on_render_outline_changed(self, *_args):
+        if self._updating_ui:
+            return
+        from .render_arnold import set_render_outline_options
+        pref = self._active_char_prefix()
+        enabled = bool(self.chk_render_outline.isChecked())
+        sil_only = bool(self.chk_outline_silhouette.isChecked())
+        width = float(self.dsb_outline_width.value())
+        try:
+            res = set_render_outline_options(
+                enabled=enabled,
+                prefix=pref,
+                width=width,
+                silhouette_only=sil_only,
+            )
+            self._append_log(
+                f"[角色描边] 已{'开启' if res.get('enabled') else '关闭'}"
+                f"（线宽:{res.get('width', width):.2f} 仅外轮廓:{'是' if res.get('silhouette_only', sil_only) else '否'} "
+                f"更新材质:{res.get('shaders_updated', 0)}）。"
+            )
+        except Exception as exc:
+            self._append_log(f"[角色描边] 更新失败: {exc}")
+
     def _on_apply_render_style(self, style_override: Optional[str] = None):
         from .render_arnold import apply_render_style_preset
         pref = self._active_char_prefix()
         style_key = style_override or (self.cmb_render_style.currentData() if hasattr(self, "cmb_render_style") else "kk_native")
         arn_key = self.cmb_arnold_preset.currentData() if hasattr(self, "cmb_arnold_preset") else "toon_final"
         rp_path = getattr(self, "_custom_render_profile_path", "") or None
+        en_out = bool(self.chk_render_outline.isChecked()) if hasattr(self, "chk_render_outline") else None
+        out_w = float(self.dsb_outline_width.value()) if hasattr(self, "dsb_outline_width") else None
+        out_sil = bool(self.chk_outline_silhouette.isChecked()) if hasattr(self, "chk_outline_silhouette") else True
         try:
-            res = apply_render_style_preset(style_key, prefix=pref, arnold_preset=arn_key, render_profile_path=rp_path)
+            res = apply_render_style_preset(
+                style_key,
+                prefix=pref,
+                arnold_preset=arn_key,
+                render_profile_path=rp_path,
+                enable_outline=en_out,
+                outline_width=out_w,
+                outline_silhouette_only=out_sil,
+            )
             self._render_style_mode = res.get("style", style_key)
             cln = res.get("cleaned") or {}
             vram_note = self._format_vram_note(res.get("arnold"))
@@ -2141,6 +2395,17 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             return
         ok = snap_intimate_trigger_to_target(ictrl, sel[0])
         self._append_log(f"[双人交互] 私处触发器吸附{'成功' if ok else '失败'} -> {sel[0]}")
+
+    def _on_snap_anus_trigger(self):
+        from .ctrl_intimate import snap_anus_trigger_to_target
+        ictrl = self._combo_node(self.cmb_intimate_ctrl)
+        sel = cmds.ls(sl=True, type="transform", long=True) or []
+        if not ictrl or not sel:
+            QtWidgets.QMessageBox.information(self, "提示", "请先在场景中选中目标物体（如另一角色的手控或道具）。")
+            return
+        ok = snap_anus_trigger_to_target(ictrl, sel[0])
+        self._sync_intimate_ui_from_scene()
+        self._append_log(f"[双人交互] 后庭触发器吸附{'成功' if ok else '失败'} -> {sel[0]}")
 
     def _on_snap_external_target(self):
         sel = cmds.ls(sl=True, type="transform", long=True) or []
@@ -2462,13 +2727,20 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
         btn_pdir = QtWidgets.QPushButton("浏览...")
         btn_pdir.setToolTip("选择外部姿势库目录")
         btn_pdir.clicked.connect(self._on_browse_pose_dir)
+        self.btn_del_pose_entry = QtWidgets.QPushButton("🗑")
+        self.btn_del_pose_entry.setFixedWidth(28)
+        self.btn_del_pose_entry.setEnabled(False)
+        self.btn_del_pose_entry.setToolTip("删除当前选中的外部扩展库姿势/动画/手势条目（内置预设受保护不可删除）")
+        self.btn_del_pose_entry.clicked.connect(self._on_delete_selected_pose)
         r_dir.addWidget(self.edt_pose_user_dir, 1)
         r_dir.addWidget(btn_pdir)
+        r_dir.addWidget(self.btn_del_pose_entry)
         lay.addLayout(r_dir)
 
         self.lst_poses = QtWidgets.QListWidget()
         self.lst_poses.setToolTip("双击或选中后点击下方『套用选中姿势/手势』")
         self.lst_poses.itemDoubleClicked.connect(lambda _: self._on_apply_selected_pose())
+        self.lst_poses.currentRowChanged.connect(self._update_pose_delete_btn_state)
         lay.addWidget(self.lst_poses, 1)
 
         opt_box = QtWidgets.QGroupBox("套用选项")
@@ -2699,6 +2971,44 @@ class KKMayaPipelineDialog(QtWidgets.QDialog):
             self.lst_poses.addItem(label)
         if warns:
             self._append_log(f"[姿势库] 跳过 {len(warns)} 个无效 JSON。")
+        self._update_pose_delete_btn_state()
+
+    def _update_pose_delete_btn_state(self, *_args):
+        if not hasattr(self, "btn_del_pose_entry"):
+            return
+        row = self.lst_poses.currentRow() if hasattr(self, "lst_poses") else -1
+        is_user = 0 <= row < len(self._pose_entries) and self._pose_entries[row].get("source") == "user"
+        self.btn_del_pose_entry.setEnabled(bool(is_user))
+
+    def _on_delete_selected_pose(self):
+        from .pose_library import delete_user_library_entry, get_display_name
+        row = self.lst_poses.currentRow() if hasattr(self, "lst_poses") else -1
+        if row < 0 or row >= len(self._pose_entries):
+            return
+        entry = self._pose_entries[row]
+        if entry.get("source") != "user":
+            QtWidgets.QMessageBox.information(self, "提示", "内置预设受保护，仅支持删除外部扩展库条目。")
+            return
+        disp = get_display_name(entry.get("name", ""), entry.get("kind", "pose"))
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定删除外部扩展库中的 [{entry.get('category', '')}] {disp} 吗？\n文件: {entry.get('file', '')}",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if reply != QtWidgets.QMessageBox.Yes:
+            return
+        udir = self.edt_pose_user_dir.text().strip() if hasattr(self, "edt_pose_user_dir") else None
+        try:
+            res = delete_user_library_entry(entry, user_dir=udir)
+            msg = f"已删除扩展条目: {disp} ({'移出合集项，剩余 ' + str(res['remaining']) if res.get('mode') == 'preset_item' else '已删文件'})"
+            self._append_log(f"[姿势库] {msg}")
+            if hasattr(self, "lbl_pose_status"):
+                self.lbl_pose_status.setText(f"状态: {msg}")
+            self._refresh_pose_library()
+        except Exception as exc:
+            self._report_tab7_error("删除扩展条目", str(exc))
 
     def _on_apply_selected_pose(self):
         from .pose_library import apply_animation_clip, apply_pose_entry
